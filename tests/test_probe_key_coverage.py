@@ -219,7 +219,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "variation_sigma_max": 9.0,
     "execution_lsf": LsfSettings(
         enabled=True, queue="other", project=None,
-        max_jobs=2, memory_mb=64, timeout_s=10.0),
+        max_jobs=2, memory_mb=64, timeout_s=10.0, pilot_idle_min=0.5),
     "local_max_jobs": 3,
     "abort_on_failure": True,
     "deck_timeout_min": 1.0,
@@ -295,6 +295,20 @@ def test_per_layer_rules_reach_the_key_through_the_deck_text(pdk, tmp_path):
     n4 = probe_key(changed, r, 3, coarse_tran_s={4: 200e-12})
     assert n2 == n4
     assert probe_key(base, r, 3, coarse_tran_s=_COARSE) == base_key
+
+
+def test_pilot_idle_min_never_reaches_the_probe_key(pdk, tmp_path):
+    from longhaul.config import LsfSettings
+
+    r = route(pdk)
+    tech = fake_tech(pdk, tmp_path)
+    base = probe_key(tech, r, 3, coarse_tran_s=_COARSE)
+    for setting in (0.0, 2.5, 10.0):
+        changed = fake_tech(pdk, tmp_path)
+        changed.cfg = replace(changed.cfg, execution_lsf=LsfSettings(
+            enabled=True, queue="q", project=None, max_jobs=2,
+            memory_mb=64, timeout_s=10.0, pilot_idle_min=setting))
+        assert probe_key(changed, r, 3, coarse_tran_s=_COARSE) == base
 
 
 def test_a_route_vdd_boost_changes_the_key(pdk, tmp_path):

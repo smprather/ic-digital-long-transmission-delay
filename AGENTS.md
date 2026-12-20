@@ -10,7 +10,7 @@ uv run longhaul doctor --root /tmp/lh-run --local --config path/to/config.toml
 ```
 
 ## Run Directories (`--root` / `$LONGHAUL_ROOT`)
-Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, `gui --resume`, or `gui --cache-from` (read-only from earlier runs).
+Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, `gui --resume`, or `gui --cache-from` (read-only from earlier runs). With `[execution.lsf]` enabled, `/farm/` holds per-job directories and the `/farm/pool/` pilot pool (`queue/`, `claimed/`, `cancel/`, `requests/`, `session.heartbeat`, `stop`); set `execution.lsf.pilot_idle_min = 0` to run one LSF job per simulation as before.
 
 ## Diagnosing Runs / Agent Help
 
@@ -33,5 +33,5 @@ Keep `vendor/open-eda-file-tools/` an exact copy of the upstream release tag tha
 
 ## Test Tiers & Repo Hygiene
 - Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic; tool identities and simulator fixtures are faked).
-- Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts).
+- Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts). LSF pilot tests use the `lsf-emulator` under a private `LSF_EMULATOR_ROOT`; `pilot_idle_min = 0` keeps the legacy one-job-per-simulation LSF tests unchanged.
 - Never commit or revert user-owned scratch files if present in the working tree (e.g. `.commandcode/`, root `solve.toml` / `optimize.toml` / exported report SVGs/HTMLs).

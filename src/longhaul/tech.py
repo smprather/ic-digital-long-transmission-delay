@@ -102,6 +102,8 @@ class Tech:
     liberty_cache: LibertyCache = field(default_factory=LibertyCache)
     run: RunPaths | None = None
     cache_from: tuple[Path, ...] = ()
+    # The session's shared LSF pilot pool, carried by every run copy.
+    pilot_pool: object | None = field(default=None, repr=False, compare=False)
 
     @property
     def logs_dir(self) -> Path:
@@ -195,6 +197,7 @@ class Tech:
         revision._libraries = self._libraries
         revision.compute = self.compute
         revision.compute_client = client
+        revision.pilot_pool = self.pilot_pool
         revision._begin_run_lock = self._begin_run_lock
         revision._libraries_lock = self._libraries_lock
         revision._netlists_lock = self._netlists_lock

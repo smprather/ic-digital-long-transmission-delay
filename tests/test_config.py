@@ -649,21 +649,29 @@ def test_lsf_execution_settings_are_optional():
 
 def test_lsf_execution_settings_parse(tmp_path):
     lsf = load_config(_config_with_lsf(tmp_path, _lsf_body())).execution_lsf
+    assert lsf is not None
     assert lsf.enabled is True
     assert lsf.queue == "example-batch" and lsf.project == "example-project"
     assert (lsf.max_jobs, lsf.memory_mb, lsf.timeout_s) == (50, 1024, 900.0)
     # The tuning knobs keep their documented defaults.
     assert (lsf.slots, lsf.memory_limit_mb) == (2, None)
     assert (lsf.poll_interval_s, lsf.grace_s, lsf.env) == (5.0, 60.0, ())
+    assert lsf.pilot_idle_min == 10.0
 
 
 def test_lsf_optional_settings_parse(tmp_path):
     lsf = load_config(_config_with_lsf(tmp_path, _lsf_body(
         slots=4, memory_limit_mb=2048, poll_interval_s=2.5, grace_s=0,
-        env='["SPICE_LIB_DIR", "LD_LIBRARY_PATH"]'))).execution_lsf
+        env='["SPICE_LIB_DIR", "LD_LIBRARY_PATH"]', pilot_idle_min=0))).execution_lsf
+    assert lsf is not None
     assert (lsf.slots, lsf.memory_limit_mb) == (4, 2048)
     assert (lsf.poll_interval_s, lsf.grace_s) == (2.5, 0.0)
     assert lsf.env == ("SPICE_LIB_DIR", "LD_LIBRARY_PATH")
+    assert lsf.pilot_idle_min == 0.0
+
+    custom = load_config(_config_with_lsf(tmp_path, _lsf_body(
+        pilot_idle_min=2.5))).execution_lsf
+    assert custom is not None and custom.pilot_idle_min == 2.5
 
 
 def test_lsf_select_and_staging_defaults(tmp_path):
@@ -712,6 +720,9 @@ def test_lsf_project_is_optional(tmp_path):
     ({"memory_limit_mb": "0"}, r"execution\.lsf\.memory_limit_mb"),
     ({"poll_interval_s": "0"}, r"execution\.lsf\.poll_interval_s"),
     ({"grace_s": "-1"}, r"execution\.lsf\.grace_s"),
+    ({"pilot_idle_min": "-1"}, r"execution\.lsf\.pilot_idle_min"),
+    ({"pilot_idle_min": "nan"}, r"execution\.lsf\.pilot_idle_min"),
+    ({"pilot_idle_min": "inf"}, r"execution\.lsf\.pilot_idle_min"),
     ({"env": '["not-a-name"]'}, r"execution\.lsf\.env"),
     ({"env": "[7]"}, r"execution\.lsf\.env"),
 ])
@@ -743,7 +754,7 @@ def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
     before = run_settings(tech)
     tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
         enabled=True, queue="q", project=None, max_jobs=1,
-        memory_mb=1, timeout_s=1.0))
+        memory_mb=1, timeout_s=1.0, pilot_idle_min=0.0))
     assert run_settings(tech) == before
 
 

@@ -1076,17 +1076,48 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     """Return the smallest N whose worst stage-end transition is within the limit.
 
     `batch` is the slot budget for this solve: at most that many probes run at
-    once and the search window follows it. The default is all local slots
-    (`execution.local_max_jobs` when set, else one per worker), or the job cap
-    of an explicitly passed executor. The optimizer and sweep hand a wave's
-    shared slot allocation down. A `ledger` counts every new probe when it is
-    admitted and shares one launch between concurrent requests for the same
-    key. With `stop_on_failure`, the first failed probe ends the solve at once
-    as `"failed"`, cancelling the probes in flight; a user cancel still reports
-    `"cancelled"`. `seed_fn` can supply the starting count for the configured
-    window search once wire preparation succeeds. Returning None (or no
-    seed_fn) runs the W-ary search at configured accuracy instead.
+    once and the search window follows it. With no explicit `executor`, a solve
+    selects the run's executor (`execution.lsf` when enabled, else local) and
+    closes it when finished; an explicit executor's job cap supplies the slots.
+    Sweep and Optimize hand their shared slot allocation and executor down. A
+    `ledger` counts every new probe when it is admitted and shares one launch
+    between concurrent requests for the same key. With `stop_on_failure`, the
+    first failed probe ends the solve at once as `"failed"`, cancelling the
+    probes in flight; a user cancel still reports `"cancelled"`. `seed_fn` can
+    supply the starting count for the configured window search once wire
+    preparation succeeds. Returning None (or no seed_fn) runs the W-ary search
+    at configured accuracy instead.
     """
+    owned = executor is None
+    if owned:
+        from longhaul.execution import run_executor
+
+        executor = run_executor(tech)
+    try:
+        return _solve_impl(
+            tech, route, max_tran_ns, cancel=cancel, progress=progress,
+            simulate_fn=simulate_fn, sweep_id=sweep_id, batch=batch,
+            ledger=ledger, executor=executor, sigma=sigma,
+            stop_on_failure=stop_on_failure, seed_fn=seed_fn)
+    finally:
+        if owned and executor is not None:
+            try:
+                executor.close()
+            except Exception as error:  # noqa: BLE001 - cleanup must not hide result
+                logger("solve").warning("closing the executor failed: %s", error)
+
+
+def _solve_impl(tech: Tech, route: RouteInputs, max_tran_ns: float,
+                cancel: CancelToken | None = None,
+                progress: Callable[[str], None] | None = None,
+                simulate_fn=simulate, sweep_id: str | None = None,
+                batch: int | None = None,
+                ledger: ProbeLedger | None = None,
+                executor: ProbeExecutor | None = None,
+                sigma: float | None = None,
+                stop_on_failure: bool = False, *,
+                seed_fn: Callable[[Cell, WireModel, RouteInputs, float, int], Any]
+                | None = None) -> SolveResult:
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     from longhaul.active_deck import check_period

@@ -24,7 +24,7 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
-from longhaul.execution import ProbeExecutor, simulation_client, study_executor
+from longhaul.execution import ProbeExecutor, run_executor, simulation_client
 from longhaul.liberty import Thresholds
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
@@ -795,16 +795,16 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
 
     Each limit has its own probes (the first stage starts from the limit), so the
     cache never answers a different limit; repeating a route and limit still hits.
-    A study selects its executor here - LSF when the config enables it - and
-    every solve inside it inherits that one. Closing the generator closes an
-    executor the study created.
+    A run selects its executor here - LSF pilots when the config enables it -
+    and every solve inside it inherits that one. Closing the generator closes
+    an executor the run created.
 
     A farm executor (`allows_concurrent_points`) or an explicit local job limit
     above one enables concurrent points. The shared compute budget limits the
     actual simulator launches. Automatic local sweeps visit points one at a time.
     """
     owned = executor is None
-    executor = study_executor(tech) if owned else executor
+    executor = run_executor(tech) if owned else executor
     abort_on_failure = bool(getattr(tech.cfg, "abort_on_failure", False))
     run_token = CancelToken(cancel)
 

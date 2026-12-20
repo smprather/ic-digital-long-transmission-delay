@@ -140,6 +140,83 @@ def _load(config, *, report: bool = True, run: RunPaths | None = None) -> Tech:
     return load_tech(config, progress=_load_progress())
 
 
+class _PilotPoolScope:
+    """Own one CLI command's shared pilot pool from before load to exit."""
+
+    def __init__(self, config_path, run: RunPaths | None) -> None:
+        self.config_path = Path(config_path)
+        self.run = run
+        self.pool = None
+        self.tech = None
+
+    def _farm_dir(self, tech=None) -> Path:
+        if tech is not None:
+            value = getattr(tech, "farm_dir", None)
+            if value is not None:
+                return Path(value)
+        if self.run is not None:
+            return self.run.farm_dir
+        return current_run_paths().farm_dir
+
+    def _start(self, settings, farm_dir: Path) -> None:
+        from longhaul.pilot import PilotPool
+
+        if self.pool is not None:
+            self.pool.close()
+            self.pool = None
+        if (settings is None or not settings.enabled
+                or settings.pilot_idle_min <= 0):
+            return
+        pool = PilotPool(settings, farm_dir)
+        pool.start()
+        self.pool = pool
+
+    def prestart(self) -> None:
+        try:
+            from longhaul.config import load_config
+
+            cfg = load_config(self.config_path)
+        except Exception:  # noqa: BLE001 - _load reports the real error
+            return
+        settings = getattr(cfg, "execution_lsf", None)
+        if settings is None or not settings.enabled or settings.pilot_idle_min <= 0:
+            return
+        farm_dir = self._farm_dir()
+        if (self.pool is not None and not getattr(self.pool, "closed", False)
+                and self.pool.settings == settings and self.pool.farm_dir == farm_dir):
+            return
+        self._start(settings, farm_dir)
+
+    def bind(self, tech) -> None:
+        self.tech = tech
+        settings = getattr(getattr(tech, "cfg", None), "execution_lsf", None)
+        farm_dir = self._farm_dir(tech)
+        if (settings is None or not settings.enabled
+                or settings.pilot_idle_min <= 0):
+            if self.pool is not None:
+                self.pool.close()
+                self.pool = None
+            return
+        if (self.pool is None or getattr(self.pool, "closed", False)
+                or self.pool.settings != settings or self.pool.farm_dir != farm_dir):
+            self._start(settings, farm_dir)
+        if self.pool is not None:
+            try:
+                tech.pilot_pool = self.pool
+            except Exception as error:  # noqa: BLE001 - stand-in tech may refuse it
+                logger("cli").debug("could not attach pilot pool to tech: %s", error)
+
+    def close(self) -> None:
+        pool, self.pool = self.pool, None
+        if pool is not None:
+            pool.close()
+            if self.tech is not None and getattr(self.tech, "pilot_pool", None) is pool:
+                try:
+                    self.tech.pilot_pool = None
+                except Exception as error:  # noqa: BLE001 - best effort cleanup
+                    logger("cli").debug("could not detach pilot pool: %s", error)
+
+
 def _active_log(args) -> Path | None:
     return getattr(args, "_log_path", None)
 
@@ -279,6 +356,9 @@ def _check(args) -> int:
                          directory=farm_dir / JOB_NAME_PLACEHOLDER,
                          timeout_s=lsf.timeout_s)
         print(f"bsub command: {shlex.join(submit_argv(shown))}")
+        print(f"lsf pilots: {lsf.max_jobs} slot(s), idle exit after "
+              f"pilot_idle_min = {lsf.pilot_idle_min:g} min "
+              "(0 = one job per simulation)")
     if (log_path := _active_log(args)) is not None:
         print(f"log: {log_path}")
     return 0
@@ -381,35 +461,42 @@ def _solve(args) -> int:
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     solve_path = getattr(args, "solve", None)
     solve_file = load_solve(solve_path) if solve_path is not None else None
-    tech = _load(args.config, run=getattr(args, "_run", None))
-    _begin_run(tech)
-    route = default_route(tech.cfg, tech.catalog, tech.stack)
-    sigma = None
-    max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
-    if solve_file is not None:
-        route = solve_file.route(route)
-        if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
-            max_tran_ns = solve_file.values["max_tran_ns"]
-        sigma = solve_file.values.get("sigma")
-    route = replace(route, **overrides)
-    named = set(overrides) | (set(solve_file.values) if solve_file is not None else set())
-    route = resolve_config_planes(route, tech.cfg, tech.stack, named)
-    if ("via_cuts" not in overrides
-            and not (solve_file is not None and "via_cuts" in solve_file.values)):
-        route = promote_via_cuts(tech.cfg, tech.stack, route)
-    if getattr(args, "accurate", False):
-        return _print_accurate(args, *_run_accurate(tech, route, max_tran_ns, sigma=sigma))
-    result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
-    # JSON mode keeps stdout to one document; the human rendering goes to stderr.
-    if (log_path := _active_log(args)) is not None:
-        print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
-    if args.json and result is not None:
-        print(json.dumps(result.to_json(), indent=2))
-    if result is not None:
-        _print_summary(result, stream=sys.stderr if args.json else None)
-    if interrupted:
-        return 130
-    return 0 if result.status in ("met", "cannot_meet") else 1
+    pool_scope = _PilotPoolScope(args.config, getattr(args, "_run", None))
+    pool_scope.prestart()
+    try:
+        tech = _load(args.config, run=getattr(args, "_run", None))
+        pool_scope.bind(tech)
+        _begin_run(tech)
+        route = default_route(tech.cfg, tech.catalog, tech.stack)
+        sigma = None
+        max_tran_ns = (args.max_tran_ns if args.max_tran_ns is not None
+                       else tech.cfg.default_max_tran_ns)
+        if solve_file is not None:
+            route = solve_file.route(route)
+            if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
+                max_tran_ns = solve_file.values["max_tran_ns"]
+            sigma = solve_file.values.get("sigma")
+        route = replace(route, **overrides)
+        named = set(overrides) | (set(solve_file.values) if solve_file is not None else set())
+        route = resolve_config_planes(route, tech.cfg, tech.stack, named)
+        if ("via_cuts" not in overrides
+                and not (solve_file is not None and "via_cuts" in solve_file.values)):
+            route = promote_via_cuts(tech.cfg, tech.stack, route)
+        if getattr(args, "accurate", False):
+            return _print_accurate(args, *_run_accurate(tech, route, max_tran_ns, sigma=sigma))
+        result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
+        # JSON mode keeps stdout to one document; the human rendering goes to stderr.
+        if (log_path := _active_log(args)) is not None:
+            print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
+        if args.json and result is not None:
+            print(json.dumps(result.to_json(), indent=2))
+        if result is not None:
+            _print_summary(result, stream=sys.stderr if args.json else None)
+        if interrupted:
+            return 130
+        return 0 if result.status in ("met", "cannot_meet") else 1
+    finally:
+        pool_scope.close()
 
 
 def _print_accurate(args, comparison: AccurateComparison | None, interrupted: bool) -> int:
@@ -543,59 +630,66 @@ def _sweep(args) -> int:
     _require_extra("sweep PNG export", "plots", "matplotlib")
     if args.html:
         _require_extra("sweep --html", "plots", "plotly")
-    tech = _load(args.config, run=getattr(args, "_run", None))
-    _begin_run(tech)
-    if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
-                              tech, args.strict, sigma=spec.fixed.get("sigma"))):
-        return code
-    if args.max_points is not None:
-        spec = replace(spec, max_points=args.max_points)
-    plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th,
-                      wire_rc_backend=tech.wire_rc_backend,
-                      rc_precheck=partial(rc_precheck, tech))
-    print("\n".join(describe(plan, preview(tech, plan))))
-    if args.out is not None:
-        directory = args.out
-        if (directory / "points.csv").exists():
-            return _fail(f"{directory} already holds a sweep (points.csv)")
-        directory.mkdir(parents=True, exist_ok=True)
-    else:
-        sweeps_base = _run_subdir(tech, "sweeps_dir", "sweeps")
-        directory = new_sweep_dir(sweeps_base, spec.name)
-    sweep_id = directory.resolve().name
-    write_sweep_toml(directory, plan, tech, sweep_id)
-    study_log = directory / "sweep.log"
-    _log_handler, detach_log = attach_file_log(study_log, scoped=False)
+    pool_scope = _PilotPoolScope(args.config, getattr(args, "_run", None))
+    pool_scope.prestart()
     try:
-        print(f"log: {study_log}")
-        with PointsCsv(directory / "points.csv") as csv_out:
-            points, interrupted = _run_points(tech, plan, sweep_id, csv_out)
-        # Matplotlib is a plot extra: importing it here keeps check and solve light.
-        from longhaul.sweep_plot import write_html, write_pngs
+        tech = _load(args.config, run=getattr(args, "_run", None))
+        pool_scope.bind(tech)
+        _begin_run(tech)
+        if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
+                                  tech, args.strict, sigma=spec.fixed.get("sigma"))):
+            return code
+        if args.max_points is not None:
+            spec = replace(spec, max_points=args.max_points)
+        plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th,
+                          wire_rc_backend=tech.wire_rc_backend,
+                          rc_precheck=partial(rc_precheck, tech))
+        print("\n".join(describe(plan, preview(tech, plan))))
+        if args.out is not None:
+            directory = args.out
+            if (directory / "points.csv").exists():
+                return _fail(f"{directory} already holds a sweep (points.csv)")
+            directory.mkdir(parents=True, exist_ok=True)
+        else:
+            sweeps_base = _run_subdir(tech, "sweeps_dir", "sweeps")
+            directory = new_sweep_dir(sweeps_base, spec.name)
+        sweep_id = directory.resolve().name
+        write_sweep_toml(directory, plan, tech, sweep_id)
+        study_log = directory / "sweep.log"
+        _log_handler, detach_log = attach_file_log(study_log, scoped=False)
+        try:
+            print(f"log: {study_log}")
+            with PointsCsv(directory / "points.csv") as csv_out:
+                points, interrupted = _run_points(tech, plan, sweep_id, csv_out)
+            # Matplotlib is a plot extra: importing it here keeps check and solve light.
+            from longhaul.sweep_plot import write_html, write_pngs
 
-        write_pngs(directory, plan, points, spec.outputs)
-        if args.html:
-            write_html(directory / "index.html", plan, points, spec.outputs)
+            write_pngs(directory, plan, points, spec.outputs)
+            if args.html:
+                write_html(directory / "index.html", plan, points, spec.outputs)
+        finally:
+            detach_log()
+        count = {status: sum(p.status == status for p in points)
+                 for status in ("met", "cannot_meet", "failed", "cancelled")}
+        print(f"points: met {count['met']}, cannot meet {count['cannot_meet']}, "
+              f"failed {count['failed']}, cancelled {count['cancelled']}")
+        aborted_point = next((p for p in points if p.aborted), None)
+        if interrupted:
+            print(f"cancelled after {len(points) - count['cancelled']} of "
+                  f"{plan.point_count} points")
+        elif aborted_point is not None:
+            done = points.index(aborted_point) + 1
+            error = point_error(aborted_point) or "the solve failed"
+            print(f"aborted at the first failure, after {done} of {plan.point_count} "
+                  f"points: {_point_label(aborted_point, plan.x_param)}: {error}")
+        print(f"wrote {directory}")
+        if interrupted:
+            return 130
+        if aborted_point is not None:
+            return 1
+        return 1 if count["failed"] else 0
     finally:
-        detach_log()
-    count = {status: sum(p.status == status for p in points)
-             for status in ("met", "cannot_meet", "failed", "cancelled")}
-    print(f"points: met {count['met']}, cannot meet {count['cannot_meet']}, "
-          f"failed {count['failed']}, cancelled {count['cancelled']}")
-    aborted_point = next((p for p in points if p.aborted), None)
-    if interrupted:
-        print(f"cancelled after {len(points) - count['cancelled']} of {plan.point_count} points")
-    elif aborted_point is not None:
-        done = points.index(aborted_point) + 1
-        error = point_error(aborted_point) or "the solve failed"
-        print(f"aborted at the first failure, after {done} of {plan.point_count} "
-              f"points: {_point_label(aborted_point, plan.x_param)}: {error}")
-    print(f"wrote {directory}")
-    if interrupted:
-        return 130
-    if aborted_point is not None:
-        return 1
-    return 1 if count["failed"] else 0
+        pool_scope.close()
 
 
 def _metric(value: float | None, metric: str) -> str:
@@ -632,7 +726,17 @@ def _optimize(args) -> int:
     problem = load_problem(args.opt)
     if args.html:
         _require_extra("optimize --html", "plots", "plotly")
+    pool_scope = _PilotPoolScope(args.config, getattr(args, "_run", None))
+    pool_scope.prestart()
+    try:
+        return _run_optimize(args, problem, pool_scope)
+    finally:
+        pool_scope.close()
+
+
+def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
     tech = _load(args.config, run=getattr(args, "_run", None))
+    pool_scope.bind(tech)
     _begin_run(tech)
     check_problem(problem, tech)
     if args.jobs is not None:
@@ -718,6 +822,7 @@ def _optimize(args) -> int:
                 write_optimize_html(directory / "optimize.html", views)
         print("cancelled", file=sys.stderr, flush=True)
         if hard_exit:
+            pool_scope.close()
             sys.stdout.flush()
             sys.stderr.flush()
             os._exit(130)

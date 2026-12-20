@@ -377,8 +377,8 @@ sigma_max = 6.0
 # --- Try the farm path -------------------------------------------------------
 # Same self-contained demo technology as demo.toml, with execution on LSF.
 # Needs bsub/bjobs/bkill on PATH (the lsf-emulator works) and a queue named
-# "normal". Job staging lands in <run-dir>/farm; probes cache as usual, so a second
-# run submits nothing. Try it with:
+# "normal". Job staging and the pilot pool land in <run-dir>/farm; probes cache
+# as usual, so a second run submits nothing. Try it with:
 #   longhaul check --config src/longhaul/demo/lsf.toml
 #   longhaul solve --config src/longhaul/demo/lsf.toml --set length_um=2000
 #   longhaul sweep --config src/longhaul/demo/lsf.toml --sweep <spec> --out out
@@ -389,5 +389,6 @@ max_jobs = 20
 memory_mb = 1024
 timeout_s = 600
 poll_interval_s = 0.5
+# pilot_idle_min = 10.0   # minutes a pilot waits for work; 0 = one job per simulation
 # select = "type==X86_64"  # bare expression; becomes select[type==X86_64], first in -R
 # stage_inputs = false     # jobs read the vendored files in place (same absolute paths)

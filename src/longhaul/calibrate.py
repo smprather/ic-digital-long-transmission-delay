@@ -51,7 +51,7 @@ from longhaul.execution import (
     LocalExecutor,
     ProbeExecutor,
     ProbeJob,
-    study_executor,
+    run_executor,
 )
 from longhaul.model import (
     RouteInputs,
@@ -1164,7 +1164,7 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
             routes[(layer, drive)] = route
 
     owned = executor is None
-    selected_executor = study_executor(tech) if owned else executor
+    selected_executor = run_executor(tech) if owned else executor
     concurrency = _slots(tech, selected_executor, jobs)
     start_wall = time.monotonic()
     skipped: list[dict[str, Any]] = []

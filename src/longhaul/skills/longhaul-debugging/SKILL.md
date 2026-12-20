@@ -30,8 +30,9 @@ grep " INFO " <run-log>                   # the narrative
   `coarse search unavailable; searching at configured accuracy: ...` (the
   backend cannot run the default coarse search and runs the configured W-ary
   search once per solve), sweep/optimize `wave ...` lines (points, slots
-  busy against the simulation slot budget, wall seconds). This usually
-  answers why it stopped.
+  busy against the simulation slot budget, wall seconds), and `LSF pilots
+  ... running · ... pending` pool changes. This usually answers why it
+  stopped.
 - DEBUG only for per-probe timing (N, key prefix, seconds).
 - VERBOSE (the majority of lines: simulator start/finish pairs, tool
   `--version` dumps) only when a tool itself failed — then open the
@@ -87,10 +88,16 @@ normal stop (exit 0 with a winner, 1 without), only `cancelled`/Ctrl-C is
 
 `longhaul check` (fast, no sim; lists catalog/tools/PVT) before
 `doctor --local` (adds a 1-stage sample probe) before a full `doctor`
-(adds the farm probe when `[execution.lsf]` is enabled). The error
+(adds the farm probe when `[execution.lsf]` is enabled and reports
+`pilot_idle_min`). The error
 hint printed under a bad config names the exact `check` command.
 `longhaul help config` lists the traps; `docs/config-guide.md` in the
 repo is the full schema. Always validate with `--root /tmp/<scratch>`.
+With `[execution.lsf]` enabled, Solve/Sweep/Optimize share a pilot pool under
+`<run>/farm/pool` (`execution.lsf.pilot_idle_min` minutes idle exit; `0`
+uses one LSF job per simulation). The GUI status bar shows `LSF pilots
+<running>/<max_jobs> running · <pending> pending` while it exists; CLI exit
+and session close write `stop` and bkill pending/running pilots.
 
 ## 6. Rerun expectations
 

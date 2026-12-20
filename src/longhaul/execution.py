@@ -21,6 +21,7 @@ from longhaul.compute import LOCAL
 from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.logging_setup import logger
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.transient import SimulationOutput, TransientSimBackend
 
@@ -170,7 +171,7 @@ class LocalExecutor:
         pass
 
 
-def _lsf_executor(settings: "LsfSettings", tech: "Tech",
+def _lsf_executor(settings: LsfSettings, tech: Tech,
                   explain_pending: bool = False) -> ProbeExecutor:
     from longhaul.lsf import LsfExecutor
 
@@ -188,7 +189,35 @@ def _lsf_executor(settings: "LsfSettings", tech: "Tech",
                        client=client_of() if client_of is not None else None)
 
 
-def farm_max_jobs(tech: "Tech") -> int | None:
+def _pilot_executor(settings: LsfSettings, tech: Tech) -> ProbeExecutor:
+    from longhaul.pilot import PilotExecutor, PilotPool
+    from longhaul.run_dir import current_run_paths
+
+    work_dir = getattr(tech, "farm_dir", None)
+    if work_dir is None:
+        work_dir = current_run_paths().farm_dir
+    pool = getattr(tech, "pilot_pool", None)
+    owned = pool is None or not isinstance(pool, PilotPool) or pool.closed
+    if owned:
+        pool = PilotPool(settings, work_dir)
+        try:
+            tech.pilot_pool = pool
+        except Exception as error:  # noqa: BLE001 - stand-in tech may refuse it
+            logger("lsf").debug("could not attach pilot pool to tech: %s", error)
+    client_of = getattr(tech, "client", None)
+    sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
+        getattr(tech.cfg, "simulator_args", ()))
+    deck_timeout = getattr(tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)
+    return PilotExecutor(
+        settings, pool,
+        simulator_id=tech.transient_backend.simulator_identity,
+        backend_identity=tech.transient_backend.identity,
+        simulator_args=sim_args, deck_timeout_min=deck_timeout,
+        client=client_of() if client_of is not None else None,
+        owns_pool=owned, owner_tech=tech if owned else None)
+
+
+def farm_max_jobs(tech: Tech) -> int | None:
     """The farm cap on pending plus running jobs, or None when local.
 
     In the GUI this is the window's total, split between the running studies;
@@ -225,13 +254,20 @@ def simulation_client(tech):
         return None
 
 
-def study_executor(tech: "Tech") -> ProbeExecutor | None:
-    """The executor a Sweep or Optimize study selects, or None to stay local.
+def run_executor(tech: Tech) -> ProbeExecutor | None:
+    """The executor a Solve, Sweep, Optimize or calibrate run selects.
 
-    Only those two operations call this. Solve never does, so opening the same
-    config in the Solve tab or the GUI leaves interactive work local.
+    None leaves the work local. When ``[execution.lsf]`` is enabled this is
+    the shared pilot executor (``pilot_idle_min > 0``) or the one-job-per-
+    simulation LSF executor (``pilot_idle_min = 0``).
     """
     settings = getattr(tech.cfg, "execution_lsf", None)
     if settings is None or not settings.enabled:
         return None
+    if getattr(settings, "pilot_idle_min", 10.0) > 0:
+        return _pilot_executor(settings, tech)
     return _lsf_executor(settings, tech)
+
+
+# Backwards-compatible name for callers that predate Solve using the farm.
+study_executor = run_executor

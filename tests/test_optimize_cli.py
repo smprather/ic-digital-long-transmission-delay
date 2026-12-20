@@ -403,7 +403,7 @@ def test_the_optimize_command_selects_the_study_executor(
     run_under.cfg = replace(run_under.cfg, execution_lsf=LsfSettings(
         enabled=True, queue="example-batch", project=None,
         max_jobs=2, memory_mb=64,
-        timeout_s=10.0))
+        timeout_s=10.0, pilot_idle_min=0))
     seen = []
 
     def fake_solve(tech, route, limit, cancel=None, batch=None, ledger=None,

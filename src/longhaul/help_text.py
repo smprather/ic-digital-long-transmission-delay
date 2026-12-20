@@ -42,6 +42,9 @@ Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError; 2 bad
 quit now)`; a second exits at once with 130). Machine-readable numbers: use
 --json, do not parse the text summary (units auto-scale). See 'longhaul help
 results'.
+A solve selects the run's executor too: with `[execution.lsf]` enabled Solve
+runs on the farm (pilot jobs by default; `execution.lsf.pilot_idle_min = 0`
+keeps one job per simulation); see 'longhaul help config'.
 --accurate solves twice, as configured and with unreduced cell netlists at
 >= 10 mesh pieces per stage (plus the configured N re-simulated accurately
 when the stage counts differ), and prints one comparison table with signed
@@ -120,8 +123,9 @@ lists every missing config path in one pass; check stops at the first
 load error.
 {_LOG_LINE}
 --local skips the farm section (no LSF job). Without it, an enabled
-[execution.lsf] gets a real sample farm probe. The local sample probe
-never reads or writes the probe cache, so it simulates every time.""",
+[execution.lsf] gets a real sample farm probe and reports the
+pilot_idle_min setting alongside the sample bsub line. The local sample
+probe never reads or writes the probe cache, so it simulates every time.""",
     "sweep": f"""\
 Solves the sweep file's grid, printing the plan (routes, cache hits,
 estimated time) before running, then one line per finished point.
@@ -176,7 +180,9 @@ longhaul version (lossless: version is in the probe key). Lookup is own
 cache then attached caches, newest probes.jsonl first. One summary line
 is printed to stderr and logged; the status bar shows `cache-from: N runs`
 with per-run details in its tooltip, in the warning colour when a pattern
-matched nothing or nothing attached. --resume re-expands stored patterns
+matched nothing or nothing attached. While an LSF pilot pool exists the
+status bar also shows `LSF pilots <running>/<max_jobs> running · <pending>
+pending`. --resume re-expands stored patterns
 (an explicit --cache-from replaces them).
 {_LOG_LINE}
 Exit codes: 0 clean shutdown; 2 bad flags or an unloadable config/study
@@ -222,7 +228,8 @@ Levels, most useful first:
            cache-from warning: a pattern matched nothing or nothing attached)
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
-           sweep/optimize `wave ...` lines, `cache-from '...': ...` summary
+           sweep/optimize `wave ...` lines, `cache-from '...': ...` summary,
+           `LSF pilots ... running · ... pending` pool changes
   DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run details
   VERBOSE  per deck: simulator start/finish pairs, tool --version
            dumps — typically the majority of lines; read only when a
@@ -338,6 +345,11 @@ Traps that cost agents the most time:
     Tools > Configure config.toml > Optimize Table); unknown ids warn once
     and are ignored, check --update removes them, and [gui] never enters
     cache keys or the technology revision.
+  * [execution.lsf] enables farm execution for Solve, Sweep, Optimize and
+    calibrate. pilot_idle_min (default 10 minutes, 0 = one job per
+    simulation) keeps max_jobs long-lived pilot jobs in `<run>/farm/pool`;
+    session close/CLI exit writes `stop` and bkills them. The GUI status
+    bar shows `LSF pilots R/M running · P pending`.
   * Study files' old [sides] left/right form loads with one warning when
     symmetric (identical or both shield); check --update can rewrite the
     old form. The main config has no [sides] table.

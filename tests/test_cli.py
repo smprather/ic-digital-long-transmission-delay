@@ -21,12 +21,14 @@ from longhaul.ngspice import ngspice_identity, run_deck
 from longhaul.sweep_spec import load_sweep
 
 
-def enable_lsf(tech, tmp_path, enabled=True):
+def enable_lsf(tech, tmp_path, enabled=True, *, pilot_idle_min: float | None = None):
     """Give a test tech an [execution.lsf] table without touching the PDK config."""
-    tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
+    settings = LsfSettings(
         enabled=enabled, queue="example-batch", project=None,
-        max_jobs=2, memory_mb=64,
-        timeout_s=10.0))
+        max_jobs=2, memory_mb=64, timeout_s=10.0)
+    if pilot_idle_min is not None:
+        settings = replace(settings, pilot_idle_min=pilot_idle_min)
+    tech.cfg = replace(tech.cfg, execution_lsf=settings)
     return tech
 
 
@@ -58,6 +60,7 @@ def test_check_prints_sample_bsub_when_lsf_enabled(pdk, tmp_path, monkeypatch, c
         timeout_s=tech.cfg.execution_lsf.timeout_s,
     )
     assert f"bsub command: {shlex.join(submit_argv(shown))}" in out
+    assert "lsf pilots: 2 slot(s), idle exit after pilot_idle_min = 10 min" in out
 
 
 def test_check_omits_sample_bsub_when_lsf_disabled(pdk, tmp_path, monkeypatch, capsys):
@@ -725,23 +728,26 @@ def test_a_run_opens_one_technology_revision(fake_cli):
 # --- executor policy at the CLI entry points ----------------------------------
 
 
-def test_the_solve_command_never_selects_a_study_executor(fake_cli, tmp_path,
-                                                          monkeypatch):
-    enable_lsf(fake_cli.tech, tmp_path)
-    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
-                        lambda *a, **k: pytest.fail("Solve built an LSF executor"))
-    monkeypatch.setattr("longhaul.lsf.LsfScheduler",
-                        lambda *a, **k: pytest.fail("Solve built a scheduler"))
+def test_the_solve_command_selects_the_run_executor(fake_cli, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from longhaul.solve import solve as real_solve
+
+    enable_lsf(fake_cli.tech, tmp_path, pilot_idle_min=0)
+    closed = []
+    sentinel = SimpleNamespace(max_jobs=2, close=lambda: closed.append(True))
+    monkeypatch.setattr("longhaul.execution.run_executor", lambda tech: sentinel)
     seen = []
 
-    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
-             **extra):
-        seen.append(extra)
+    def fake_impl(tech, route, max_tran_ns, **kwargs):
+        seen.append(kwargs.get("executor"))
         return canned_result(route, max_tran_ns)
 
-    monkeypatch.setattr("longhaul.cli.solve", fake)
+    monkeypatch.setattr("longhaul.solve._solve_impl", fake_impl)
+    monkeypatch.setattr("longhaul.cli.solve", real_solve)
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
-    assert seen and all("executor" not in extra for extra in seen)
+    assert seen and all(executor is sentinel for executor in seen)
+    assert closed == [True]
 
 
 def test_the_check_command_needs_no_scheduler(fake_cli, tmp_path, monkeypatch):
@@ -754,7 +760,7 @@ def test_the_check_command_needs_no_scheduler(fake_cli, tmp_path, monkeypatch):
 def test_the_sweep_command_selects_the_study_executor(fake_cli, tmp_path, monkeypatch):
     from longhaul.lsf import LsfExecutor
 
-    enable_lsf(fake_cli.tech, tmp_path)
+    enable_lsf(fake_cli.tech, tmp_path, pilot_idle_min=0)
     seen = []
 
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,

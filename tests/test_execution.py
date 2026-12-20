@@ -14,15 +14,16 @@ from longhaul.execution import (
     EdgeFailure,
     LocalExecutor,
     ProbeJob,
-    study_executor,
+    run_executor,
 )
 from longhaul.ngspice import CancelToken
 from longhaul.transient import SimulationOutput
 
 
-def _settings(enabled=True) -> LsfSettings:
+def _settings(enabled=True, *, pilot_idle_min: float = 10.0) -> LsfSettings:
     return LsfSettings(enabled=enabled, queue="q", project=None,
-                       max_jobs=1, memory_mb=1, timeout_s=1.0)
+                       max_jobs=1, memory_mb=1, timeout_s=1.0,
+                       pilot_idle_min=pilot_idle_min)
 
 
 def _tech_with(settings):
@@ -106,41 +107,67 @@ def test_local_executor_names_the_failing_deck():
 def test_study_executor_is_off_without_settings(monkeypatch):
     monkeypatch.setattr("longhaul.execution._lsf_executor",
                         lambda *args: pytest.fail("built an executor"))
-    assert study_executor(_tech_with(None)) is None
+    assert run_executor(_tech_with(None)) is None
 
 
 def test_study_executor_is_off_when_disabled(monkeypatch):
     monkeypatch.setattr("longhaul.execution._lsf_executor",
                         lambda *args: pytest.fail("built an executor"))
-    assert study_executor(_tech_with(_settings(enabled=False))) is None
+    assert run_executor(_tech_with(_settings(enabled=False))) is None
 
 
 def test_study_executor_selects_lsf_when_enabled(monkeypatch):
-    settings = _settings()
+    settings = _settings(pilot_idle_min=0)
     fake = SimpleNamespace(close=lambda: None)
     made = []
     monkeypatch.setattr("longhaul.execution._lsf_executor",
                         lambda selected, tech: made.append(selected) or fake)
     tech = _tech_with(settings)
-    assert study_executor(tech) is fake
+    assert run_executor(tech) is fake
     assert made == [settings]
 
 
-def test_standalone_solve_never_selects_a_study_executor(pdk, tmp_path, monkeypatch):
+def test_run_executor_selects_the_pilot_executor_by_default(tmp_path):
+    from typing import cast
+
+    from longhaul.pilot import PilotExecutor
+    from longhaul.tech import Tech
+
+    settings = _settings()
+    backend = SimpleNamespace(simulator_identity="sim", identity="id")
+    tech = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=settings),
+                           transient_backend=backend,
+                           farm_dir=tmp_path / "farm")
+    executor = run_executor(cast(Tech, tech))
+    try:
+        assert isinstance(executor, PilotExecutor)
+        assert executor.max_jobs == settings.max_jobs
+        assert executor.pool is tech.pilot_pool
+        assert executor.pool.directory == tmp_path / "farm" / "pool"
+        assert executor.owns_pool is True
+    finally:
+        executor.close()
+    assert executor.pool.closed
+    assert tech.pilot_pool is None
+
+
+def test_solve_selects_and_closes_the_run_executor(pdk, tmp_path, monkeypatch):
+    from dataclasses import replace
+
     from helpers import fake_tech, route
 
     from longhaul.probe import ProbeResult
     from longhaul.solve import solve
 
-    # Neither an imported selector nor a directly built LSF executor may appear.
-    monkeypatch.setattr("longhaul.execution.study_executor",
-                        lambda tech: pytest.fail("Solve selected a study executor"))
-    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
-                        lambda *a, **k: pytest.fail("Solve built an LSF executor"))
+    closed = []
+    sentinel = SimpleNamespace(max_jobs=2, close=lambda: closed.append(True))
+    monkeypatch.setattr("longhaul.execution.run_executor", lambda tech: sentinel)
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, execution_lsf=_settings(enabled=True))
+    seen = []
 
     def fake_simulate(tech_, route_, n, cancel=None, **extra):
-        assert "executor" not in extra
+        seen.append(extra.get("executor"))
         return ProbeResult(
             key=f"k{n}", n_stages=n, stage_length_um=route_.length_um / n,
             delay_rise_s=1e-10, delay_fall_s=1e-10, tran_rise_s=(1e-11,) * n,
@@ -149,6 +176,8 @@ def test_standalone_solve_never_selects_a_study_executor(pdk, tmp_path, monkeypa
 
     result = solve(tech, route(pdk), 1.0, simulate_fn=fake_simulate, batch=1)
     assert result.status == "met"
+    assert seen and all(executor is sentinel for executor in seen)
+    assert closed == [True]
 
 
 def test_local_executor_takes_one_slot_per_edge_deck():
@@ -259,20 +288,25 @@ def test_study_executor_passes_the_run_client(monkeypatch):
     monkeypatch.setattr("longhaul.lsf.LsfExecutor", FakeLsfExecutor)
     backend = SimpleNamespace(simulator_identity="sim", identity="id")
     client = object()
+    settings = _settings(pilot_idle_min=0)
     tech = SimpleNamespace(
-        cfg=SimpleNamespace(execution_lsf=_settings()),
+        cfg=SimpleNamespace(execution_lsf=settings),
         transient_backend=backend, client=lambda: client)
-    study_executor(cast(Tech, tech))
+    run_executor(cast(Tech, tech))
     assert captured["client"] is client
 
     captured.clear()
-    bare = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=_settings()),
+    bare = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=settings),
                            transient_backend=backend)
-    study_executor(cast(Tech, bare))
+    run_executor(cast(Tech, bare))
     assert captured["client"] is None
 
 
 def test_lsf_executor_uses_the_tech_farm_dir(monkeypatch, tmp_path):
+    from typing import cast
+
+    from longhaul.tech import Tech
+
     captured = {}
 
     class FakeLsfExecutor:
@@ -281,51 +315,16 @@ def test_lsf_executor_uses_the_tech_farm_dir(monkeypatch, tmp_path):
 
     monkeypatch.setattr("longhaul.lsf.LsfExecutor", FakeLsfExecutor)
     backend = SimpleNamespace(simulator_identity="sim", identity="id")
-    settings = _settings()
+    settings = _settings(pilot_idle_min=0)
     # Farm jobs always stage under the tech's farm dir (the explicit run's),
     # never the ambient current run's farm dir.
     tech = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=settings),
                            transient_backend=backend,
                            farm_dir=tmp_path / "tech-farm")
-    study_executor(tech)
+    run_executor(cast(Tech, tech))
     assert captured["work_dir"] == tmp_path / "tech-farm"
     # A stand-in tech with no farm_dir at all keeps the ambient fallback.
     bare = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=settings),
                            transient_backend=backend)
-    study_executor(bare)
+    run_executor(cast(Tech, bare))
     assert captured["work_dir"] is None
-
-
-def test_solve_stays_local_with_lsf_enabled(pdk, tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    from helpers import fake_tech, route
-
-    from longhaul.compute import FARM
-    from longhaul.probe import ProbeResult
-    from longhaul.solve import solve
-
-    monkeypatch.setattr("longhaul.execution.study_executor",
-                        lambda tech: pytest.fail("Solve selected a study executor"))
-    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
-                        lambda *a, **k: pytest.fail("Solve built an LSF executor"))
-    tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(pdk.cfg, execution_lsf=_settings(enabled=True))
-    budget = ComputeBudget(farm=4, preparation=1)
-    client = budget.client("solve", interactive=True)
-    tech.compute = budget
-    tech.compute_client = client
-    tech.client = lambda: client
-
-    def fake_simulate(tech_, route_, n, cancel=None, **extra):
-        assert "executor" not in extra
-        assert client.held(FARM) == 0
-        return ProbeResult(
-            key=f"k{n}", n_stages=n, stage_length_um=route_.length_um / n,
-            delay_rise_s=1e-10, delay_fall_s=1e-10, tran_rise_s=(1e-11,) * n,
-            tran_fall_s=(1e-11,) * n, run_dir=tmp_path, seconds=0.1,
-            ngspice_runs=1, cached=False)
-
-    result = solve(tech, route(pdk), 1.0, simulate_fn=fake_simulate, batch=1)
-    assert result.status == "met"
-    assert client.held(FARM) == 0

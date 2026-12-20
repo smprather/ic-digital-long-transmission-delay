@@ -277,9 +277,9 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.abort_on_failure` | No | `bool` | `false` | Stop sweep/optimize on first failed point/candidate | Yes |
 | `execution.local_max_jobs` | No | `int` | `0` (`>= 0`) | A positive number caps simultaneous local simulator launches, including interactive Solve and coarse-stage solves. `0` uses automatic scheduling. | — |
 | `execution.lsf` | No | `table` | `None` | If present, **validated even when `enabled = false`** | — |
-| `execution.lsf.enabled` | if table | `bool` | — | Enables LSF farm dispatch for sweeps/optimize | — |
+| `execution.lsf.enabled` | if table | `bool` | — | Enables LSF farm dispatch for Solve, Sweep, Optimize and calibrate | — |
 | `execution.lsf.queue` | if table | `str` | non-empty | `-q` LSF queue | — |
-| `execution.lsf.max_jobs` | if table | `int` | `>= 1` | Concurrent pending+running farm jobs | — |
+| `execution.lsf.max_jobs` | if table | `int` | `>= 1` | Farm job slots: pilot jobs (or pending+running jobs when pilots are off) | — |
 | `execution.lsf.memory_mb` | if table | `int` | `>= 1` | `-R rusage[mem=...]` reservation (MB) | — |
 | `execution.lsf.timeout_s` | if table | `float` | finite `> 0` | Per-job timeout including queue wait. Rounded up to whole minutes for `-W`. | — |
 | `execution.lsf.project` | No | `str` | `None` | Optional `-P` LSF project | — |
@@ -290,18 +290,40 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.lsf.env` | No | `list[str]` | `[]` | Env **var names** only (`[A-Za-z_][A-Za-z0-9_]*`), never values | — |
 | `execution.lsf.select` | No | `str` | `None` | Bare LSF select expr (`"type==X86_64"`, **no** `select[...]`) | — |
 | `execution.lsf.stage_inputs` | No | `bool` | `true` | `true` stages inputs under run's `farm/`; `false` reads in place | — |
+| `execution.lsf.pilot_idle_min` | No | `float` | `10.0` (`>= 0`) | Minutes a pilot job waits for its next simulation; `0` disables pilots (one job per simulation, the pre-pilot path) | — |
 
 In the GUI, open **Tools → Configure config.toml → Execution** to set the local
 cap, edit `spice.deck_timeout_min` (per-deck simulator timeout, `0` = no limit)
-and configure LSF. LSF applies to Sweep and Optimize. Interactive Solve
-and coarse stage solves run locally. The LSF cap counts pending and running
-jobs together across the window's studies. A positive local cap also lets
-independent local Sweep points run concurrently. The Stage Search setting `solve.probe_window` is the minimum width of a
-stage-count search round; the slots handed to the solve widen the round
-window. A single solve gets all local slots (or its study's shared farm
-slots); Sweep and Optimize waves split their slots across points in flight
-(`batch = max(1, slots // points in flight)`), so concurrent probes never
-exceed the local or farm cap or the GUI's shared compute budget.
+and configure LSF, including `pilot_idle_min` (always shown). LSF applies to
+Solve, Sweep, Optimize and calibrate; coarse stage solves and all other local
+preparation still run locally. The LSF cap counts pending and running jobs (or
+pilot slots) together across the window's studies. A positive local cap also
+lets independent local Sweep points run concurrently. The Stage Search setting
+`solve.probe_window` is the minimum width of a stage-count search round; the
+slots handed to the solve widen the round window. A single solve gets all
+local slots (or its run's shared farm slots); Sweep and Optimize waves split
+their slots across points in flight (`batch = max(1, slots // points in
+flight)`), so concurrent simulations never exceed the local or farm cap or the
+GUI's shared compute budget.
+
+With `pilot_idle_min > 0` (the default) the farm keeps up to `max_jobs` pilot
+jobs alive, one per slot, submitted in the background when a GUI session loads
+the config or a CLI `solve`/`sweep`/`optimize` starts. Each pilot runs
+`python -m longhaul.farm_pilot <run>/farm/pool`; it claims the oldest request
+in `<pool>/queue/` by atomic rename into `<pool>/claimed/<pilot>/`, runs the
+same request code as `farm_worker`, heartbeats every 5 s and writes the
+response atomically. It exits after `pilot_idle_min` with no claim, when
+`<pool>/session.heartbeat` is older than 3 x 5 s, or when `<pool>/stop`
+appears. A pilot's scheduler wall limit is `max(timeout_s, 12 h)` (the
+`12 h` lifetime cap is a fixed constant, long enough to outlive the idle
+window and any configured job timeout). A request cancelled while unclaimed is
+removed from `queue/`; a running one gets `<pool>/cancel/<request id>` and the
+pilot kills its own simulator process group. Closing the GUI session or
+exiting the CLI writes `stop` and `bkill`s pending/running pilots. The GUI
+status bar shows `LSF pilots <running>/<max_jobs> running · <pending> pending`
+(running and pending pilot jobs) while a pool exists, and CLI logs record pool
+changes at INFO.
+`pilot_idle_min = 0` keeps the one-job-per-simulation path exactly as before.
 
 The LSF launcher supports queue (`-q`), project (`-P`), slots (`-n`), resource
 selection and memory reservation (`-R`), hard memory limit (`-M`), and wall
@@ -522,6 +544,7 @@ slots = 2
 select = "type==LINUX64"
 env = ["CDS_LIC_FILE", "SPECTRE_DEFAULTS"]
 stage_inputs = true
+pilot_idle_min = 10.0
 ```
 
 ---

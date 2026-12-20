@@ -572,6 +572,23 @@ def test_doctor_reports_the_staging_mode(pdk, tmp_path, monkeypatch):
     assert "same absolute path" in shown.text
 
 
+def test_doctor_reports_the_pilot_setting(pdk, tmp_path, monkeypatch):
+    cfg = _demo_copy(tmp_path)
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(pilot_idle_min=10.0))
+    code, lines, _r = _run(cfg)
+    assert code == 0
+    shown = next(c.text for c in _checks(lines, "ok")
+                 if c.text.startswith("LSF pilots:"))
+    assert "pilot_idle_min = 10" in shown and "wall cap 12 h" in shown
+
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(pilot_idle_min=0.0))
+    code, lines, _r = _run(cfg)
+    assert code == 0
+    shown = next(c.text for c in _checks(lines, "ok")
+                 if c.text.startswith("LSF pilots:"))
+    assert "disabled" in shown and "pilot_idle_min = 0" in shown
+
+
 def test_sample_line_reports_filesystem_lag(pdk, tmp_path, monkeypatch):
     _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings())
     code, lines, _r = _run(_demo_copy(tmp_path))

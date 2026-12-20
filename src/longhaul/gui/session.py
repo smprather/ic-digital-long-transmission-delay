@@ -16,6 +16,7 @@ from PyQt6.QtCore import QCoreApplication, Qt, QThread, pyqtSignal
 from longhaul import config_update
 from longhaul.cache import run_settings
 from longhaul.cache_from import attach, resolve_cache_from
+from longhaul.config import load_config
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import LibertyCache
 from longhaul.load_progress import LoadProgress
@@ -77,6 +78,7 @@ class GuiSession:
         self._resume_window_layout: dict | None = None
         self.liberty_cache = liberty_cache if liberty_cache is not None else LibertyCache()
         self._closing = False
+        self.pilot_pool = None
         if run is not None:
             self.run = run
             set_run_paths(run)
@@ -119,6 +121,41 @@ class GuiSession:
         if self._closing and not self._retired:
             self._detach_log_now()
 
+    def _close_pilot_pool(self) -> None:
+        pool, self.pilot_pool = self.pilot_pool, None
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception as error:  # noqa: BLE001 - shutdown must finish
+                logger("gui").warning("closing the LSF pilot pool failed: %s", error)
+
+    def _prepare_pilot_pool(self) -> None:
+        """Start a pilot pool as soon as the config names an enabled LSF table.
+
+        The quick config parse happens before load_tech so pilot submissions
+        run in the background while Liberty and wire setup load.
+        """
+        try:
+            cfg = load_config(self.config_path)
+        except Exception:  # noqa: BLE001 - load_tech will report the real error
+            return
+        settings = getattr(cfg, "execution_lsf", None)
+        if settings is None or not settings.enabled or settings.pilot_idle_min <= 0:
+            self._close_pilot_pool()
+            return
+        pool = self.pilot_pool
+        if (pool is not None and not getattr(pool, "closed", False)
+                and getattr(pool, "settings", None) == settings
+                and Path(getattr(pool, "farm_dir", "")) == Path(self.run.farm_dir)):
+            pool.ensure_started()
+            return
+        self._close_pilot_pool()
+        from longhaul.pilot import PilotPool
+
+        pool = PilotPool(settings, self.run.farm_dir)
+        pool.start()
+        self.pilot_pool = pool
+
     def close(self) -> None:
         """Detach and close the session-owned log handler, if any.
 
@@ -126,6 +163,7 @@ class GuiSession:
         is deferred until Qt destroys it: its threads may still log, and
         closing their handler under them loses (or races) that record.
         """
+        self._close_pilot_pool()
         if self._cancel_token is not None:
             self._cancel_token.cancel()
         worker = self._load_worker
@@ -172,9 +210,15 @@ class GuiSession:
         solve_file = load_solve(self.solve_path) if self.solve_path is not None else None
         sweep = load_sweep(self.sweep_path) if self.sweep_path is not None else None
         problem = load_problem(self.opt_path) if self.opt_path is not None else None
+        self._prepare_pilot_pool()
         tech = load_tech(self.config_path, cache_dir=self.run.cache_dir,
                          liberty_cache=self.liberty_cache,
                          progress=progress, cancel=cancel, run=self.run)
+        if self.pilot_pool is not None:
+            try:
+                tech.pilot_pool = self.pilot_pool
+            except Exception as error:  # noqa: BLE001 - stand-in tech may refuse it
+                logger("gui").debug("could not attach pilot pool to tech: %s", error)
         if self.cache_from:
             report = resolve_cache_from(
                 self.cache_from, run_settings(tech),

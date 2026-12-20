@@ -224,7 +224,8 @@ uv run longhaul check --config configs/sg13cmos5l_slow.toml
 It prints the PVT corner, the `Wire RC` backend summary, the Liberty
 libraries, every catalog cell, catalog warnings and the routing layers, plus
 `simulator args` / `deck lines` when those are set, an LSF `bsub command:`
-preview when `[execution.lsf]` is enabled, and a `log:` path. The shipped
+preview and `lsf pilots:` line when `[execution.lsf]` is enabled, and a
+`log:` path. The shipped
 config simulates the slow corner (SS, 1.08 V, 125 °C). See the
 [Config authoring guide](docs/config-guide.md) for the complete `config.toml`
 and PDK bring-up reference, including for coding agents. Only cells matching `[cells] regex` are parsed from each library, in
@@ -1558,7 +1559,10 @@ cache-from 'longhaul/runs/*': 41 runs, 9 attached (3120 probes for this config);
 ```
 
 The status bar then carries a permanent `cache-from: N runs` label (N
-attached), with the summary and one line per run in its tooltip. A warning is
+attached), with the summary and one line per run in its tooltip. While an LSF
+pilot pool exists it also shows `LSF pilots <running>/<max_jobs> running ·
+<pending> pending` (running pilots and queued requests), refreshed live and
+hidden when the pool closes. A warning is
 logged at WARNING level and colours the label as a warning only when a
 pattern matched nothing (`cache-from: no run matched 'x'`) or nothing could
 be attached (`cache-from: no usable run; probes will all be simulated`); the
@@ -2465,14 +2469,17 @@ The Solve tab pauses while an optimization runs and comes back when it ends.
 
 ## Farm execution (LSF)
 
-Sweep and Optimize can run their probes on an LSF farm. It is opt-in and off
-by default: without an `[execution.lsf]` table (or with `enabled = false`) every
-operation stays local. Standalone Solve and the GUI's Solve tab always stay
-local, even when they open the same config, because submission and queue
-latency can dominate a short interactive solve; the solves inside a Sweep or
-Optimize inherit that study's executor. A standalone solve uses all its local
-slots (`execution.local_max_jobs` when positive, else one per worker); a
-study solve receives its share of the farm or local slots. Run `longhaul doctor --config X`
+Solve, Sweep, Optimize and calibrate can run their simulations on an LSF farm.
+It is opt-in and off by default: without an `[execution.lsf]` table (or with
+`enabled = false`) every operation stays local. When enabled, the default is a
+pool of long-lived pilot jobs: one per `max_jobs` slot, holding the slot
+between simulations so a solve or a wave does not pay LSF scheduling and
+dispatch latency for every simulation. `pilot_idle_min` (default `10` minutes,
+`0` disables pilots) is how long a pilot waits for its next request before
+exiting; `0` restores the one-job-per-simulation path byte for byte. A single
+solve gets all the configured slots (`max_jobs` on the farm or
+`execution.local_max_jobs`/one per worker locally); a study solve receives
+its share of the same slots. Run `longhaul doctor --config X`
 (see [Diagnosing a config](#diagnosing-a-config)) to check this setup end to
 end, including a real sample job, before a study does.
 
@@ -2483,7 +2490,8 @@ Search** page edits `solve.probe_window`, `solve.stimulus_ramp_ns`,
 `solve.max_tran_range_ns`, `path.mesh`, `solve.tran_step_divisor` and
 `path.mesh_rc_fraction`. Its **Execution**
 page edits `spice.deck_timeout_min` (per-deck simulator timeout in minutes,
-`0` = no timeout), enables LSF and edits its submission options. Use
+`0` = no timeout), enables LSF and edits every submission option, including
+`pilot_idle_min`. Use
 `execution.local_max_jobs` to cap simultaneous local simulator launches
 independently of the farm cap. Set it to `0` for automatic scheduling. A
 positive limit lets independent local Sweep points run concurrently.
@@ -2493,13 +2501,14 @@ positive limit lets independent local Sweep points run concurrently.
 enabled = true
 queue = "example-batch"
 project = "example-project"       # optional
-max_jobs = 50                    # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
+max_jobs = 50                    # job slots: the window's total pilot pool in the GUI, one study's in the CLI
 memory_mb = 1024                 # rusage[mem=...] reservation
-timeout_s = 900                  # per job, queue wait included
+timeout_s = 900                  # per simulation, queue wait included
 # slots = 2                      # edge processes on one host (default 2)
 # memory_limit_mb = 2048         # an enforced -M limit, separate from the reservation
 # poll_interval_s = 5.0
 # grace_s = 60.0                 # shared-filesystem visibility after DONE
+# pilot_idle_min = 10.0          # pilot idle exit in minutes; 0 = one job per simulation
 # env = ["SPICE_LIB_DIR"]        # names forwarded to the job, never their values
 # select = "type==X86_64"        # bare expression; select[...] comes first in -R
 # stage_inputs = false           # false: jobs read the original files in place
@@ -2508,50 +2517,79 @@ timeout_s = 900                  # per job, queue wait included
 Memory values are sent with an explicit `M` suffix, so the cluster's
 `LSF_UNIT_FOR_LIMITS` setting never has to be copied into this file.
 
-Each admitted, uncached probe is one `bsub` job with its cycle deck in it; the
-coordinator keeps cache lookup, duplicate-probe sharing, measurement
-validation and publication. `bjobs` tracks the job and `bkill`
-cancels only jobs this study submitted, including on timeout and cancellation.
-Scheduler timings (queue wait, worker runtime, transfer) are recorded as
-provenance in `probes.jsonl`, never in the numerical cache key, so local and
-farm runs reuse the same cached probes.
+With the default `pilot_idle_min > 0`, `[execution.lsf]` keeps up to
+`max_jobs` pilot jobs alive, one per slot, submitted in the background as soon
+as a GUI session loads the config or a CLI `solve`/`sweep`/`optimize` starts,
+so they can land while Liberty and wire setup run. Each pilot runs
+`python -m longhaul.farm_pilot <run>/farm/pool`; it claims the oldest request
+in `<pool>/queue/` by atomic rename into `<pool>/claimed/<pilot>/`, runs it
+with the same `farm_worker` code as the one-shot path, and writes its response
+atomically. It touches a heartbeat every 5 s and exits after `pilot_idle_min`
+with no claim, when `<pool>/session.heartbeat` is older than 3 x 5 s, or when
+`<pool>/stop` appears. The pool resubmits to keep `max_jobs` pilots while there
+is queued work; a pilot that exited idle is only replaced when work arrives.
+A request whose pilot stops heartbeating for more than 30 s while claimed is
+requeued once, then fails. Each pilot job uses the same `bsub` line as a
+simulation job (queue, project, memory, slots, select, environment allowlist)
+with its wall limit `max(timeout_s, 12 h)`.
+
+Requests waiting while no pilot has landed stay in `queue/`; cancelling one
+removes it from the queue if unclaimed, otherwise writes
+`<pool>/cancel/<request id>` so the pilot kills its own simulator process
+group and writes a cancelled response. Closing a GUI session or exiting a CLI
+command writes `stop` and `bkill`s every pilot still pending or running. While
+a pool exists the GUI status bar shows
+`LSF pilots 38/50 running · 12 pending` (running pilot jobs out of `max_jobs`,
+and pilot jobs still pending in the scheduler), and the run log records pool
+changes at INFO. Scheduler
+timings from each request are recorded as provenance in `probes.jsonl`, never
+in the numerical cache key, so local and farm runs reuse the same cached
+probes.
+
+With `pilot_idle_min = 0` the farm submits one `bsub` job per admitted,
+uncached simulation and tracks it with `bjobs`; `bkill` cancels only jobs this
+run submitted, including on timeout and cancellation. `pilot_idle_min = 0`
+keeps the one-job-per-simulation path unchanged; the same request validation,
+retry and failed-deck packrat rules apply on both paths.
 
 In a Sweep, every planned point is eligible from the start: point solves run
-concurrently through the one study executor, and each point is reported as it
-finishes. `max_jobs` caps pending plus running probe jobs across the whole
+concurrently through the one run executor, and each point is reported as it
+finishes. `max_jobs` caps pending plus running farm jobs across the whole
 sweep, so freed slots refill from the next point's probes instead of waiting
 for the current point to end. Concurrent points (on the farm, or with a
 positive local cap) share the slots in flight:
 `batch = max(1, slots // runnable points in the prefix)`. (In the GUI the cap
 is the window's total, split between the running studies; in the CLI it caps
 the one study.)
-Cached probes submit nothing, and cancelling
-stops new submissions, kills only this study's queued and running jobs, and
-keeps the points that already finished. With automatic local scheduling, Sweep
-visits one route point at a time and that point uses all local slots.
+Cached probes submit nothing, and cancelling removes queued requests or cancels
+running ones, keeping the points that already finished. With automatic local
+scheduling, Sweep visits one route point at a time and that point uses all
+local slots.
 
 An LSF Optimize likewise keeps up to `max_jobs` candidates in flight. Before its
 first probe, each point or candidate extracts its wire and cells on the submit
 host (Magic, then the reducer); that local work is capped at half the machine's
-workers however large `max_jobs` is, and only the probes scale with the farm.
+workers however large `max_jobs` is, and only the simulations scale with the
+farm.
 
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
-Python environment and simulator on the execution hosts. Farm jobs always
-stage under the run's own farm directory, `<root>/runs/<run-id>/farm`
-under the launch umbrella (`--root`/`$LONGHAUL_ROOT`, default
-`<launch-dir>/longhaul`) — there is no configurable staging directory any
+Python environment and simulator on the execution hosts. Farm jobs and the
+pilot pool always live under the run's own farm directory,
+`<root>/runs/<run-id>/farm` under the launch umbrella
+(`--root`/`$LONGHAUL_ROOT`, default `<launch-dir>/longhaul`; pilots use its
+`pool/` subdirectory) — there is no configurable staging directory any
 more (naming one in `[execution.lsf]` is a config error) — so launch from a
 directory on a shared filesystem mounted at the same absolute path on the submit
 and execution hosts: the request points the worker at staged input files by
 their absolute paths under that farm directory. Staging
-copies every file a deck references into the job directory; with
-`stage_inputs = false` nothing is copied and decks point at the originals by
-absolute path instead, so every model file (and anything it includes) must be
-visible at the same absolute path on the execution hosts — `longhaul doctor`
-checks exactly that with its sample job. `select` adds a host requirement as
-the first term of the `-R` resource string, e.g. `type==X86_64` for hosts of
-one architecture. Each job lives
-in a private (`0700`) directory there; failed directories are kept for their
+copies every file a deck references into the job directory (or request
+directory); with `stage_inputs = false` nothing is copied and decks point at
+the originals by absolute path instead, so every model file (and anything it
+includes) must be visible at the same absolute path on the execution hosts —
+`longhaul doctor` checks exactly that with its sample job. `select` adds a
+host requirement as the first term of the `-R` resource string, e.g.
+`type==X86_64` for hosts of one architecture. Each job/request directory lives
+in a private (`0700`) tree there; failed directories are kept for their
 scheduler logs and pruned after seven days, and successful ones are removed as
 soon as the result is back. When a simulator fails on the farm, the worker
 keeps that edge's deck and logs in the job's `result/` directory as
@@ -2661,7 +2699,7 @@ from `--root PATH`, else `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`:
   logs/           # one log per invocation (<command>.log); GUI uses gui.log + study logs
   tmp/            # scratch, matplotlib config, doctor staging
   assets/         # space-free symlink aliases for paths containing spaces
-  farm/           # LSF job directories
+  farm/           # LSF job/request directories and the pilot pool (farm/pool)
   sweeps/         # timestamp-name sweep run directories
   optimizations/  # timestamp-name optimize run directories
 ```
@@ -2867,8 +2905,11 @@ src/longhaul/
   lpe_library.py    multi-cell prebuilt library splitting
   reduce.py         the vendored reducer's interface
   ngspice.py        run decks, parse measurements, cancel
-  execution.py      local/LSF probe executor seam
+  execution.py      local/LSF probe executor seam and run_executor
   lsf.py            LSF scheduler client/executor
+  pilot.py          LSF pilot pool and pilot executor
+  farm_worker.py    one-shot farm request worker
+  farm_pilot.py     long-lived pilot worker loop
   outputs.py        one vocabulary for every number
   sweep.py          sweep planner/runner; sweep_spec.py schema; sweep_io.py exports
   optimize.py       optimizer search; optimize_spec.py schema; optimize_io.py exports

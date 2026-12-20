@@ -88,7 +88,7 @@ def test_search_selects_and_closes_the_study_executor(pdk, tmp_path, monkeypatch
 
     closed = []
     sentinel = SimpleNamespace(close=lambda: closed.append(True))
-    monkeypatch.setattr("longhaul.optimize.study_executor", lambda tech: sentinel)
+    monkeypatch.setattr("longhaul.optimize.run_executor", lambda tech: sentinel)
     tech = fake_tech(pdk, tmp_path)
     base = landscape(tech)
     seen = []

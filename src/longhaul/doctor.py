@@ -24,6 +24,7 @@ from pathlib import Path
 from longhaul.config import ConfigError, load_config
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
+from longhaul.farm_worker import PILOT_LIFETIME_CAP_S
 from longhaul.liberty import find_libraries, liberty_pool_plan
 from longhaul.logging_setup import logger
 from longhaul.lsf import (
@@ -484,6 +485,12 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
     else:
         ok("inputs read in place (stage_inputs = false): every input must be at the "
            "same absolute path on the execution hosts")
+    if settings.pilot_idle_min > 0:
+        ok(f"LSF pilots: up to {settings.max_jobs} concurrent, idle exit after "
+           f"pilot_idle_min = {settings.pilot_idle_min:g} min, "
+           f"wall cap {PILOT_LIFETIME_CAP_S / 3600:g} h")
+    else:
+        ok("LSF pilots: disabled (pilot_idle_min = 0: one job per simulation)")
     # Shown before the run, so a bsub refusal (queue, project, select) has it
     # beside the error. The name and directory are generated per job.
     shown = job_spec(settings, name=JOB_NAME_PLACEHOLDER,

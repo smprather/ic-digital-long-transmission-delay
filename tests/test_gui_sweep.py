@@ -1627,7 +1627,7 @@ def test_the_done_summary_counts_points_not_probes(qtbot, pdk, tmp_path):
 
 def test_a_gui_sweep_inherits_the_study_executor(qtbot, pdk, tmp_path):
     from longhaul.config import LsfSettings
-    from longhaul.lsf import LsfExecutor
+    from longhaul.pilot import PilotExecutor
 
     tech = fake_tech(pdk, tmp_path)
     tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
@@ -1648,7 +1648,7 @@ def test_a_gui_sweep_inherits_the_study_executor(qtbot, pdk, tmp_path):
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
-    assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
+    assert seen and all(isinstance(executor, PilotExecutor) for executor in seen)
 
 
 def test_a_sweep_forwards_the_sigma_override(qtbot, pdk, tmp_path):

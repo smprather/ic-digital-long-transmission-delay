@@ -17,7 +17,7 @@ from longhaul.execution import (
     farm_max_jobs,
     simulation_client,
     simulation_slots,
-    study_executor,
+    run_executor,
 )
 from longhaul.grid import spaced
 from longhaul.logging_setup import logger
@@ -1316,13 +1316,13 @@ def search(schedule: Schedule, problem: Problem, *,
            clock: Callable[[], float] | None = None,
            on_flight: Callable[[int], None] | None = None,
            on_simulations: Callable[[int], None] | None = None) -> OptimizeResult:
-    """Run the search, selecting the study's executor and closing what it created.
+    """Run the search, selecting the run's executor and closing what it created.
 
-    Only Optimize calls this, so an LSF executor configured for the study never
-    reaches a standalone Solve.
+    Solve, Sweep, Optimize and calibrate all select the configured executor;
+    when LSF is enabled this search and its probes share the run's farm path.
     """
     owned = executor is None
-    selected = study_executor(schedule.tech) if owned else executor
+    selected = run_executor(schedule.tech) if owned else executor
     sim_client = simulation_client(schedule.tech)
     listening = (on_simulations is not None and sim_client is not None
                  and hasattr(sim_client, "add_listener"))

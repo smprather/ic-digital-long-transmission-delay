@@ -29,6 +29,13 @@ from longhaul.spectre import run_spectre_deck, spectre_identity
 REQUEST_VERSION = 3
 RESPONSE_VERSION = 3
 
+# Pilot pool timing. The protocol is shared by the session (pilot.py) and the
+# worker host (farm_pilot.py), so both read these constants.
+PILOT_HEARTBEAT_S = 5.0
+SESSION_HEARTBEAT_STALE_S = 3 * PILOT_HEARTBEAT_S  # 15 s without a session heartbeat
+PILOT_STALE_S = 30.0  # a pilot claimed a request but stopped heartbeating
+PILOT_LIFETIME_CAP_S = 12 * 3600.0  # pilot wall limit floor: at least 12 h
+
 
 def _deck(edge: str, attempt: dict) -> Deck:
     return Deck(text=attempt["text"], edge=edge, n_stages=attempt["n_stages"],
@@ -58,7 +65,8 @@ def _accepts_keyword(fn, keyword: str) -> bool:
 
 def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn,
               simulator_args: tuple[str, ...] = (),
-              deck_timeout_min: float | None = None) -> dict:
+              deck_timeout_min: float | None = None,
+              cancel=None) -> dict:
     """Run one edge's attempts in order, keeping the first that measures fully."""
     edge = item["edge"]
     for index, attempt in enumerate(item["attempts"]):
@@ -73,7 +81,7 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn,
             if (deck_timeout_min is not None
                     and _accepts_keyword(run_deck_fn, "deck_timeout_min")):
                 kwargs["deck_timeout_min"] = deck_timeout_min
-            output = run_deck_fn(deck, scratch, None, **kwargs)
+            output = run_deck_fn(deck, scratch, cancel, **kwargs)
         except MeasurementMissing:
             # Keep the failed attempt's deck and logs, then retry longer.
             for suffix in ("sp", "log", "spectre.log"):
@@ -102,7 +110,8 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn,
     raise SimulationFailed(f"{edge}: every attempt missed a measurement")
 
 
-def run_request(request_path: Path, response_path: Path, *, backends=None) -> int:
+def run_request(request_path: Path, response_path: Path, *, backends=None,
+                cancel=None) -> int:
     """Run one request and write its response; returns a process exit code.
 
     `backends` maps a backend name to its `(run_deck_fn, identity_fn)` pair;
@@ -151,7 +160,7 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
         with ThreadPoolExecutor(max_workers=len(request["edges"]) or 1) as pool:
             futures = {item["edge"]: pool.submit(
                 _run_edge, item, scratch, result_dir, run_deck_fn, sim_args,
-                deck_timeout_min)
+                deck_timeout_min, cancel)
                 for item in request["edges"]}
         edges = {edge: future.result() for edge, future in futures.items()}
         # This host's own identity, computed here and not echoed from the request.

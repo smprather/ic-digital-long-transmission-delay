@@ -32,7 +32,7 @@ def test_sweep_selects_and_closes_the_study_executor(pdk, tmp_path, monkeypatch)
 
     closed = []
     sentinel = SimpleNamespace(close=lambda: closed.append(True))
-    monkeypatch.setattr("longhaul.sweep.study_executor", lambda tech: sentinel)
+    monkeypatch.setattr("longhaul.sweep.run_executor", lambda tech: sentinel)
     seen = []
 
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,

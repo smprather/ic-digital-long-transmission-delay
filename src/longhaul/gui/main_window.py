@@ -334,6 +334,7 @@ class MainWindow(QMainWindow):
         self._reload_panel: LoadProgressPanel | None = None
         self._reload_progress: QtLoadProgress | None = None
         self.cache_from_label: QLabel | None = None
+        self.pilot_label: QLabel | None = None
         # The window's one compute budget, installed before any tab exists:
         # Solve, Sweep and Optimize draw their slots from it at once.
         tech.compute = window_budget(tech.workers, farm_max_jobs(tech),
@@ -795,8 +796,13 @@ class MainWindow(QMainWindow):
 
         self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
+        self._pilot_timer = QTimer(self)
+        self._pilot_timer.setInterval(200)
+        self._pilot_timer.timeout.connect(self._update_pilot_label)
+        self._pilot_timer.start()
         self._refresh_side_plan()
         self._update_cache_from_label()
+        self._update_pilot_label()
         self._schedule()
 
     def preload(self, solve: SolveFile | None = None,
@@ -845,6 +851,38 @@ class MainWindow(QMainWindow):
         if style is not None:
             style.unpolish(label)
             style.polish(label)
+
+    def _pilot_pool(self):
+        pool = getattr(self.session, "pilot_pool", None)
+        if pool is not None:
+            return pool
+        return getattr(self.tech, "pilot_pool", None)
+
+    def _update_pilot_label(self) -> None:
+        pool = self._pilot_pool()
+        if pool is None or getattr(pool, "closed", False):
+            if self.pilot_label is not None:
+                self.pilot_label.setVisible(False)
+            return
+        label = self.pilot_label
+        if label is None:
+            label = QLabel(self)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            status_bar = self.statusBar()
+            assert status_bar is not None
+            status_bar.addPermanentWidget(label)
+            self.pilot_label = label
+        text = pool.status_text()
+        if label.text() != text:
+            label.setText(text)
+        stats = pool.stats()
+        label.setToolTip(
+            f"{stats.running} of {stats.total} pilot slots running, "
+            f"{stats.pending} pending pilot(s), {stats.active_pilots} active, "
+            f"{stats.pending_requests} queued request(s)")
+        label.setVisible(True)
+        if not self._pilot_timer.isActive():
+            self._pilot_timer.start()
 
     def capture_state(self) -> dict:
         """Snapshot the window, Solve, Sweep, and Optimize tabs for `--resume`."""
@@ -2782,6 +2820,7 @@ class MainWindow(QMainWindow):
 
     def _close(self, event: QCloseEvent) -> None:
         self._closing = True
+        self._pilot_timer.stop()
         self._timer.stop()
         self.jobs.close()  # cancels every job and refuses new ones
         for worker in list(self._workers):

@@ -85,14 +85,16 @@ class LsfSettings:
     """The optional LSF executor's site settings.
 
     Independent of the simulator configuration: an absent or disabled table
-    leaves every operation local, and only Sweep and Optimize select it. The
-    values are tuning knobs, not sizing guarantees.
+    leaves every operation local. When enabled, Solve, Sweep, Optimize and
+    calibrate select it; with ``pilot_idle_min > 0`` their requests share a
+    pool of pilot jobs, while ``pilot_idle_min = 0`` submits one job per
+    simulation as before. The values are tuning knobs, not sizing guarantees.
     """
 
     enabled: bool
     queue: str
     project: str | None
-    max_jobs: int  # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
+    max_jobs: int  # pending plus running farm jobs: the window's total in the GUI, one study's in the CLI
     memory_mb: int
     timeout_s: float  # per job, queue wait included
     slots: int = 2  # edge processes, one host
@@ -102,6 +104,7 @@ class LsfSettings:
     env: tuple[str, ...] = ()  # names forwarded to the job; never their values
     select: str | None = None  # bare LSF resource expression, e.g. type==X86_64
     stage_inputs: bool = True  # false: jobs read the original files in place
+    pilot_idle_min: float = 10.0  # pilot jobs exit after this long without work; 0 = one job per simulation
 
 
 # Every Liberty table kind longhaul never reads: the catalog reads only
@@ -1011,7 +1014,9 @@ def parse_lsf_settings(table: dict) -> LsfSettings:
                          if "memory_limit_mb" in table else None),
         poll_interval_s=_positive_float(table, "poll_interval_s", prefix, 5.0),
         grace_s=_positive_float(table, "grace_s", prefix, 60.0, allow_zero=True),
-        env=tuple(env), select=select, stage_inputs=stage_inputs)
+        env=tuple(env), select=select, stage_inputs=stage_inputs,
+        pilot_idle_min=_positive_float(table, "pilot_idle_min", prefix, 10.0,
+                                       allow_zero=True))
 
 
 def _rail_pins(root: dict) -> dict[str, str]:

@@ -1743,7 +1743,7 @@ def test_fit_leaves_five_percent_headroom_above_and_right(qtbot, pdk, tmp_path):
 
 def test_a_gui_optimize_run_inherits_the_study_executor(qtbot, pdk, tmp_path):
     from longhaul.config import LsfSettings
-    from longhaul.lsf import LsfExecutor
+    from longhaul.pilot import PilotExecutor
     from longhaul.optimize import search as real_search
     from longhaul.optimize_spec import load_problem
 
@@ -1771,7 +1771,7 @@ def test_a_gui_optimize_run_inherits_the_study_executor(qtbot, pdk, tmp_path):
     tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), jobs=2))
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=10000)
-    assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
+    assert seen and all(isinstance(executor, PilotExecutor) for executor in seen)
 
 
 def test_an_optimize_run_forwards_the_sigma_override(qtbot, pdk, tmp_path):

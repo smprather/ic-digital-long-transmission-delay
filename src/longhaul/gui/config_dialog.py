@@ -220,7 +220,7 @@ class ReduceSettingsPage(QWidget):
 
 
 class ExecutionSettingsPage(QScrollArea):
-    """Local simulator capacity and LSF settings for study jobs."""
+    """Local simulator capacity and LSF settings for every farm run."""
 
     edited = pyqtSignal()
     _DEFAULT_LSF = LsfSettings(enabled=False, queue="", project=None, max_jobs=20,
@@ -236,6 +236,7 @@ class ExecutionSettingsPage(QScrollArea):
         ("timeout_s", "Job timeout (-W, seconds)", float),
         ("poll_interval_s", "Status polling (seconds)", float),
         ("grace_s", "Shared-file grace period (seconds)", float),
+        ("pilot_idle_min", "Pilot idle exit (min, 0 = one job per simulation)", float),
         ("env", "Forwarded environment variable names", str),
     )
 
@@ -261,9 +262,11 @@ class ExecutionSettingsPage(QScrollArea):
         local_form.addRow("Deck timeout (min, 0 = none)", self.deck_timeout_edit)
         layout.addLayout(local_form)
 
-        self.lsf_enabled = QCheckBox("Enable LSF for Sweep and Optimize")
+        self.lsf_enabled = QCheckBox("Enable LSF for Solve, Sweep and Optimize")
         layout.addWidget(self.lsf_enabled)
-        hint = QLabel("Interactive Solve and coarse stage solves run locally.")
+        hint = QLabel("With LSF enabled, Solve, Sweep and Optimize run on the farm. "
+                      "Pilots hold each slot between simulations for "
+                      "pilot_idle_min minutes; 0 uses one job per simulation.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -281,6 +284,10 @@ class ExecutionSettingsPage(QScrollArea):
         self.fields["env"].setPlaceholderText("e.g. CDS_LIC_FILE, SPICE_LIB_DIR")
         self.fields["timeout_s"].setToolTip(
             "Includes queue time. Longhaul rounds up to whole minutes for bsub -W."
+        )
+        self.fields["pilot_idle_min"].setToolTip(
+            "Minutes a pilot job waits for its next simulation before exiting. "
+            "0 disables pilots and submits one LSF job per simulation."
         )
         self.stage_inputs = QCheckBox("Stage input files in the run’s farm directory")
         form.addRow(self.stage_inputs)

@@ -603,6 +603,123 @@ def absolute_inputs(text: str, base: Path | None = None) -> str:
     return "".join(lines)
 
 
+def prepare_request(directory: Path, job: ProbeJob, settings: LsfSettings, *,
+                    simulator_id: str, backend_identity: str,
+                    simulator_args: Sequence[str] = (),
+                    deck_timeout_min: float | None = None,
+                    cancel: CancelToken | None = None) -> dict:
+    """Stage the job's decks under `directory` and write `request.json`.
+
+    Shared by the one-job-per-probe executor and the pilot executor so both
+    send the exact same request for a probe. `directory` must already exist.
+    """
+    staging = directory / "inputs" / "root"
+    staged: dict[Path, Path] = {}
+    edges = []
+    for edge in job.decks:
+        raise_if_cancelled(cancel)
+        attempts, tstop = [], None
+        for _ in range(job.retry_count() + 1):
+            raise_if_cancelled(cancel)
+            deck = job.make_deck(edge, tstop)
+            text = (stage_inputs(deck.text, staging, staged)
+                    if settings.stage_inputs else absolute_inputs(deck.text))
+            attempts.append({
+                "text": text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
+                "names": list(deck.names), "optional": list(deck.optional),
+                "derate": deck.derate,
+                "tran_step_ps": deck.tran_step_ps,
+                "measures": [measure_to_json(m) for m in deck.measures],
+                "waveform": [signal_to_json(s) for s in deck.waveform],
+                "sha256": hashlib.sha256(text.encode()).hexdigest()})
+            tstop = deck.tstop_s * 2
+        edges.append({"edge": edge, "attempts": attempts})
+    request = {"version": REQUEST_VERSION, "key": job.key,
+               "backend": job.backend_identity or backend_identity,
+               "simulator": job.simulator_identity or simulator_id,
+               "edges": edges}
+    sim_args = job.simulator_args or tuple(simulator_args)
+    if sim_args:
+        request["simulator_args"] = list(sim_args)
+    timeout = (job.deck_timeout_min if job.deck_timeout_min is not None
+               else deck_timeout_min)
+    if timeout is not None:
+        request["deck_timeout_min"] = float(timeout)
+    _write_atomic(directory / "request.json", json.dumps(request, indent=2))
+    return request
+
+
+def validate_response(job: ProbeJob, request: dict, path: Path, *,
+                      backend_identity: str, simulator_id: str
+                      ) -> tuple[dict[str, EdgeOutcome], str]:
+    """The response's edges and host, after checking it answers this request."""
+    try:
+        response = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise SimulationFailed(f"the LSF response is unreadable: {error}") from None
+    if not isinstance(response, dict) or response.get("version") != RESPONSE_VERSION:
+        raise SimulationFailed("the LSF response has an unknown version")
+    if response.get("key") != job.key:
+        raise SimulationFailed(
+            f"the LSF response does not answer probe {job.key}: "
+            f"{response.get('key')!r}")
+    backend = job.backend_identity or backend_identity
+    simulator = job.simulator_identity or simulator_id
+    if backend and response.get("backend") != backend:
+        raise SimulationFailed(
+            f"the LSF response came from another backend: {response.get('backend')!r}")
+    if simulator and response.get("simulator") != simulator:
+        raise SimulationFailed(
+            f"the LSF response came from another simulator: "
+            f"{response.get('simulator')!r}")
+    edges: dict[str, EdgeOutcome] = {}
+    for wanted in request["edges"]:
+        edge = wanted["edge"]
+        item = (response.get("edges") or {}).get(edge)
+        if not isinstance(item, dict):
+            raise SimulationFailed(f"the LSF response has no {edge} edge")
+        attempt = item.get("attempt")
+        if (isinstance(attempt, bool) or not isinstance(attempt, int)
+                or not 0 <= attempt < len(wanted["attempts"])):
+            raise SimulationFailed(f"the LSF response names no valid {edge} attempt")
+        submitted = wanted["attempts"][attempt]
+        if item.get("deck_sha256") != submitted["sha256"]:
+            raise SimulationFailed(
+                f"the LSF response's {edge} deck is not the one submitted")
+        values = item.get("values")
+        names = set(submitted["names"])
+        optional = set(submitted.get("optional", ()))
+        if (not isinstance(values, dict) or not set(values) <= names
+                or not names - optional <= set(values)):
+            raise SimulationFailed(
+                f"the LSF response's {edge} measurements do not match the deck")
+        for value in values.values():
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value)):
+                raise SimulationFailed(
+                    f"the LSF response's {edge} measurements are not finite numbers")
+        deck = Deck(text=submitted["text"], edge=edge,
+                    n_stages=submitted["n_stages"], tstop_s=submitted["tstop_s"],
+                    names=tuple(submitted["names"]), derate=submitted["derate"],
+                    tran_step_ps=submitted["tran_step_ps"],
+                    measures=tuple(measure_from_json(m)
+                                   for m in submitted.get("measures", ())),
+                    optional=tuple(submitted.get("optional", ())))
+        runs = item.get("runs", 1)
+        seconds = item.get("seconds", 0.0)
+        if (isinstance(runs, bool) or not isinstance(runs, int) or runs < 1):
+            raise SimulationFailed(
+                f"the LSF response's {edge} run count is not a positive integer")
+        if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                or not math.isfinite(seconds) or seconds < 0):
+            raise SimulationFailed(
+                f"the LSF response's {edge} runtime is not a finite number")
+        edges[edge] = EdgeOutcome(deck, SimulationOutput(
+            values, "", float(seconds), runs))
+    host = response.get("host")
+    return edges, host if isinstance(host, str) else ""
+
+
 class LsfExecutor(ProbeExecutor):
     """Run an admitted probe's edge decks as one LSF job.
 
@@ -1042,39 +1159,11 @@ class LsfExecutor(ProbeExecutor):
         # and need no inputs tree; the originals' own includes resolve beside
         # them on the worker.
         directory.chmod(0o700)
-        staging = directory / "inputs" / "root"
-        staged: dict[Path, Path] = {}
-        edges = []
-        for edge in job.decks:
-            raise_if_cancelled(cancel)
-            attempts, tstop = [], None
-            for _ in range(job.retry_count() + 1):
-                raise_if_cancelled(cancel)
-                deck = job.make_deck(edge, tstop)
-                text = (stage_inputs(deck.text, staging, staged)
-                        if self.settings.stage_inputs else absolute_inputs(deck.text))
-                attempts.append({
-                    "text": text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
-                    "names": list(deck.names), "optional": list(deck.optional),
-                    "derate": deck.derate,
-                    "tran_step_ps": deck.tran_step_ps,
-                    "measures": [measure_to_json(m) for m in deck.measures],
-                    "waveform": [signal_to_json(s) for s in deck.waveform],
-                    "sha256": hashlib.sha256(text.encode()).hexdigest()})
-                tstop = deck.tstop_s * 2
-            edges.append({"edge": edge, "attempts": attempts})
-        sim_args = job.simulator_args or self.simulator_args
-        request = {"version": REQUEST_VERSION, "key": job.key,
-                   "backend": job.backend_identity or self.backend_identity,
-                   "simulator": job.simulator_identity or self.simulator_id,
-                   "edges": edges}
-        if sim_args:
-            request["simulator_args"] = list(sim_args)
-        deck_timeout = (job.deck_timeout_min if job.deck_timeout_min is not None
-                        else self.deck_timeout_min)
-        if deck_timeout is not None:
-            request["deck_timeout_min"] = float(deck_timeout)
-        _write_atomic(directory / "request.json", json.dumps(request, indent=2))
+        request = prepare_request(
+            directory, job, self.settings, simulator_id=self.simulator_id,
+            backend_identity=self.backend_identity,
+            simulator_args=self.simulator_args,
+            deck_timeout_min=self.deck_timeout_min, cancel=cancel)
         self._write_environment(directory)
         script = directory / "job.sh"
         forwarded = [name for name in dict.fromkeys(
@@ -1105,71 +1194,9 @@ class LsfExecutor(ProbeExecutor):
     def _validate(self, job: ProbeJob, request: dict,
                   path: Path) -> tuple[dict[str, EdgeOutcome], str]:
         """The response's edges and host, after checking it answers this request."""
-        try:
-            response = json.loads(path.read_text())
-        except (OSError, ValueError) as error:
-            raise SimulationFailed(f"the LSF response is unreadable: {error}") from None
-        if not isinstance(response, dict) or response.get("version") != RESPONSE_VERSION:
-            raise SimulationFailed("the LSF response has an unknown version")
-        if response.get("key") != job.key:
-            raise SimulationFailed(
-                f"the LSF response does not answer probe {job.key}: "
-                f"{response.get('key')!r}")
-        backend = job.backend_identity or self.backend_identity
-        simulator = job.simulator_identity or self.simulator_id
-        if backend and response.get("backend") != backend:
-            raise SimulationFailed(
-                f"the LSF response came from another backend: {response.get('backend')!r}")
-        if simulator and response.get("simulator") != simulator:
-            raise SimulationFailed(
-                f"the LSF response came from another simulator: "
-                f"{response.get('simulator')!r}")
-        edges: dict[str, EdgeOutcome] = {}
-        for wanted in request["edges"]:
-            edge = wanted["edge"]
-            item = (response.get("edges") or {}).get(edge)
-            if not isinstance(item, dict):
-                raise SimulationFailed(f"the LSF response has no {edge} edge")
-            attempt = item.get("attempt")
-            if (isinstance(attempt, bool) or not isinstance(attempt, int)
-                    or not 0 <= attempt < len(wanted["attempts"])):
-                raise SimulationFailed(f"the LSF response names no valid {edge} attempt")
-            submitted = wanted["attempts"][attempt]
-            if item.get("deck_sha256") != submitted["sha256"]:
-                raise SimulationFailed(
-                    f"the LSF response's {edge} deck is not the one submitted")
-            values = item.get("values")
-            names = set(submitted["names"])
-            optional = set(submitted.get("optional", ()))
-            if (not isinstance(values, dict) or not set(values) <= names
-                    or not names - optional <= set(values)):
-                raise SimulationFailed(
-                    f"the LSF response's {edge} measurements do not match the deck")
-            for value in values.values():
-                if (isinstance(value, bool) or not isinstance(value, (int, float))
-                        or not math.isfinite(value)):
-                    raise SimulationFailed(
-                        f"the LSF response's {edge} measurements are not finite numbers")
-            deck = Deck(text=submitted["text"], edge=edge,
-                        n_stages=submitted["n_stages"], tstop_s=submitted["tstop_s"],
-                        names=tuple(submitted["names"]), derate=submitted["derate"],
-                        tran_step_ps=submitted["tran_step_ps"],
-                        measures=tuple(measure_from_json(m)
-                                       for m in submitted.get("measures", ())),
-                        optional=tuple(submitted.get("optional", ())))
-            runs = item.get("runs", 1)
-            seconds = item.get("seconds", 0.0)
-            if (isinstance(runs, bool) or not isinstance(runs, int) or runs < 1):
-                raise SimulationFailed(
-                    f"the LSF response's {edge} run count is not a positive integer")
-            if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
-                    or not math.isfinite(seconds) or seconds < 0):
-                raise SimulationFailed(
-                    f"the LSF response's {edge} runtime is not a finite number")
-            edges[edge] = EdgeOutcome(deck, SimulationOutput(
-                values, "", float(seconds), runs))
-        host = response.get("host")
-        return edges, host if isinstance(host, str) else ""
+        return validate_response(
+            job, request, path, backend_identity=self.backend_identity,
+            simulator_id=self.simulator_id)
 
     @staticmethod
     def _copy_best_effort(source: Path, destination: Path) -> bool:
