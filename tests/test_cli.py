@@ -67,6 +67,14 @@ def test_check_omits_sample_bsub_when_lsf_disabled(pdk, tmp_path, monkeypatch, c
     assert "bsub command:" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("command", ["solve", "gui"])
+def test_the_removed_fast_seed_flag_is_unknown(command, capsys):
+    with pytest.raises(SystemExit) as caught:
+        main([command, "--config", "config.toml", "--fast-seed"])
+    assert caught.value.code == 2
+    assert "--fast-seed" in capsys.readouterr().err
+
+
 def test_unknown_set_key(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "bogus=1"]) == 2
     assert "length_um" in capsys.readouterr().err

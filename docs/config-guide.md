@@ -196,7 +196,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `solve.default_max_tran_ns` | Yes | `float` | finite `> 0` | Default max-transition limit (ns) | — |
 | `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider snap step (ns) | — |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
-| `solve.scan_start` | No | `str` | `"liberty"` (`"liberty"` or `"one"`) | Stage-search start heuristic | Yes |
+| `solve.scan_start` | No | `str` | `"liberty"` (`"liberty"` or `"one"`) | Stage-search start heuristic; `liberty` runs the coarse search first, `one` scans from N=1 | Yes |
 | `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts per aimed search round. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
 | `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"` clamps estimate/20 to `1..10 ps` | — |
 | `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Scale factor on auto transient step | Yes |
@@ -248,7 +248,7 @@ you need to preserve. Run records carry the effective merge settings.
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
 | `execution.abort_on_failure` | No | `bool` | `false` | Stop sweep/optimize on first failed point/candidate | Yes |
-| `execution.local_max_jobs` | No | `int` | `0` (`>= 0`) | A positive number caps simultaneous local simulator launches, including interactive Solve and coarse-stage probes. `0` uses automatic scheduling. | — |
+| `execution.local_max_jobs` | No | `int` | `0` (`>= 0`) | A positive number caps simultaneous local simulator launches, including interactive Solve and coarse-stage solves. `0` uses automatic scheduling. | — |
 | `execution.lsf` | No | `table` | `None` | If present, **validated even when `enabled = false`** | — |
 | `execution.lsf.enabled` | if table | `bool` | — | Enables LSF farm dispatch for sweeps/optimize | — |
 | `execution.lsf.queue` | if table | `str` | non-empty | `-q` LSF queue | — |
@@ -266,7 +266,7 @@ you need to preserve. Run records carry the effective merge settings.
 
 In the GUI, open **Tools → Configure config.toml → Execution** to set the local
 cap and configure LSF. LSF applies to Sweep and Optimize. Interactive Solve
-and coarse stage probes run locally. The LSF cap counts pending and running
+and coarse stage solves run locally. The LSF cap counts pending and running
 jobs together across the window's studies. A positive local cap also lets
 independent local Sweep points run concurrently. The Stage Search setting
 controls how many candidate counts each aimed search round considers.

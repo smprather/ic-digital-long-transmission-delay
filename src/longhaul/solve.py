@@ -9,6 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
@@ -569,16 +570,16 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
               route.layer, route.length_um, max_tran_ns, batch)
     # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
     cancellable = {"cancel": cancel} if cancel is not None else {}
-    use_fast_seed = seed_fn is None and getattr(tech, "fast_seed", False)
-    if use_fast_seed and ledger is None:
-        ledger = ProbeLedger()
+    use_fast_seed = (seed_fn is None and simulate_fn is simulate
+                     and getattr(tech.cfg, "scan_start", "liberty") == "liberty")
     scope = ledger.scope() if ledger is not None else None
     fast_seed = None
     if use_fast_seed:
         from longhaul.fast_stage_seed import FastStageSeed
 
-        fast_seed = FastStageSeed(tech, tech.tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
-                                  cancel=cancel, ledger=scope, batch=batch,
+        tmp_dir = getattr(tech, "tmp_dir", Path(tech.cache_dir) / "tmp")
+        fast_seed = FastStageSeed(tech, tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
+                                  cancel=cancel, batch=batch,
                                   executor=executor, progress=say)
         seed_fn = fast_seed
     cell = tech.catalog.get(route.vth, route.family, route.drive)
@@ -776,7 +777,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         # What this solve started, counted at admission: a probe that failed still launched.
         simulated, cached, ngspice_runs = scope.launched, scope.hits, scope.runs
     else:
-        simulated = sum(not p.cached for p in probes)
+        simulated = sum(not p.cached for p in probes) + len(failures)
         cached = sum(p.cached for p in probes)
         # A cached probe reports the runs that produced it; count only this solve's.
         ngspice_runs = sum(p.ngspice_runs for p in probes if not p.cached)

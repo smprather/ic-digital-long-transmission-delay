@@ -254,7 +254,7 @@ class ExecutionSettingsPage(QScrollArea):
 
         self.lsf_enabled = QCheckBox("Enable LSF for Sweep and Optimize")
         layout.addWidget(self.lsf_enabled)
-        hint = QLabel("Interactive Solve and coarse stage probes run locally.")
+        hint = QLabel("Interactive Solve and coarse stage solves run locally.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 

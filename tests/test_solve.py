@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from helpers import fake_tech
+from helpers import cycle_values, fake_tech, patch_runner
 from helpers import route as make_route
 
 from longhaul import outputs
@@ -15,7 +15,7 @@ from longhaul import probe as probe_module
 from longhaul.cache import run_settings
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.model import default_route
-from longhaul.ngspice import CancelToken
+from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import ProbeResult, simulate
 from longhaul.solve import solve
 
@@ -558,24 +558,32 @@ def test_fast_seed_records_configured_agreement(tmp_tech, route, monkeypatch, se
     from longhaul.stage_seed import StageSeed
 
     class CoarseSearch:
-        def __init__(self, *_args, **_kwargs):
+        def __init__(self, *_args, ledger=None, **_kwargs):
+            self.ledger = ledger
             self.probes = [6, 7]
             self.fallback = "cannot_meet" if seed_n is None else None
 
         def __call__(self, *_args):
+            if self.ledger is not None:
+                for _ in range(50):
+                    self.ledger.admit_search_probe()
             return None if seed_n is None else StageSeed(seed_n, None, None, "coarse seed")
 
     monkeypatch.setattr(fast_stage_seed, "FastStageSeed", CoarseSearch)
     tech = _seeded(monkeypatch, tmp_tech, 4)
-    tech.fast_seed = True
     tech.tmp_dir = tech.cache_dir / "tmp"
-    result = solve(tech, route, 0.045, simulate_fn=fake(CURVE_K), batch=1)
+    sim = fake(CURVE_K)
+    # A default solve (not an injected test double) runs the coarse pass.
+    monkeypatch.setattr("longhaul.solve.simulate", sim)
+    result = solve(tech, route, 0.045, simulate_fn=sim, batch=1)
 
     assert (result.status, result.n_stages, result.start_n) == ("met", 7, seed_n or 4)
     expected = {"seed_n": seed_n, "coarse_probes": 2,
                 "fallback": "cannot_meet" if seed_n is None else None,
                 "configured_met": met, "configured_min_n": 7}
     assert result.to_json()["fast_seed"] == expected
+    # Coarse runs stay in fast_seed.coarse_probes, not in simulated.
+    assert result.simulated == len(result.probe_keys) and result.cached == 0
     saved = json.loads((tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
     assert saved["fast_seed"] == expected
     assert solve_result_from_json(solve_result_to_json(result)).fast_seed == result.fast_seed
@@ -1115,7 +1123,6 @@ def _boom_runner(make_deck, workdir, cancel, retries=3):
 
 def test_a_failing_probe_is_counted_by_the_solve(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    from helpers import patch_runner
     patch_runner(monkeypatch, tech, _boom_runner)
     ledger = probe_module.ProbeLedger()
     # Seed pinned at 1: the failing probe is the first count probed (N=1).
@@ -1126,6 +1133,92 @@ def test_a_failing_probe_is_counted_by_the_solve(pdk, tmp_path, monkeypatch):
     assert [f["n"] for f in r.failed] == [1]
     assert r.failed[0]["logs"] and r.failed[0]["phase"] == "scan"
     assert ledger.failed == 1
+
+
+def test_a_cancelled_speculative_probe_does_not_count_as_simulated(
+        pdk, tmp_path, monkeypatch):
+    tech = replace_tech(fake_tech(pdk, tmp_path), max_stages=26,
+                        polarity_policy="even")
+    tech.workers = 24  # batch = 12, matching the twelve even counts 4..26
+    tech = _seeded(monkeypatch, tech, 3)
+    started, ready = 0, threading.Event()
+    lock = threading.Lock()
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        nonlocal started
+        deck = make_deck(None)
+        n = deck.n_stages
+        if n == 2:
+            return deck, RunOutput(cycle_values(deck, 30e-12), "ok", 0.1, runs=1)
+        if n == 3:
+            return deck, RunOutput(cycle_values(deck, 10e-12), "ok", 0.1, runs=1)
+        assert n >= 4 and n % 2 == 0
+        with lock:
+            started += 1
+            if started == 12:
+                ready.set()
+        if n == 4:
+            assert ready.wait(10), "not every even candidate was admitted"
+            return deck, RunOutput(cycle_values(deck, 10e-12), "ok", 0.1, runs=1)
+        assert cancel.wait(10), "the speculative probe was not cancelled"
+        raise Cancelled("cancelled")
+
+    patch_runner(monkeypatch, tech, runner)
+    ledger = probe_module.ProbeLedger()
+    r = solve(tech, make_route(pdk, family="inv", drive=4), 0.020, ledger=ledger, batch=12)
+
+    assert (r.status, r.n_stages, r.polarity_fix) == ("met", 4, "even")
+    # N=2, N=3 and the winning N=4 ran; the other 11 admitted candidates were
+    # cancelled without simulating and must not be counted.
+    assert r.simulated == ledger.launched == len(r.probe_keys) == 3
+    assert r.simulated + r.cached == len(r.probe_keys)
+
+
+def test_a_backend_without_coarse_accuracy_falls_back_with_one_info_line(
+        tmp_tech, route, monkeypatch, caplog):
+    import logging
+
+    from longhaul.stage_seed import StageSeed
+
+    reason = "ngspice does not support search accuracy 'very_low'"
+    monkeypatch.setattr("longhaul.solve.stage_seed",
+                        lambda *a: StageSeed(4, None, None, "starting at N=4: test"))
+
+    def stop(make_deck, workdir, cancel, retries=3):
+        raise SimulationFailed("configured probe stopped")
+
+    patch_runner(monkeypatch, tmp_tech, stop)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="longhaul.solve"):
+        r = solve(tmp_tech, route, 0.045, batch=1)
+    fallback_lines = [rec.getMessage() for rec in caplog.records
+                      if "using the Liberty seed" in rec.getMessage()]
+    assert len(fallback_lines) == 1
+    assert fallback_lines[0].endswith(reason)
+    assert r.start_n == 4
+    assert r.to_json()["fast_seed"]["fallback"] == reason
+    assert r.to_json()["fast_seed"]["coarse_probes"] == 0
+
+
+def test_scan_start_one_skips_the_coarse_pass(tmp_tech, route, monkeypatch):
+    from longhaul import fast_stage_seed
+
+    calls = []
+
+    class Coarse:
+        def __init__(self, *args, **kwargs):
+            calls.append(True)
+
+    monkeypatch.setattr(fast_stage_seed, "FastStageSeed", Coarse)
+
+    def stop(make_deck, workdir, cancel, retries=3):
+        raise SimulationFailed("configured probe stopped")
+
+    one = replace_tech(tmp_tech, scan_start="one")
+    patch_runner(monkeypatch, one, stop)
+    r = solve(one, route, 0.045, batch=1)
+    assert calls == []
+    assert r.start_n == 1 and r.to_json().get("fast_seed") is None
 
 
 def test_every_probe_gets_the_max_transition_limit(tmp_tech, route):

@@ -672,16 +672,19 @@ solve record carries the estimate as `start_n` (1 when the scan started at 1).
 `solve.max_stages` caps the search; when nothing passes, the result is
 `cannot_meet` with the best `N` found.
 
-`longhaul solve --fast-seed` or `longhaul gui --fast-seed` runs a coarse
-search before configured verification. In the GUI this also applies to
-Optimize. The coarse probes keep neighbor timing, phase, and physical
-stagger. They target two π sections per span and retain mesh nodes at
-shifted repeater positions. These probes use ideal-wire cell views with
-merged MOSFETs and caps, omit decaps, and run at the simulator's `very_low`
-accuracy. The original solver starts at the suggested count and uses the
-configured cells, accuracy, wire mesh and decaps. Coarse probes run locally
-and share the run's cache. The solve record tracks whether the suggestion
-passed and whether the solver found a different N.
+Every solve that starts from the Liberty estimate (`solve.scan_start =
+"liberty"`, the default) first runs a coarse search: Solve, Sweep, Optimize,
+the GUI and `longhaul demo`. The coarse solves keep neighbor timing, phase, and
+physical stagger. They target two π sections per span and retain mesh nodes at
+shifted repeater positions. They use ideal-wire cell views with merged MOSFETs
+and caps, omit decaps, and run at the simulator's `very_low` accuracy. The
+configured solver starts at the suggested count and uses the configured cells,
+accuracy, wire mesh and decaps. Coarse solves use the study's executor and reuse
+cached seed results, including from `gui --cache-from`. A backend that cannot run
+`very_low` falls back to the Liberty estimate with one INFO log line naming why.
+The solve record tracks whether the suggestion passed and whether the solver
+found a different N. `solve.scan_start = "one"` skips the coarse search and
+scans from `N = 1` as before.
 [Transient backend accuracy guide](docs/transient-backend-guide.md)
 
 ### Cell variation
@@ -1337,9 +1340,10 @@ part of the probe key, so an other-version run could never hit. Same-version
 runs attach even when their config differs; the summary counts the probes
 recorded under this config's settings. Lookup tries this run's own cache
 first, then attached caches newest `probes.jsonl` first, and copies nothing
-into the own cache. Probes (`cache/probes/<key>/`) and the solve journal
-(`cache/solves.jsonl`, used by the Sweep and Optimize cache estimates) are
-read through; wire-cap, LPE and reduced-netlist caches stay per run.
+into the own cache. Probes (`cache/probes/<key>/`), coarse seed results
+(`cache/seed-probes/`) and the solve journal (`cache/solves.jsonl`, used by
+the Sweep and Optimize cache estimates) are read through; wire-cap, LPE and
+reduced-netlist caches stay per run.
 
 At launch the CLI prints one summary line to stderr and logs it, for example:
 
@@ -2381,7 +2385,7 @@ from `--root PATH`, else `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`:
 
 ```
 <root>/runs/<YYYYMMDD-HHMMSS>-<pid>/
-  cache/          # probes.jsonl, solves.jsonl, probes/<key>/, magic/, lpe/, lpe_views/, lpe_reduced/
+  cache/          # probes.jsonl, solves.jsonl, probes/<key>/, seed-probes/, magic/, lpe/, lpe_views/, lpe_reduced/
   logs/           # one log per invocation (<command>.log); GUI uses gui.log + study logs
   tmp/            # scratch, matplotlib config, doctor staging
   assets/         # space-free symlink aliases for paths containing spaces
@@ -2397,8 +2401,8 @@ within one invocation (e.g. repeated probes in a solve/sweep/optimize run),
 within a GUI session, via `longhaul gui --resume` (which reopens the existing
 run directory and cache), or read-only from earlier runs via `longhaul gui
 --cache-from PATTERN ...` (see [`longhaul gui`](#longhaul-gui)). `cache-from`
-reads only `probes/<key>/` and `solves.jsonl`; it never writes into an
-attached cache. The `cache/` directory holds:
+reads only `probes/<key>/`, `seed-probes/` and `solves.jsonl`; it never writes
+into an attached cache. The `cache/` directory holds:
 
 - `probes.jsonl`: one line per newly simulated probe (route, settings, N,
   delays, transitions, energy, plus farm execution provenance when applicable);
@@ -2412,6 +2416,8 @@ attached cache. The `cache/` directory holds:
   rejected runs and unreadable entries (published probe files: `cycle.sp`,
   `cycle.log`, `cycle_wave.dat`, `result.json`, `key.json`; farm runs add
   scheduler/packrat artifacts)
+- `seed-probes/<key>.json`: cached coarse-stage crossings, read through from
+  attached caches but only written into this run's own cache
 - `magic/<key>.json`: extracted wire capacitances
 - `lpe/<key>.spice`: LPE cell netlists extracted by Magic, one per cell
 - `lpe_views/`: per-cell views split from `spice.lpe.prebuilt_libraries`

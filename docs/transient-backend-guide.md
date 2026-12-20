@@ -1,6 +1,16 @@
 # Coarse transient accuracy
 
-`--fast-seed` asks the transient backend for `AccuracyMode.VERY_LOW`. The stage search supplies a circuit with the actual input phase, repeater placement, and neighbor topology, a coarser wire mesh, ideal-wire cell netlists, and decaps omitted. It requests just the crossings needed for stage slew, delay, and settling. The original solver uses the coarse result as its starting count and performs its usual search and polarity checks with the configured settings. If ideal-wire reduction or the coarse search cannot supply a count, the solver starts from the Liberty estimate.
+Every solve whose start comes from the Liberty estimate (`solve.scan_start =
+"liberty"`, the default) asks the transient backend for
+`AccuracyMode.VERY_LOW` first. The coarse search supplies a circuit with the
+actual input phase, repeater placement, and neighbor topology, a coarser wire
+mesh, ideal-wire cell netlists, and decaps omitted. It requests just the
+crossings needed for stage slew, delay, and settling. The configured solver
+uses the coarse result as its starting count and performs its usual search and
+polarity checks with the configured settings. If ideal-wire reduction, the
+coarse search, or the backend's `very_low` support cannot supply a count, the
+solver starts from the Liberty estimate; an unsupported backend logs one INFO
+line naming why. `solve.scan_start = "one"` skips the coarse search.
 
 ## Accuracy target
 
@@ -10,13 +20,14 @@ On representative cases near the stage boundary, also aim for worst stage-end sl
 
 ## Measuring the stage-count estimate
 
-Every solve with `--fast-seed` records a `fast_seed` object in its JSON
-result and in the run's `cache/solves.jsonl`. This includes Optimize
-candidates in the GUI. The object records the coarse `seed_n` and probe
-count, any fallback reason, whether that N passed the configured max-tran
-check (`configured_met`), and the configured search's minimum passing N
-before any polarity fix (`configured_min_n`). A missing result is JSON
-`null`, including when a speculative configured probe at N was cancelled.
+Every solve that runs the coarse search records a `fast_seed` object in its
+JSON result and in the run's `cache/solves.jsonl`. This includes Sweep points,
+Optimize candidates, and GUI solves. The object records the coarse `seed_n`
+and coarse-run count (`coarse_probes`), any fallback reason, whether that N
+passed the configured max-tran check (`configured_met`), and the configured
+search's minimum passing N before any polarity fix (`configured_min_n`). A
+missing result is JSON `null`, including when a speculative configured solve at
+N was cancelled.
 
 Pass one or more run logs to `jq` to summarize the solves.
 
@@ -38,16 +49,16 @@ jq -s '
 ' path/to/run/cache/solves.jsonl
 ```
 
-A successful configured probe at the proposed N establishes that N meets
+A successful configured solve at the proposed N establishes that N meets
 max-tran. The `too_high` count measures how often a single passing check
 would have accepted extra stages. Use both rates when evaluating a
-one-probe verification path.
+one-solve verification path.
 
 ## Implementing a backend preset
 
 Declare `AccuracyMode.VERY_LOW` in `TransientSimBackend.search_accuracy_modes` and implement `build_search_deck(cfg, circuit, *, max_tran_ns, accuracy)`. Apply the requested mode's numerical settings when rendering the deck and include any required simulator arguments when running it. Return a deck tagged with the applied `AccuracyMode`. Longhaul rejects an undeclared mode or a returned deck that lacks the requested mode tag.
 
-Apply the coarse settings after user deck options, or pass an explicit simulator preset that enforces the requested mode. Keep the normal `build_deck` and configured simulator arguments for verification. Save the signals needed by the crossing measurements. Coarse probes do not publish waveforms or populate the configured probe cache.
+Apply the coarse settings after user deck options, or pass an explicit simulator preset that enforces the requested mode. Keep the normal `build_deck` and configured simulator arguments for verification. Save the signals needed by the crossing measurements. Coarse solves do not publish waveforms or populate the configured solve cache.
 
 | Backend | Very-low-accuracy mapping |
 |---|---|

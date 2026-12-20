@@ -127,9 +127,11 @@ class ProbeLedger:
         """Publish the outcome of an admitted probe to everyone waiting for it."""
         with self._lock:
             flight.result, flight.error = result, error
-            if error is not None and not isinstance(error, Cancelled):
+            if isinstance(error, Cancelled):
+                self._bump("launched", -1)
+            elif error is not None:
                 self._bump("failed")
-            elif error is None and result is not None:
+            elif result is not None:
                 self._bump("runs", result.ngspice_runs)
             del self._root._flights[flight.key]
             flight.done.set()

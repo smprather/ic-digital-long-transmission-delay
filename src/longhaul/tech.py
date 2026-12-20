@@ -101,7 +101,6 @@ class Tech:
     # rebuild reuses unchanged documents.
     liberty_cache: LibertyCache = field(default_factory=LibertyCache)
     run: RunPaths | None = None
-    fast_seed: bool = False
     cache_from: tuple[Path, ...] = ()
 
     @property

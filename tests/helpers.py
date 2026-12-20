@@ -251,6 +251,9 @@ class FixedTransientBackend(NgspiceTransientBackend):
     """The real ngspice deck/run path with a fixed identity and no tool requirement."""
 
     requires_tools = False
+    # Test-double switch: a fixed fake run never offers the coarse-search preset,
+    # so default solves fall back to the Liberty seed without launching a coarse run.
+    search_accuracy_modes = frozenset()
 
     def __init__(self):
         super().__init__("ngspice-test")
@@ -939,3 +942,25 @@ def orient_cycle_values(deck, values: dict) -> dict:
     for k in range(1, len(arrivals["rise"]) + 1):
         values.setdefault(f"pre{k}", rise_start - 10e-12)
     return values
+
+
+def cycle_values(deck, transition_s: float, *, q_rise: float = 2e-13,
+                 q_fall: float = 1.8e-13, i_init: float = 1e-6) -> dict:
+    """Canned cycle-deck measurements with a chosen stage transition."""
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None
+                                and deck.end.kind == "restorer" else 0)
+    window = period / 2
+    step = window / (measured + 4)
+    values = {"q_rise": q_rise, "q_fall": q_fall, "i_init": i_init}
+    half = transition_s / 2
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + step / 2
+        for k in range(1, measured + 1):
+            at = base + step / 2 + k * step
+            values[f"lo{k}_{edge}"] = at - half
+            values[f"hi{k}_{edge}"] = at + half
+            values[f"at{k}_{edge}"] = at
+    return orient_cycle_values(deck, values)

@@ -512,6 +512,37 @@ def test_restore_state_with_changed_technology_revision_drops_stale_runs(
     w2.close()
 
 
+def test_restore_state_ignores_a_legacy_fast_seed_key(qtbot, pdk, tmp_path):
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+    w.length_edit.setText("3000")
+    w.run_button.click()
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=5000)
+    snapshot = w.capture_state()
+    # Older snapshots may carry the removed --fast-seed switch as an extra key.
+    snapshot["fast_seed"] = True
+    snapshot["window"]["fast_seed"] = True
+    snapshot["solve"]["fast_seed"] = True
+    w.close()
+
+    w2 = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                    optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w2))
+    w2.restore_state(snapshot)
+    assert w2.length_edit.text() == "3000.0"
+    assert w2.last_result is not None and w2.last_result.route.length_um == 3000.0
+    w2.close()
+
+
 def test_restore_state_loads_a_legacy_budget_key(qtbot, pdk, tmp_path, caplog):
     import logging
 

@@ -30,13 +30,6 @@ from longhaul.solve import _aimed_search
 from longhaul.stage_seed import StageSeed, stage_seed
 
 
-def enable_fast_seed(tech) -> None:
-    if tech.cfg.scan_start != "liberty":
-        raise ConfigError('--fast-seed requires solve.scan_start = "liberty"')
-    tech.transient_backend.require_search_accuracy(AccuracyMode.VERY_LOW)
-    tech.fast_seed = True
-
-
 @dataclass(frozen=True)
 class SlewProbe:
     n_stages: int
@@ -136,9 +129,15 @@ class FastStageSeed:
     def __call__(self, cell, wire, route, limit_ns, max_stages):
         tech = self.tech
         backend = tech.transient_backend
-        backend.require_search_accuracy(AccuracyMode.VERY_LOW)
         try:
-            return self._search(cell, wire, route, limit_ns, max_stages)
+            try:
+                backend.require_search_accuracy(AccuracyMode.VERY_LOW)
+                return self._search(cell, wire, route, limit_ns, max_stages)
+            except ConfigError as error:
+                self.fallback = str(error)
+                logger("solve").info("using the Liberty seed after coarse search: %s",
+                                     self.fallback)
+                return None
         finally:
             if self.keep_directory:
                 logger("solve").info("coarse seed logs kept in %s", self.directory)
@@ -149,6 +148,8 @@ class FastStageSeed:
         tech = self.tech
         backend = tech.transient_backend
         cache = tech.cache_dir / "seed-probes"
+        attached = tuple(Path(directory) / "seed-probes"
+                         for directory in getattr(tech, "cache_from", ()))
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             reduced = replace(route, decap_count=0, decap_neighbors=False)
@@ -171,6 +172,11 @@ class FastStageSeed:
                 key = seed_key(tech, deck, args)
                 path = cache / f"{key}.json"
                 values = _read_seed(path)
+                if values is None:
+                    for other in attached:
+                        values = _read_seed(other / f"{key}.json")
+                        if values is not None:
+                            break
                 if values is not None:
                     if ledger is not None:
                         ledger.hit()

@@ -41,7 +41,10 @@ not parse the text summary (units auto-scale). See 'longhaul help results'.
 when the stage counts differ), and prints one comparison table with signed
 abs and rel deltas (* marks a change over 1%). With --json, stdout is the
 comparison document (rows with delta_abs in SI and delta_rel_pct); the
-table goes to stderr. The exit code follows the accurate solve's status.""",
+table goes to stderr. The exit code follows the accurate solve's status.
+The default Liberty-estimate scan first runs a coarse search at the backend's
+`very_low` accuracy; a backend without it falls back to the Liberty estimate
+with one INFO line, and solve.scan_start = "one" skips the coarse search.""",
     "calibrate": f"""\
 Prints the measured pi_per_span answer (a ready-to-paste [path] config
 line) per drive. With --json, stdout is only the JSON document.
@@ -68,7 +71,8 @@ abort_on_failure stopped the run, or ConfigError; 2 bad sweep file/plan,
 RouteError, OSError, argparse error, an --out dir that already holds
 points.csv, or --strict refusing a changed/unverifiable replay;
 130 cancelled (partial results kept). Skipped points are reported, not
-failures. See 'longhaul help studies'.""",
+failures. Default solves include the coarse search. See 'longhaul help
+studies'.""",
     "optimize": f"""\
 Searches the problem file's design space by simulation, printing each
 wave and the winning design. Results land in
@@ -80,7 +84,7 @@ Exit codes: 0 a feasible winner was found; 1 no feasible design,
 abort_on_failure stopped the run, or ConfigError; 2 bad problem file,
 RouteError, OSError, argparse error, an --out dir that already holds
 candidates.csv, or --strict refusing a replay; 130 cancelled.
-See 'longhaul help studies'.""",
+Its default solves include the coarse search. See 'longhaul help studies'.""",
     "gui": f"""\
 Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
 (reusing its probe cache; exact version match required) and cannot be
@@ -89,12 +93,13 @@ latest saved GUI session under the workspace runs directory.
 --cache-from PATTERN [PATTERN ...] attaches earlier runs' probe caches
 read-only (glob, quote it; repeatable; a plain run directory or its
 cache/ works, and several unquoted values after one flag work too). New
-probes still go to this run. Skips this run, non-run dirs, runs with no
-probes, and runs whose probes are all from another longhaul version
-(lossless: version is in the probe key). Lookup is own cache then
-attached caches, newest probes.jsonl first. One summary line is printed
-to stderr and logged; the status bar shows `cache-from: N runs` with
-per-run details in its tooltip, in the warning colour when a pattern
+probes still go to this run; attached cache/probes/<key>/ and
+cache/seed-probes/ results are read through. Skips this run, non-run
+dirs, runs with no probes, and runs whose probes are all from another
+longhaul version (lossless: version is in the probe key). Lookup is own
+cache then attached caches, newest probes.jsonl first. One summary line
+is printed to stderr and logged; the status bar shows `cache-from: N runs`
+with per-run details in its tooltip, in the warning colour when a pattern
 matched nothing or nothing attached. --resume re-expands stored patterns
 (an explicit --cache-from replaces them).
 {_LOG_LINE}
@@ -197,11 +202,11 @@ cached: 0 on a rerun is normal. Reuse happens within one invocation, a
 GUI session, `gui --resume`, or read-only from earlier runs with
 `gui --cache-from 'longhaul/runs/*'` (glob, quote it; repeatable; new
 probes still go to this run). It reads other runs' cache/probes.jsonl,
-cache/probes/<key>/ and cache/solves.jsonl without writing them, prints
-one summary line to stderr and logs it, and shows `cache-from: N runs`
-in the status bar (warning colour when a pattern matched nothing or
-nothing attached). Runs from another longhaul version or with no probes
-are skipped losslessly. See 'longhaul help logs'.""",
+cache/probes/<key>/, cache/seed-probes/ and cache/solves.jsonl without
+writing them, prints one summary line to stderr and logs it, and shows
+`cache-from: N runs` in the status bar (warning colour when a pattern
+matched nothing or nothing attached). Runs from another longhaul version
+or with no probes are skipped losslessly. See 'longhaul help logs'.""",
     "config": """\
 Writing config.toml / onboarding a PDK (essentials)
 ===================================================
