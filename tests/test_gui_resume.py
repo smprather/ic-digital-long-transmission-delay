@@ -546,8 +546,8 @@ def test_restore_state_ignores_a_legacy_fast_seed_key(qtbot, pdk, tmp_path):
 def test_restore_state_loads_a_legacy_budget_key(qtbot, pdk, tmp_path, caplog):
     import logging
 
-    exact = ("optimize.budget_sims is no longer used: the search runs until it "
-             "converges or is cancelled")
+    exact = ("optimize.budget_sims is no longer used: the search restarts until "
+             "the domain is exhausted, cancelled, or max_minutes elapses")
 
     def with_legacy(text):
         assert "budget_sims" not in text
@@ -673,3 +673,83 @@ def test_cli_gui_resume_last_validation_and_launch(tmp_path, monkeypatch, capsys
     other_cfg = tmp_path / "other.toml"
     assert main(["gui", "--resume-last", "--root", str(tmp_path), "--config", str(other_cfg)]) == 0
     assert captured["config"] == other_cfg
+
+
+# -- old state migration -------------------------------------------------------
+
+
+def test_route_from_json_restores_old_sides_by_the_same_rules(pdk):
+    from conftest import CONFIG as _CONFIG  # noqa: F401
+    from helpers import route as make_route
+
+    from longhaul.errors import PlanError
+    from longhaul.gui.state import route_from_json, route_to_json
+    from longhaul.sides import SideRoutes
+
+    base = route_to_json(make_route(pdk))
+    assert "shielded" in base and "left" not in base["sides"]
+
+    old = dict(base)
+    old.pop("shielded")
+    old["sides"] = {"period_ns": 9.0, "timing": "launched",
+                    "left": {"mode": "same", "phase_deg": 30.0, "stagger": 0.1},
+                    "right": {"mode": "same", "phase_deg": 30.0, "stagger": 0.1}}
+    restored = route_from_json(old)
+    assert restored.shielded is False
+    assert restored.sides == SideRoutes(period_ns=9.0, mode="same",
+                                        phase_deg=30.0, stagger=0.1)
+
+    shields = dict(old)
+    shields["sides"] = {"period_ns": 9.0,
+                        "left": {"mode": "shield"},
+                        "right": {"mode": "shield"}}
+    restored = route_from_json(shields)
+    assert restored.shielded is True
+    assert restored.sides == SideRoutes(period_ns=9.0)
+
+    different = dict(old)
+    different["sides"] = {"left": {"mode": "same"}, "right": {"mode": "opposite"}}
+    with pytest.raises(PlanError, match="old left and right neighbors differ"):
+        route_from_json(different)
+    one = dict(old)
+    one["sides"] = {"left": {"mode": "shield"}, "right": {"mode": "same"}}
+    with pytest.raises(PlanError, match="one-sided shield"):
+        route_from_json(one)
+
+
+def test_resume_loads_old_sides_in_the_saved_problem(qtbot, pdk, tmp_path, caplog):
+    import logging
+
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    snapshot = w.capture_state()
+    old_sides = (
+        '\n[sides]\nperiod_ns = 7.0\n'
+        'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+        'right = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+    )
+    for key in ("setup_problem_toml",):
+        snapshot["optimize"][key] = snapshot["optimize"][key].split("\n[sides]")[0] \
+            + old_sides
+    w2 = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                    optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w2))
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        w2.restore_state(snapshot)
+    assert w2.optimize_tab.problem().sides == \
+        __import__("longhaul.sides", fromlist=["SideRoutes"]).SideRoutes(
+            period_ns=7.0, mode="same", phase_deg=30.0, stagger=0.1)
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno >= logging.WARNING and "one symmetric setting" in r.getMessage()]
+    assert len(warnings) == 1
+    w2.close()

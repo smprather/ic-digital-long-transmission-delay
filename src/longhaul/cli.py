@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import os
 import queue
 import shlex
 import signal
@@ -36,6 +37,7 @@ from longhaul.model import (
 from longhaul.ngspice import CancelToken
 from longhaul.optimize import (
     Schedule,
+    best_of,
     display,
     display_text,
     find_view,
@@ -82,16 +84,31 @@ from longhaul.sweep_spec import load_sweep
 from longhaul.tech import Tech, load_tech
 
 
+class _QuitNow(KeyboardInterrupt):
+    """Raised by a second Ctrl-C: exit at once after the finished work is kept."""
+
+
 @contextlib.contextmanager
 def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...]):
-    """Cancel `cancel` on any of `signums` instead of raising, then restore the old
-    handlers. Used so Ctrl-C stops a run cleanly and keeps what was finished."""
+    """Cancel `cancel` on the first of `signums` and keep what was finished.
+
+    A second signal raises KeyboardInterrupt immediately: in-flight work is
+    killed through `cancel` and the main thread returns 130 at once. Yields a
+    state dict whose `interrupted` is True once a signal arrived."""
+    state = {"interrupted": False, "count": 0}
+
     def handler(signum, frame) -> None:
-        cancel.cancel()
+        state["count"] += 1
+        if state["count"] == 1:
+            state["interrupted"] = True
+            cancel.cancel()
+            print("cancelling (Ctrl-C again to quit now)", file=sys.stderr, flush=True)
+        else:
+            raise _QuitNow()
 
     previous = [(n, signal.signal(n, handler)) for n in signums]
     try:
-        yield
+        yield state
     finally:
         for n, old in previous:
             signal.signal(n, old)
@@ -154,6 +171,9 @@ def _check_overrides(args) -> int:
                         ("--max-points", getattr(args, "max_points", None))):
         if value is not None and value < 1:
             return _fail(f"{name} must be an integer of at least 1, got {value}")
+    max_minutes = getattr(args, "max_minutes", None)
+    if max_minutes is not None and not (math.isfinite(max_minutes) and max_minutes > 0):
+        return _fail(f"--max-minutes must be a finite number above 0, got {max_minutes}")
     return 0
 
 
@@ -206,6 +226,14 @@ def _check(args) -> int:
         config_update.update_config_cli(Path(args.config))
     else:
         config_update.report_config_cli(Path(args.config))
+    for kind in ("solve", "sweep", "optimize"):
+        study_path = getattr(args, "opt" if kind == "optimize" else kind, None)
+        if study_path is None:
+            continue
+        message = config_update.check_study_file(
+            Path(study_path), kind, update=bool(getattr(args, "update", False)))
+        if message is not None:
+            print(message, file=sys.stderr)
     tech = _load(args.config, report=False, run=getattr(args, "_run", None))
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
@@ -271,8 +299,8 @@ def _doctor(args) -> int:
 
 
 def _run_cancellable[T](work: Callable[[CancelToken], T]) -> tuple[T | None, bool]:
-    """Run `work` in a worker thread; on Ctrl-C cancel its token and wait.
-    Returns (result, interrupted)."""
+    """Run `work` in a worker thread; the first Ctrl-C cancels its token and
+    waits, a second raises immediately. Returns (result, interrupted)."""
     cancel = CancelToken()
     box: dict = {}
 
@@ -283,17 +311,13 @@ def _run_cancellable[T](work: Callable[[CancelToken], T]) -> tuple[T | None, boo
             box["error"] = e
 
     worker = threading.Thread(target=run, daemon=True)
-    worker.start()
-    interrupted = False
-    while worker.is_alive():
-        try:
+    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)) as state:
+        worker.start()
+        while worker.is_alive():
             worker.join(0.2)
-        except KeyboardInterrupt:
-            interrupted = True
-            cancel.cancel()
     if "error" in box:
         raise box["error"]
-    return box.get("result"), interrupted
+    return box.get("result"), state["interrupted"]
 
 
 def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
@@ -319,7 +343,7 @@ def _print_summary(result: SolveResult, stream=None) -> None:
     say(f"status: {result.status}")
     if result.status in ("met", "cannot_meet"):
         shown = [o for o in (outputs.by_name(name) for name in
-                             ("min_space_um", "space_um", "track_pitch_um"))
+                             ("min_space_um", "space_um", "um_per_bit", "track_pitch_um"))
                  if outputs.shown(o, result)]
         if shown:
             say("geometry:")
@@ -499,7 +523,7 @@ def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[li
         finally:
             inbox.put(done)
 
-    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)):
+    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)) as state:
         threading.Thread(target=work, daemon=True).start()
         points: list[PointResult] = []
         while (item := inbox.get()) is not done:
@@ -508,7 +532,7 @@ def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[li
             print(_point_line(len(points), plan.point_count, item, plan.x_param), flush=True)
     if "error" in box:
         raise box["error"]
-    return points, cancel.cancelled
+    return points, state["interrupted"]
 
 
 def _sweep(args) -> int:
@@ -581,7 +605,8 @@ def _metric(value: float | None, metric: str) -> str:
 
 # Why a run stopped, for the human output; the token itself stays in the JSON.
 STOP_REASONS = {
-    "converged": "the search converged",
+    "exhausted": "the whole domain was evaluated",
+    "time_limit": "time limit reached",
     "cancelled": "the run was cancelled",
     "no_feasible": "no feasible design was found before the search stopped",
     "infeasible": "every candidate in the domain was evaluated and none is feasible",
@@ -590,12 +615,14 @@ STOP_REASONS = {
 
 
 def _summary_row(row) -> str:
+    shield = " shielded" if row.route.shielded else ""
     return (f"N={row.n_stages} {row.route.layer} {row.route.family}_{row.route.drive} "
-            f"w={row.route.width_factor:g} s={row.route.spacing_factor:g} "
+            f"w={row.route.width_factor:g} s={row.route.spacing_factor:g}{shield} "
             f"late variation delay {_metric(row.delay_late_s, 'delay')} "
             f"window {_metric(row.window_s, 'window')} "
             f"energy {_metric(row.energy_cycle_j, 'energy')} "
-            f"area {_metric(row.area_um2, 'area')}")
+            f"area {_metric(row.area_um2, 'area')} "
+            f"signal pitch {_metric(row.um_per_bit, 'um_per_bit')}")
 
 
 def _optimize(args) -> int:
@@ -609,6 +636,8 @@ def _optimize(args) -> int:
     check_problem(problem, tech)
     if args.jobs is not None:
         problem = replace(problem, jobs=args.jobs)
+    if getattr(args, "max_minutes", None) is not None:
+        problem = replace(problem, max_minutes=args.max_minutes)
     if (code := _replay_guard(problem.provenance.settings if problem.provenance else None,
                               tech, args.strict, sigma=problem.sigma)):
         return code
@@ -628,6 +657,7 @@ def _optimize(args) -> int:
     journal = CandidatesCsv(directory / "candidates.csv", problem)
     result = None
     interrupted = False
+    hard_exit = False
     detach_log = None
     try:
         # Both the CLI run log and the study's own `optimize.log` receive VERBOSE
@@ -649,10 +679,11 @@ def _optimize(args) -> int:
                 result = search(
                     schedule, problem, cancel=cancel, progress=say, refs=refs,
                     on_row=journal.write, sigma=problem.sigma)
-            except (KeyboardInterrupt, Cancelled):
+            except (KeyboardInterrupt, Cancelled) as exc:
                 cancel.cancel()
                 schedule.abort()
                 interrupted = True
+                hard_exit = isinstance(exc, _QuitNow)
             finally:
                 schedule.shutdown(wait=False)
     except BaseException:
@@ -674,7 +705,21 @@ def _optimize(args) -> int:
                         result.refs if result is not None else refs)
     publish_candidates(directory / "candidates.csv", views)
     if interrupted:
-        print("cancelled", file=sys.stderr)
+        # A second Ctrl-C exits at once: the journal's finished rows and their
+        # scored exports are kept, without waiting for in-flight work.
+        if journal.rows:
+            write_problem(directory, problem, tech, candidates=len(journal.rows))
+            best_view = best_of(views)
+            if best_view is not None:
+                write_best(directory, best_view, problem, stopped="cancelled")
+            write_pareto(directory, views)
+            if args.html:
+                write_optimize_html(directory / "optimize.html", views)
+        print("cancelled", file=sys.stderr, flush=True)
+        if hard_exit:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(130)
         return 130
     assert result is not None
     write_problem(directory, problem, tech, candidates=len(result.rows))
@@ -691,11 +736,13 @@ def _optimize(args) -> int:
     if best is not None:
         say(f"best: N={best.n_stages} {best.route.layer} {best.route.family}_"
             f"{best.route.drive} w={best.route.width_factor:g} "
-            f"s={best.route.spacing_factor:g} | "
+            f"s={best.route.spacing_factor:g}"
+            f"{' shielded' if best.route.shielded else ''} | "
             f"late variation delay {_metric(best.delay_late_s, 'delay')}, "
             f"window {_metric(best.window_s, 'window')}, "
             f"energy {_metric(best.energy_cycle_j, 'energy')}, "
             f"area {_metric(best.area_um2, 'area')}, "
+            f"signal pitch {_metric(best.um_per_bit, 'um_per_bit')}, "
             f"objective {score_text(best.score)}")
     else:
         say("no feasible design")
@@ -938,7 +985,15 @@ def _parser() -> argparse.ArgumentParser:
         if name == "check":
             p.add_argument("--update", action="store_true",
                            help="add the missing options to the config at their "
-                                "defaults (the only command that writes the config)")
+                                "defaults and rewrite an old [sides] left/right form "
+                                "in the given study files (the only command that "
+                                "writes the config)")
+            p.add_argument("--solve", type=Path, default=None,
+                           help="also check (or --update) this Solve file's [sides] form")
+            p.add_argument("--sweep", type=Path, default=None,
+                           help="also check (or --update) this Sweep file's [sides] form")
+            p.add_argument("--opt", type=Path, default=None,
+                           help="also check (or --update) this Optimize file's [sides] form")
         if name == "solve":
             p.add_argument("--solve", type=Path, default=None,
                            help="start from this Solve TOML file (see README)")
@@ -984,6 +1039,8 @@ def _parser() -> argparse.ArgumentParser:
                            help="path to the optimizer problem TOML")
             p.add_argument("--jobs", type=int, default=None,
                            help="candidates in flight (defaults to the configured job cap or half the workers)")
+            p.add_argument("--max-minutes", type=float, default=None, metavar="MIN",
+                           help="stop the search after this many wall-clock minutes")
             p.add_argument("--out", type=Path, default=None,
                            help="run directory (default: a new one under the "
                                 "run's optimizations directory)")
@@ -1107,8 +1164,12 @@ def main(argv: list[str] | None = None) -> int:
         code = args.handler(args)
         logger("cli").verbose("finish command=%s exit=%d", args.command, code)
         return code
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         logger("cli").info("interrupted by user (KeyboardInterrupt)")
+        if isinstance(exc, _QuitNow):
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(130)
         return 130
     except Cancelled:
         logger("cli").info("cancelled")

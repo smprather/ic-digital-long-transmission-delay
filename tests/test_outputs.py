@@ -15,7 +15,7 @@ SWEEP_NAMES = {
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
-    "space_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct", "cell_vdd_min_v",
+    "space_um", "um_per_bit", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct", "cell_vdd_min_v",
     "c_raw_total_f", "c_total_f", "c_raw_stage_f", "c_stage_f", "load_stage_f",
     "r_stage_ohm",
 }
@@ -125,9 +125,15 @@ def test_geometry_outputs(result):
     assert v["space_um"] == geometry.space_um
     assert v["min_space_um"] == geometry.min_space_um
     assert v["track_pitch_um"] == geometry.pitch_um
+    assert v["um_per_bit"] is None  # the old geometry carries no pitch
+    with_bit = replace(geometry, um_per_bit=0.42, neighbor_width_um=0.16, shielded=False)
+    shown = outputs.values(replace(result, geometry=with_bit))
+    assert shown["um_per_bit"] == 0.42
+    assert outputs.format_output(outputs.by_name("um_per_bit"), 0.42) == "0.420 um/bit"
     bare = outputs.values(replace(result, geometry=None))
     assert bare["space_um"] is None and bare["min_space_um"] is None
-    assert bare["track_pitch_um"] is None
+    assert bare["track_pitch_um"] is None and bare["um_per_bit"] is None
+    assert "um_per_bit" in outputs.plottable_names()
     assert "space_um" in outputs.plottable_names()
     assert "min_space_um" not in outputs.plottable_names()
     assert "track_pitch_um" not in outputs.plottable_names()
@@ -616,12 +622,11 @@ def test_cycle_deck_victim_caps_sum_to_the_rc_rows():
 
     from longhaul.deck import build_deck
     from longhaul.model import default_route, end_spec, route_facts, wire_model
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     pdk = _variation_pdk()
     cfg, catalog = pdk.cfg, pdk.catalog
-    sides = SideRoutes(period_ns=20.0,
-                       left=Aggressor("same"), right=Aggressor("same"))
+    sides = SideRoutes(period_ns=20.0, mode="same")
     r = replace(default_route(cfg, catalog, pdk.stack), length_um=1000.0,
                 sides=sides)
     end = end_spec(cfg, catalog, r)

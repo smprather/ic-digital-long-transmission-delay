@@ -199,7 +199,7 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     assert _combo_texts(tab.above_combo)[:2] == ["One above", "Metal1"]
     assert "None" not in _combo_texts(tab.above_combo)
     layout = tab.fixed_content.layout()
-    order = [tab.sigma_slider, tab.spacing_slider, tab.via_slider, tab.below_plane,
+    order = [tab.sigma_slider, tab.via_slider, tab.below_plane,
              tab.below_density_slider, tab.below_scale_slider, tab.above_plane,
              tab.above_density_slider, tab.above_scale_slider,
              tab.end_load_check, tab.supply_slider]

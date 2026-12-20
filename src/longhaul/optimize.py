@@ -5,7 +5,7 @@ import itertools
 import math
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, fields, replace
 from typing import NamedTuple
 
@@ -14,7 +14,7 @@ from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
 from longhaul.execution import ProbeExecutor, farm_max_jobs, study_executor
 from longhaul.grid import spaced
 from longhaul.logging_setup import logger
-from longhaul.model import RouteInputs, validate_route
+from longhaul.model import RouteInputs, track_geometry, validate_route
 from longhaul.ngspice import CancelToken
 from longhaul.optimize_spec import (
     CATEGORICAL,
@@ -29,11 +29,13 @@ from longhaul.probe import ProbeLedger
 from longhaul.solve import SolveResult, solve
 
 METRIC_OUTPUT = {"delay": "delay_late_s", "window": "window_s",
-                 "energy": "energy_cycle_j", "area": "area_um2"}
+                 "energy": "energy_cycle_j", "area": "area_um2",
+                 "um_per_bit": "um_per_bit"}
 # The one unit every view, plot and export shows a metric in, and the scale that
 # takes an exact SI value to it.
 METRIC_UNITS = {"delay": ("ps", 1e12), "window": ("ps", 1e12),
-                "energy": ("pJ", 1e12), "area": ("um2", 1.0)}
+                "energy": ("pJ", 1e12), "area": ("um2", 1.0),
+                "um_per_bit": ("um/bit", 1.0)}
 
 
 class CandidateIdentity(NamedTuple):
@@ -70,6 +72,7 @@ class CandidateRow:
     n_stages: int | None = None
     space_um: float | None = None
     track_pitch_um: float | None = None
+    um_per_bit: float | None = None
     sigma_multiplier: float | None = None
     delay_worst_s: float | None = None  # the larger nominal edge
     delay_base_s: float | None = None  # the late-critical edge's nominal delay
@@ -126,7 +129,7 @@ class OptimizeResult:
     waves: int
     simulated: int  # every new probe of the run
     cached: int
-    # "converged", "cancelled", "aborted", "no_feasible" or "infeasible"
+    # "exhausted", "time_limit", "cancelled", "aborted", "no_feasible" or "infeasible"
     stopped: str
     aborted_by: CandidateRow | None = None  # the failing row that ended an aborting run
 
@@ -184,13 +187,23 @@ def _derive(result: SolveResult, name: str) -> float | None:
 
 
 def _row(route: RouteInputs, result: SolveResult, wave: int,
-         max_tran_ns: float) -> CandidateRow:
+         max_tran_ns: float, stack=None) -> CandidateRow:
+    if result.geometry is None and stack is not None:
+        # Fake solvers may return a minimal SolveResult without geometry; the
+        # route and stack still define track geometry (space, um_per_bit).
+        try:
+            geometry = track_geometry(stack, route)
+        except Exception:  # noqa: BLE001 - synthetic test stacks may lack LEF data
+            geometry = None
+        if geometry is not None:
+            result = replace(result, geometry=geometry)
     return CandidateRow(
         route=route, status=result.status, max_tran_ns=max_tran_ns, wave=wave,
         seconds=result.seconds,
         n_stages=result.n_stages,
         space_um=_derive(result, "space_um"),
         track_pitch_um=_derive(result, "track_pitch_um"),
+        um_per_bit=_derive(result, "um_per_bit"),
         sigma_multiplier=result.sigma_multiplier,
         delay_worst_s=_derive(result, "delay_worst_s"),
         delay_base_s=_derive(result, "delay_base_s"),
@@ -233,7 +246,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     start = time.monotonic()
     scope = ledger.scope() if ledger is not None else None
     by_index: dict[int, CandidateRow] = {}
-    pending: dict[object, tuple[int, RouteInputs, float]] = {}
+    pending: dict[Future[SolveResult], tuple[int, RouteInputs, float]] = {}
     stream = iter(candidates)
     slots = _wave_slots(tech, executor)
     concurrency = max(1, min(schedule.jobs, slots))
@@ -308,7 +321,10 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
 
     fill()
     while pending:
-        done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
+        done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED, timeout=0.05)
+        if not done:
+            should_stop()
+            continue
         for future in done:
             i, route, limit = pending.pop(future)
             try:
@@ -320,7 +336,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                 row = CandidateRow(route=route, status="failed", max_tran_ns=limit,
                                    wave=wave, reason=str(e))
             else:
-                row = _row(route, result, wave, limit)
+                row = _row(route, result, wave, limit,
+                           stack=getattr(tech, "stack", None))
                 simulated += result.simulated
                 cached += result.cached
             store(i, row)
@@ -501,10 +518,16 @@ def _front(entries: Sequence[tuple | None]) -> list[bool]:
 
 
 def _triple(item) -> tuple | None:
-    """The exact metric triple the front is compared over, or None when a metric is
-    missing."""
-    values = tuple(item.metric(m) for m in METRICS)
-    return values if all(v is not None for v in values) else None
+    """The exact metric tuple the front is compared over, or None when a metric is
+    missing. A hand-built row without geometry has no um_per_bit; it takes zero
+    on that axis so older tables retain their four-metric front."""
+    values = []
+    for metric in METRICS:
+        value = item.metric(metric)
+        if value is None and metric == "um_per_bit":
+            value = 0.0
+        values.append(value)
+    return tuple(values) if all(v is not None for v in values) else None
 
 
 def pareto(rows: Sequence[CandidateRow]) -> list[bool]:
@@ -619,6 +642,10 @@ class ScoredCandidate:
     @property
     def area_um2(self) -> float | None:
         return self.row.area_um2
+
+    @property
+    def um_per_bit(self) -> float | None:
+        return self.row.um_per_bit
 
     @property
     def ir_drop_pct(self) -> float | None:
@@ -915,6 +942,28 @@ def coarsen(steps: dict[str, float], grids: dict[str, Grid]) -> dict[str, float]
     return out
 
 
+def _domain_candidates(problem: Problem, grids: dict[str, Grid], tech,
+                      start: CandidateIdentity, rules: dict | None = None,
+                      ) -> Iterator[CandidateIdentity]:
+    """Every in-domain candidate, in deterministic grid order.
+
+    Used to restart from new unevaluated starts until the whole domain has been
+    evaluated. The iterator is lazy, so a large domain costs nothing until the
+    search walks it."""
+    knobs = list(problem.free_knobs)
+    combos = itertools.product(*(grids[k].values for k in knobs))
+    for combo in combos:
+        limit = start.max_tran_ns
+        changes = {}
+        for knob, value in zip(knobs, combo, strict=True):
+            if knob == "max_tran_ns":
+                limit = value
+            else:
+                changes[knob] = value
+        yield _candidate(problem, tech.stack, start.route, limit, changes,
+                         rules=rules)
+
+
 # -- the run ---------------------------------------------------------------------
 
 @dataclass
@@ -941,12 +990,18 @@ class _Run:
     abort_token: CancelToken | None = None
     aborted_by: CandidateRow | None = None
     reference_identity: CandidateIdentity | None = None
+    deadline: float | None = None
+    clock: Callable[[], float] = time.monotonic
+    run_token: CancelToken | None = None
 
     def __post_init__(self) -> None:
         # With abort_on_failure every solve runs under a child of the user's
         # token: cancelling it stops the run without cancelling the user's own.
         self.abort_token = (CancelToken(self.cancel) if self.abort_on_failure
                             else self.cancel)
+        # A time limit cancels only this run token: user cancel and abort keep
+        # their own statuses.
+        self.run_token = CancelToken(self.abort_token) if self.abort_token is not None else CancelToken()
 
     @property
     def tech(self):
@@ -954,6 +1009,15 @@ class _Run:
 
     def cancelled(self) -> bool:
         return self.abort_token is not None and self.abort_token.cancelled
+
+    def timed_out(self) -> bool:
+        return self.deadline is not None and self.clock() >= self.deadline
+
+    def stop_requested(self) -> bool:
+        """Whether the run should stop now, cancelling in-flight work on a limit."""
+        if self.timed_out() and self.run_token is not None and not self.run_token.cancelled:
+            self.run_token.cancel()
+        return self.cancelled() or self.timed_out()
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
                  candidate_limit: int | None = None) -> list[CandidateRow]:
@@ -963,7 +1027,7 @@ class _Run:
         rest of the wave. Rows are published on completion; the returned list and
         `self.rows` are restored to submission order before the wave barrier, so
         a search decision - and the normalisers it freezes - is deterministic."""
-        if self.cancelled():
+        if self.stop_requested():
             return []
         stream = iter(candidates)
         seen: set[Candidate] = set()
@@ -985,6 +1049,8 @@ class _Run:
             yield from fresh
 
         def stream_row(row: CandidateRow) -> None:
+            if row.status == "cancelled":
+                return  # in-flight work at a cancel/time limit is not a result
             self.evaluated[row.identity] = row
             self.rows.append(row)  # completion order until the barrier
             if self.reference_identity is not None and row.identity == self.reference_identity:
@@ -1005,25 +1071,25 @@ class _Run:
                     self.abort_token.cancel()
 
         def stop() -> bool:
-            return self.cancelled()
+            return self.stop_requested()
 
         self.wave += 1
         base_rows = len(self.rows)
         base_simulated, base_cached = self.simulated, self.cached
         result = run_wave(
-            self.schedule, wave_candidates(), cancel=self.abort_token,
+            self.schedule, wave_candidates(), cancel=self.run_token,
             solve_fn=self.solve_fn, wave=self.wave, ledger=self.ledger,
             on_row=stream_row, stop=stop,
             on_progress=self.progress if self.progress is not None else None,
             executor=self.executor, sigma=self.sigma,
             stop_on_failure=self.abort_on_failure)
+        rows = [row for row in result.rows if row.status != "cancelled"]
         # Restore submission order for the barrier; the streamed prefix is replaced.
-        self.rows[base_rows:] = result.rows
-        for row in result.rows:
+        self.rows[base_rows:] = rows
+        for row in rows:
             self.evaluated[row.identity] = row
         self.simulated = base_simulated + result.simulated
         self.cached = base_cached + result.cached
-        rows = result.rows
         if not rows:
             return []
         self.fill_refs(rows)
@@ -1070,7 +1136,7 @@ class _Run:
 
     def improves(self, candidate: CandidateRow, incumbent: CandidateRow | None) -> bool:
         """Whether `candidate` is a move worth taking: eligible, scored, and better
-        than the incumbent by more than the search tolerance."""
+        than the incumbent."""
         if not eligible(self.problem, candidate):
             return False
         score = objective(self.problem, candidate, self.refs)
@@ -1079,7 +1145,7 @@ class _Run:
         if incumbent is None:
             return True
         current = objective(self.problem, incumbent, self.refs)
-        return current is None or score < current * (1.0 - self.problem.tol)
+        return current is None or score < current
 
     def domain_exhausted(self) -> bool:
         """Whether every candidate in the domain has a conclusive outcome."""
@@ -1112,6 +1178,8 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
     knob, delta = numeric_moves[0]
     grid = run.grids[knob]
     for _ in range(4):
+        if run.stop_requested():
+            break
         if knob == "max_tran_ns":
             moved = step_value(grid, incumbent.max_tran_ns, delta)
             wave = [(incumbent.route, moved)] if moved is not None else []
@@ -1134,7 +1202,7 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
 def _descend(run: _Run, incumbent: CandidateRow,
              steps: dict[str, float]) -> CandidateRow:
     """Pattern search: neighbourhood waves, expansion on a numeric move, coarsening."""
-    while not run.cancelled():
+    while not run.stop_requested():
         rows = run.wave_run(
             neighbours(run.problem, run.tech, (incumbent.route, incumbent.max_tran_ns),
                        steps, rules=run.rules), "neighbour")
@@ -1159,7 +1227,8 @@ def search(schedule: Schedule, problem: Problem, *,
            refs: dict[str, float] | None = None,
            ledger: ProbeLedger | None = None,
            executor: ProbeExecutor | None = None,
-           sigma: float | None = None) -> OptimizeResult:
+           sigma: float | None = None,
+           clock: Callable[[], float] | None = None) -> OptimizeResult:
     """Run the search, selecting the study's executor and closing what it created.
 
     Only Optimize calls this, so an LSF executor configured for the study never
@@ -1170,7 +1239,7 @@ def search(schedule: Schedule, problem: Problem, *,
     try:
         return _search(schedule, problem, cancel=cancel, progress=progress,
                        solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs,
-                       ledger=ledger, executor=selected, sigma=sigma)
+                       ledger=ledger, executor=selected, sigma=sigma, clock=clock)
     finally:
         if owned and selected is not None:
             selected.close()
@@ -1185,8 +1254,12 @@ def _search(schedule: Schedule, problem: Problem, *,
             refs: dict[str, float] | None = None,
             ledger: ProbeLedger | None = None,
             executor: ProbeExecutor | None = None,
-            sigma: float | None = None) -> OptimizeResult:
+            sigma: float | None = None,
+            clock: Callable[[], float] | None = None) -> OptimizeResult:
     tech = schedule.tech
+    clock_fn = time.monotonic if clock is None else clock
+    deadline = (clock_fn() + problem.max_minutes * 60.0
+                if problem.max_minutes is not None else None)
     grids = {knob: problem.grid(tech, knob) for knob in problem.free_knobs}
     # One run-scoped ledger shares a launch between concurrent requests for the
     # same key and counts what the run started.
@@ -1195,7 +1268,8 @@ def _search(schedule: Schedule, problem: Problem, *,
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
                on_row, refs if refs is not None else {}, rules, executor=executor,
                sigma=sigma,
-               abort_on_failure=bool(getattr(tech.cfg, "abort_on_failure", False)))
+               abort_on_failure=bool(getattr(tech.cfg, "abort_on_failure", False)),
+               deadline=deadline, clock=clock_fn)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
@@ -1216,31 +1290,43 @@ def _search(schedule: Schedule, problem: Problem, *,
         run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
                      "alternative", candidate_limit=problem.seed_max)
 
-    # Rank every eligible scored row, so the search starts from the best design
-    # the waves so far found, and restart from a distinct candidate identity.
     steps = initial_steps(problem, tech)
-    tried: set[CandidateIdentity] = set()
-    for _score, first in run.scored():
-        if len(tried) >= problem.restarts:
-            break
-        if first.identity in tried:
-            continue
-        tried.add(first.identity)
-        _descend(run, first, dict(steps))
-        if run.cancelled():
-            break
 
-    # The winner is the best eligible row that was actually evaluated, whether or
-    # not the tolerance was large enough to call it a move.
+    def descend_from(row: CandidateRow | None) -> None:
+        if row is not None:
+            _descend(run, row, dict(steps))
+
+    # The best design the opening waves found anchors the first local search.
+    opening = run.scored()
+    descend_from(opening[0][1] if opening else None)
+
+    # A local search that stops improving restarts from a new unevaluated domain
+    # point; the search ends when the whole domain is evaluated or a stop fires.
+    domain = _domain_candidates(problem, grids, tech, start, rules)
+    while not run.stop_requested():
+        next_start = next((c for c in domain if c not in run.evaluated), None)
+        if next_start is None:
+            break
+        rows = run.wave_run([next_start], "restart")
+        if run.stop_requested():
+            break
+        if rows:
+            descend_from(best_row(problem, rows, run.refs))
+
+    # The winner is the best eligible row that was actually evaluated.
     best = best_row(problem, run.rows, run.refs)
     if cancel is not None and cancel.cancelled:
         stopped = "cancelled"  # the user's own cancel beats an abort
     elif run.aborted_by is not None:
         stopped = "aborted"
+    elif run.timed_out():
+        stopped = "time_limit"
+    elif run.domain_exhausted():
+        stopped = "exhausted" if best is not None else "infeasible"
     elif best is None:
-        stopped = "infeasible" if run.domain_exhausted() else "no_feasible"
+        stopped = "no_feasible"
     else:
-        stopped = "converged"
+        stopped = "exhausted"
     # Only met rows are plotted or shown under the default filter, so say how many
     # of the evaluated candidates were rejected, and why the search ended.
     met = sum(1 for row in run.rows if row.feasible)

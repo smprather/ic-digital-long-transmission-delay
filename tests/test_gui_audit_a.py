@@ -177,8 +177,7 @@ def test_setting_names_and_section_headings_are_shared(win):
 
 def test_time_columns_pick_one_unit_and_width_has_fixed_decimals():
     problem = Problem(name="p", locked={}, free={"width_factor": (1.0, 2.0)},
-                      weights={"delay": 1.0}, max_tran_ns=0.5, jobs=None,
-                      tol=0.1, restarts=1)
+                      weights={"delay": 1.0}, max_tran_ns=0.5, jobs=None)
 
     def view(base, width):
         route = SimpleNamespace(vth="std", family="buf", drive=4, layer="Metal4",

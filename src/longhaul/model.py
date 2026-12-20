@@ -40,6 +40,7 @@ class RouteInputs:
     decap_count: int = 0
     decap_pin_ohms: float = 0.0
     decap_neighbors: bool = False
+    shielded: bool = False
     sides: SideRoutes = field(default_factory=SideRoutes)
 
     def __post_init__(self) -> None:
@@ -47,7 +48,13 @@ class RouteInputs:
             object.__setattr__(self, "below_scale", 1.0)
         if self.above_layer == "none":
             object.__setattr__(self, "above_scale", 1.0)
-        object.__setattr__(self, "sides", self.sides.effective())
+        if self.shielded:
+            # A shielded bus ignores the neighbor-switching settings; keep only
+            # the period, which sets the victim's cycle windows.
+            object.__setattr__(self, "sides",
+                               SideRoutes(period_ns=self.sides.period_ns))
+        else:
+            object.__setattr__(self, "sides", self.sides.effective())
 
 
 # Every scalar route field, for the derived field lists (knobs, columns, --set
@@ -75,6 +82,7 @@ class WireModel:
     below_scale: float = 1.0
     above_scale: float = 1.0
     c_ground_raw_f_per_um: float = 0.0
+    neighbor_width_um: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -451,6 +459,9 @@ class TrackGeometry:
     min_space_um: float
     tracks: int
     space_um: float
+    neighbor_width_um: float | None = None
+    um_per_bit: float | None = None
+    shielded: bool = False
 
     @property
     def skipped(self) -> int:
@@ -460,7 +471,8 @@ class TrackGeometry:
     @property
     def exact(self) -> bool:
         """Whether the snapped space meets the requested minimum exactly, on the grid."""
-        return round(self.space_um / GRID_UM) == round(self.min_space_um / GRID_UM)
+        two_space = round(2 * self.space_um / GRID_UM)
+        return two_space == round(2 * self.min_space_um / GRID_UM)
 
 
 def track_geometry(stack: LayerStack, route: RouteInputs) -> TrackGeometry:
@@ -488,15 +500,22 @@ def track_geometry(stack: LayerStack, route: RouteInputs) -> TrackGeometry:
     if pitch is None or not math.isfinite(pitch) or pitch <= 0:
         raise pitch_error
     width = route.width_factor * layer.min_width_um
-    min_space = route.spacing_factor * layer.min_spacing(width)
-    P, W, S = (round(x / GRID_UM) for x in (pitch, width, min_space))
+    neighbor_width = layer.min_width_um if route.shielded else width
+    spacing_width = max(width, neighbor_width)
+    min_space = route.spacing_factor * layer.min_spacing(spacing_width)
+    P, V, N, S = (round(x / GRID_UM)
+                 for x in (pitch, width, neighbor_width, min_space))
     if P <= 0:
         raise pitch_error
-    k = max(1, -(-(S + W) // P))  # smallest k >= 1 with k*P - W >= S
+    # k*P - (W_victim + W_neighbor)/2 >= S, in doubled grid units.
+    k = max(1, -(-(2 * S + V + N) // (2 * P)))
+    space_um = (k * P - (V + N) / 2.0) / GRID_PER_UM
     return TrackGeometry(
         layer=route.layer, direction=direction, pitch_um=pitch, offset_um=offset,
         width_um=width, min_space_um=min_space, tracks=k,
-        space_um=(k * P - W) / GRID_PER_UM)
+        space_um=space_um, neighbor_width_um=neighbor_width,
+        um_per_bit=(2.0 if route.shielded else 1.0) * k * pitch,
+        shielded=route.shielded)
 
 
 def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: RouteInputs,
@@ -521,6 +540,8 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         if f.type in (float, "float") and not math.isfinite(value):
             raise RouteError(f"{f.name}: must be finite, got {value}")
     validate_sides(route.sides)
+    if not isinstance(route.shielded, bool):
+        raise RouteError(f"shielded: must be a boolean, got {route.shielded!r}")
     if not route.length_um > 0:
         raise RouteError(f"length_um: must be positive, got {route.length_um}")
     for name in ("width_factor", "spacing_factor", "below_scale", "above_scale",
@@ -622,6 +643,14 @@ def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, 
             max(route.via_cuts, required_via_cuts(stack, route)))
 
 
+def neighbor_width_um(stack: LayerStack, route: RouteInputs) -> float:
+    """The width of each same-layer neighbor: the victim's width, or a
+    shield's minimum-width wire."""
+    if route.shielded:
+        return stack.layer(route.layer).min_width_um
+    return route.width_factor * stack.layer(route.layer).min_width_um
+
+
 def via_stack_ohm(cut_ohm: Callable[[str], float], stack: LayerStack,
                   pin_layer: str, layer: str, cuts: int) -> float:
     """The resistance of the vias between a cell's pin layer and `layer`, per cut."""
@@ -643,6 +672,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     cell = catalog.get(route.vth, route.family, route.drive)
     end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
     width, spacing, cuts = wire_geometry(stack, route)
+    neighbor_width = neighbor_width_um(stack, route)
     sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[route.layer]) / 1000.0
     tc = cfg.tc1_ppm_per_k[route.layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
     r_per_um = sheet_ohm * (1.0 + tc) / width
@@ -658,7 +688,8 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         below_width_um=below_w, below_pitch_um=below_p,
         below_density=1.0 if below_name is None else route.below_density,
         above_width_um=above_w, above_pitch_um=above_p,
-        above_density=1.0 if above_name is None else route.above_density)
+        above_density=1.0 if above_name is None else route.above_density,
+        neighbor_width_um=neighbor_width)
     cap = cap_fn(geometry)
 
     def via(pin_layer: str) -> float:
@@ -681,7 +712,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         c_sub_f_per_um=sub,
         below_scale=route.below_scale,
         above_scale=route.above_scale,
-        c_ground_raw_f_per_um=ground_raw,
+        c_ground_raw_f_per_um=ground_raw, neighbor_width_um=neighbor_width,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))
 
@@ -703,6 +734,7 @@ class RcGeometry:
     above_layer: str | None
     below_density: float = 1.0
     above_density: float = 1.0
+    neighbor_width_um: float | None = None
 
 
 class RcMemo:
@@ -763,7 +795,8 @@ def rc_geometry(stack: LayerStack, route: RouteInputs,
         layer=route.layer, width_um=width, spacing_um=spacing,
         below_layer=below, above_layer=above,
         below_density=route.below_density if density and below is not None else 1.0,
-        above_density=route.above_density if density and above is not None else 1.0)
+        above_density=route.above_density if density and above is not None else 1.0,
+        neighbor_width_um=neighbor_width_um(stack, route))
 
 
 def _split_parts(rc: RCPerUm, name: str) -> tuple[float, float, float] | None:
@@ -792,6 +825,18 @@ def scale_refusal(rc: RCPerUm, route: RouteInputs, backend_name: str) -> str | N
     return None
 
 
+def _accepts_kwarg(fn, keyword: str) -> bool:
+    import inspect
+
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if keyword in parameters:
+        return parameters[keyword].kind is not inspect.Parameter.POSITIONAL_ONLY
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
 def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
                 rules: MagicRules | None, geometry: RcGeometry,
                 cancel=None) -> RCPerUm:
@@ -802,11 +847,26 @@ def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
             "below_density": geometry.below_density,
             "above_density": geometry.above_density,
         }
-    rc = wire_rc_backend.rc_per_um(
+    kwargs = dict(
         cfg=cfg, pvt=pvt, layer=geometry.layer, width_um=geometry.width_um,
         spacing_um=geometry.spacing_um, below_layer=geometry.below_layer,
         above_layer=geometry.above_layer, rules=rules,
         stack=stack, cancel=cancel, **density_kwargs)
+    if geometry.neighbor_width_um is not None and _accepts_kwarg(
+            wire_rc_backend.rc_per_um, "neighbor_width_um"):
+        kwargs["neighbor_width_um"] = geometry.neighbor_width_um
+    try:
+        rc = wire_rc_backend.rc_per_um(**kwargs)
+    except TypeError as exc:
+        # A backend with **kwargs that forwards to an old-style implementation
+        # raises exactly this; retry without the field so it still works.
+        if ("neighbor_width_um" in kwargs
+                and "neighbor_width_um" in str(exc)
+                and "unexpected keyword argument" in str(exc)):
+            kwargs.pop("neighbor_width_um")
+            rc = wire_rc_backend.rc_per_um(**kwargs)
+        else:
+            raise
     bad = []
     if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
         bad.append(f"r={rc.r_ohm_per_um!r}")
@@ -918,6 +978,7 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
         below_scale=route.below_scale,
         above_scale=route.above_scale,
         c_ground_raw_f_per_um=ground_raw,
+        neighbor_width_um=neighbor_width_um(stack, route),
         cap=None,
         via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))

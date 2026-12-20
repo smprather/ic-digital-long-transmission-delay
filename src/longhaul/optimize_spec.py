@@ -26,13 +26,17 @@ from longhaul.model import (
     resolve_below,
     validate_route,
 )
-from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
+from longhaul.sides import (
+    SideRoutes,
+    dump_sides_table,
+    legacy_sides_warning,
+    parse_sides,
+)
 
 # The fields a search may *move*. The rest are anchored: they can be set in [lock]
 # but not freed, because every weighted criterion is monotone in them (or they are
 # the problem statement), so the optimum is always at a bound:
 #   length_um        the route is the question, not a knob
-#   spacing_factor   more spacing lowers coupling, delay, energy and spread
 #   via_cuts         more cuts is less resistance, so always better
 #   supply_pin_ohms  more pin resistance is always more delay and energy
 #   vdd_boost_pct    supply voltage is part of the problem statement, not a knob
@@ -43,7 +47,7 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 #   above_layer      removing the adjacent metal above only lowers capacitance
 #   below_density    lower metal density below only lowers capacitance
 #   above_density    lower metal density above only lowers capacitance
-FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
+FIXED_FIELDS = ("length_um", "via_cuts", "supply_pin_ohms",
                 "vdd_boost_pct", "decap_cell", "decap_count", "decap_pin_ohms",
                 "decap_neighbors", "below_scale", "above_scale", "end_load",
                 "below_layer", "above_layer", "below_density", "above_density")
@@ -51,10 +55,11 @@ KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) 
     + ("max_tran_ns",)
 # Every field a [lock] may name: the searched knobs plus the anchored geometry.
 LOCKABLE = KNOBS + FIXED_FIELDS
-NUMERIC = ("width_factor",)
-CATEGORICAL = ("vth", "family", "drive", "layer")
-METRICS = ("delay", "window", "energy", "area")
-_SEARCH_KEYS = ("tol", "restarts", "seed_max")
+NUMERIC = ("width_factor", "spacing_factor")
+CATEGORICAL = ("vth", "family", "drive", "layer", "shielded")
+METRICS = ("delay", "window", "energy", "area", "um_per_bit")
+_SEARCH_KEYS = ("seed_max",)
+_LEGACY_SEARCH_KEYS = ("tol", "restarts")
 # Range grids are materialized and sorted repeatedly during search.
 _MAX_RANGE_POINTS = 1_000_000
 
@@ -112,10 +117,9 @@ class Problem:
     weights: dict[str, float]
     max_tran_ns: float  # the locked limit, or the grid's starting value when free
     jobs: int | None = None
-    tol: float = 0.001
-    restarts: int = 1
     seed_max: int = 64
     sigma: float | None = None  # N-sigma override; None uses the config's
+    max_minutes: float | None = None
     provenance: Provenance | None = None
     sides: SideRoutes = field(default_factory=SideRoutes)
 
@@ -223,8 +227,8 @@ class Problem:
                        backend) -> Iterator[RcGeometry]:
         """Every distinct wire geometry a search on `layer` can ask the backend.
 
-        Width is the only RC knob this codebase lets a search move; spacing
-        and both densities are anchored, so their locked (or config-default)
+        Width, spacing and shielding are the knobs this codebase lets a search
+        move; both densities are anchored, so their locked (or config-default)
         values are used. Densities still vary when the backend models them and
         the plane is a metal.
         """
@@ -236,10 +240,12 @@ class Problem:
             return (self.locked.get(knob, getattr(base, knob)),)
 
         combos = itertools.product(values("width_factor"), values("spacing_factor"),
-                                   values("below_density"), values("above_density"))
-        for width, spacing, below_density, above_density in combos:
+                                   values("shielded"), values("below_density"),
+                                   values("above_density"))
+        for width, spacing, shielded, below_density, above_density in combos:
             route = replace(base, layer=layer, below_layer=below, above_layer=above,
                             width_factor=width, spacing_factor=spacing,
+                            shielded=shielded,
                             below_density=below_density, above_density=above_density)
             try:
                 yield rc_geometry(tech.stack, route, backend)
@@ -374,6 +380,10 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
                     f"{where}: the {backend.name} backend models no metal layers "
                     f"above or below; use {no_layer[0]}")
         return
+    if knob == "shielded":
+        if not isinstance(value, bool):
+            raise PlanError(f"{where}: must be true or false, got {value!r}")
+        return
     if knob == "via_cuts":
         if value not in cfg.via_cut_choices:
             raise PlanError(f"{where}: {value} is not one of {list(cfg.via_cut_choices)}")
@@ -454,6 +464,9 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
                                           for f in catalog.families(v)
                                           for d in catalog.drives(v, f)})))
             return Grid(_explicit(tech, knob, spec, where))
+        if knob == "shielded":
+            return Grid((False, True)) if spec == "all" \
+                else Grid(_explicit(tech, knob, spec, where))
         if knob == "via_cuts":
             return Grid(tuple(cfg.via_cut_choices)) if spec == "all" \
                 else Grid(_explicit(tech, knob, spec, where))
@@ -764,11 +777,18 @@ def parse_problem(doc: dict) -> Problem:
             raise PlanError(f"unknown table {key!r}")
 
     opt = _table(doc, "optimize")
-    _only(opt, ("name", "budget_sims", "jobs", "sigma"), "optimize")
+    _only(opt, ("name", "budget_sims", "jobs", "sigma", "max_minutes",
+                "tol", "restarts"), "optimize")
     if "budget_sims" in opt:
         logger("optimize").warning(
-            "optimize.budget_sims is no longer used: the search runs until it "
-            "converges or is cancelled")
+            "optimize.budget_sims is no longer used: the search restarts until "
+            "the domain is exhausted, cancelled, or max_minutes elapses")
+    legacy_opt = [key for key in _LEGACY_SEARCH_KEYS if key in opt]
+    if legacy_opt:
+        logger("optimize").warning(
+            "optimize.%s %s no longer used: the search restarts until the domain "
+            "is exhausted; use optimize.max_minutes for a time limit",
+            "/".join(legacy_opt), "are" if len(legacy_opt) > 1 else "is")
     name = opt.get("name", "optimize")
     if not isinstance(name, str) or not name:
         raise PlanError("optimize.name must be a non-empty string")
@@ -781,6 +801,11 @@ def parse_problem(doc: dict) -> Problem:
                 or not math.isfinite(sigma) or sigma < 0):
             raise PlanError("optimize.sigma must be a finite number at least 0")
         sigma = float(sigma)
+    max_minutes = opt.get("max_minutes")
+    if max_minutes is not None:
+        max_minutes = _number(max_minutes, "optimize.max_minutes")
+        if max_minutes <= 0:
+            raise PlanError("optimize.max_minutes must be above 0")
 
     obj = _table(doc, "objective")
     _only(obj, METRICS, "objective")
@@ -808,10 +833,6 @@ def parse_problem(doc: dict) -> Problem:
         raise PlanError("free.ground_plane was renamed below_layer (and is always locked)")
     if "over_layer" in free:
         raise PlanError("free.over_layer was renamed above_layer (and is always locked)")
-    if "spacing_factor" in free:
-        raise PlanError(
-            "free.spacing_factor: spacing is always locked; more spacing lowers "
-            "delay, energy and spread")
     for density_knob in ("below_density", "above_density"):
         if density_knob in free:
             raise PlanError(
@@ -841,13 +862,13 @@ def parse_problem(doc: dict) -> Problem:
         raise PlanError("max_tran_ns must be in lock or in free")
 
     search = _table(doc, "search")
-    _only(search, _SEARCH_KEYS, "search")
-    tol = _number(search.get("tol", 0.001), "search.tol")
-    if not 0 < tol < 1:
-        raise PlanError("search.tol must lie between 0 and 1")
-    restarts = search.get("restarts", 1)
-    if isinstance(restarts, bool) or not isinstance(restarts, int) or restarts < 1:
-        raise PlanError("search.restarts must be an integer of at least 1")
+    _only(search, (*_SEARCH_KEYS, *_LEGACY_SEARCH_KEYS), "search")
+    legacy_search = [key for key in _LEGACY_SEARCH_KEYS if key in search]
+    if legacy_search:
+        logger("optimize").warning(
+            "search.%s %s no longer used: the search restarts until the domain "
+            "is exhausted; use optimize.max_minutes for a time limit",
+            "/".join(legacy_search), "are" if len(legacy_search) > 1 else "is")
     seed_max = search.get("seed_max", 64)
     if isinstance(seed_max, bool) or not isinstance(seed_max, int) or seed_max < 1:
         raise PlanError("search.seed_max must be an integer of at least 1")
@@ -876,13 +897,26 @@ def parse_problem(doc: dict) -> Problem:
             settings={str(k): str(v) for k, v in settings.items()},
             candidates=candidates)
 
+    parsed_sides = parse_sides(doc.get("sides"))
+    warning = legacy_sides_warning(parsed_sides)
+    if warning is not None:
+        logger("sides").warning("%s", warning)
+    if parsed_sides.shielded:
+        if "shielded" in free_specs:
+            raise PlanError(
+                "free.shielded conflicts with old [sides] left/right both "
+                "mode = \"shield\" (shielded = true)")
+        if locked.get("shielded") is False:
+            raise PlanError(
+                "lock.shielded = false conflicts with old [sides] left/right "
+                "both mode = \"shield\" (shielded = true)")
+        locked["shielded"] = True
     # A locked limit is the single limit; a free one starts at the loosest in its
     # grid, and every candidate carries its own.
     return Problem(name=name, locked=locked, free=free_specs, weights=weights,
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
-                   tol=tol, restarts=restarts, seed_max=seed_max,
-                   sigma=sigma, provenance=provenance,
-                   sides=parse_sides_table(doc.get("sides")))
+                   seed_max=seed_max, sigma=sigma, max_minutes=max_minutes,
+                   provenance=provenance, sides=parsed_sides.sides)
 
 
 # Which free knob can change the outcome of a route error, by the field the error
@@ -902,6 +936,9 @@ def check_problem(problem: Problem, tech) -> None:
     if problem.sigma is not None and not (
             math.isfinite(problem.sigma) and problem.sigma >= 0):
         raise PlanError("optimize.sigma must be a finite number at least 0")
+    if problem.max_minutes is not None and not (
+            math.isfinite(problem.max_minutes) and problem.max_minutes > 0):
+        raise PlanError("optimize.max_minutes must be above 0")
     for name, value in problem.locked.items():
         _domain_check(tech, name, value, f"lock.{name}")
     for knob in problem.free:
@@ -964,6 +1001,8 @@ def dump_problem(problem: Problem) -> str:
         lines.append(f"jobs = {problem.jobs}")
     if problem.sigma is not None:
         lines.append(f"sigma = {_toml_value(problem.sigma)}")
+    if problem.max_minutes is not None:
+        lines.append(f"max_minutes = {_toml_value(problem.max_minutes)}")
     lines += ["", "[objective]"]
     lines += [f"{m} = {_toml_value(problem.weights.get(m, 0.0))}" for m in METRICS]
     lines += ["", "[lock]"]
@@ -972,8 +1011,6 @@ def dump_problem(problem: Problem) -> str:
     if problem.free:
         lines += [f"{k} = {_free_value(v)}" for k, v in problem.free.items()]
     lines += ["", "[search]",
-              f"tol = {_toml_value(problem.tol)}",
-              f"restarts = {problem.restarts}",
               f"seed_max = {problem.seed_max}"]
     lines += ["", *dump_sides_table(problem.sides).splitlines()]
     if problem.provenance is not None:

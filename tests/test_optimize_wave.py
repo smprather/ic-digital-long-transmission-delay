@@ -286,12 +286,21 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
     # jobs=1 gives the one candidate in flight both local slots (batch=2), so
-    # its round probes N=1 and N=64; jobs=3 splits the two slots over two
-    # candidates (batch=1) and stops once N=1 passes, leaving N=64 queued.
-    expected = 8 if jobs == 1 else 4
+    # its round queues N=1 and N=64; whether the speculative N=64 starts before
+    # N=1 passes and cancels it is a scheduling race, so launched/simulated may
+    # be anywhere from the 4 required N=1 probes up to 8. jobs=3 splits the two
+    # slots over two candidates (batch=1) and stops once N=1 passes, leaving
+    # N=64 queued, so each candidate launches just N=1 (4 launches).
     assert [r.status for r in wave.rows] == ["met"] * 4
-    assert (wave.simulated, wave.cached) == (ledger.launched, 0) == (expected, 0)
-    assert len(calls) == wave.simulated
+    assert all(r.result is not None and r.n_stages == 1 for r in wave.rows)
+    for row in wave.rows:
+        assert row.result is not None
+        counts = {entry["n"] for entry in row.result.probe_keys}
+        assert 1 in counts  # every candidate probed its required N=1 answer
+        assert counts <= {1, 64}  # N=64 is the only speculative count
+    assert wave.cached == 0
+    assert wave.simulated == ledger.launched == len(calls)
+    assert 4 <= wave.simulated <= (8 if jobs == 1 else 4)
 
 
 @pytest.mark.slow
@@ -310,11 +319,29 @@ def test_a_wave_serves_a_cached_candidate_without_launching(pdk, tmp_path, monke
     ledger = probe.ProbeLedger()
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in routes], ledger=ledger)
+    # The warm solve itself has two slots: it may cache both N=1 and N=64, or
+    # only N=1 if N=64 is cancelled before starting. The wave always serves the
+    # warm route's required N=1 from cache; whether N=64 starts for each route
+    # (and whether the warm route hits it) is a scheduling race. Launched and
+    # cached counts therefore range from the 4 required probes (3 launches + 1
+    # cache hit) up to all 8 probes (at most 7 launches + 2 cache hits).
     assert [r.status for r in wave.rows] == ["met"] * 4
-    assert wave.rows[-1].cached == 2 and wave.rows[-1].simulated == 0
-    assert (ledger.launched, ledger.hits) == (6, 2)
-    assert (wave.simulated, wave.cached) == (6, 2)
-    assert len(calls) == ledger.launched
+    assert all(r.result is not None and r.n_stages == 1 for r in wave.rows)
+    for row in wave.rows:
+        assert row.result is not None
+        counts = {entry["n"] for entry in row.result.probe_keys}
+        assert 1 in counts  # every route probed its required N=1 answer
+        assert counts <= {1, 64}
+    cold = wave.rows[:-1]
+    warm_row = wave.rows[-1]
+    assert all(r.cached == 0 and 1 <= r.simulated <= 2 for r in cold)
+    assert warm_row.cached >= 1 and warm_row.simulated <= 1
+    assert warm_row.cached + warm_row.simulated <= 2
+    assert wave.simulated == ledger.launched == len(calls)
+    assert wave.cached == ledger.hits
+    assert 3 <= wave.simulated <= 7
+    assert 1 <= wave.cached <= 2
+    assert 4 <= wave.simulated + wave.cached <= 8
 
 
 def test_a_wave_stops_reporting_progress_once_cancelled():

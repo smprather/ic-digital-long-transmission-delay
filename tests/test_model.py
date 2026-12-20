@@ -481,3 +481,54 @@ def test_validate_route_rejects_non_finite(pdk, field, value):
 def test_tran_bounds_come_from_the_configured_range(pdk):
     assert pdk.cfg.max_tran_range_ns == (0.01, 2.0)
     assert tran_bounds_ns(pdk.cfg) == (0.05, 2.0)
+
+
+def test_wire_model_carries_neighbor_width_and_cap_geometry(pdk):
+    seen = []
+
+    def spy(geometry):
+        seen.append(geometry)
+        return CapPerUm(500.0, 40.0, 0.0, 0.0)
+
+    plain = route(pdk, layer="Metal4", width_factor=2.0)
+    wire_model(*pdk.model_args, plain, cap_fn=spy)
+    assert seen[-1].neighbor_width_um == pytest.approx(0.4)
+    shielded = replace(plain, shielded=True)
+    wire_model(*pdk.model_args, shielded, cap_fn=spy)
+    assert seen[-1].neighbor_width_um == pytest.approx(0.2)
+    assert seen[-1].width_um == pytest.approx(0.4)
+    wire = wire_model(*pdk.model_args, shielded, cap_fn=spy)
+    assert wire.neighbor_width_um == pytest.approx(0.2)
+
+
+def test_wire_from_backend_passes_neighbor_width_to_custom_backends(pdk):
+    seen = {}
+
+    class NeighborBackend(SiteWireRCBackend):
+        def rc_per_um(self, *args, neighbor_width_um=None, **kwargs):
+            seen["neighbor_width_um"] = neighbor_width_um
+            return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
+
+    r = replace(route(pdk, layer="Metal4", width_factor=2.0, shielded=True),
+                below_layer="FOX", above_layer="none")
+    wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                      NeighborBackend(), r)
+    assert seen["neighbor_width_um"] == pytest.approx(0.2)
+
+    # A backend that ignores the field still resolves (it gets equal-width behavior).
+    class IgnoringBackend(SiteWireRCBackend):
+        def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer,
+                      above_layer, below_density=1.0, above_density=1.0,
+                      rules=None, stack=None, cancel=None, neighbor_width_um=None):
+            return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
+
+    wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                      IgnoringBackend(), r)
+
+
+def test_the_base_neighbor_width_is_the_victim_width_for_signals(pdk):
+    from longhaul.model import neighbor_width_um
+
+    r = route(pdk, layer="Metal4", width_factor=2.0)
+    assert neighbor_width_um(pdk.stack, r) == pytest.approx(0.4)
+    assert neighbor_width_um(pdk.stack, replace(r, shielded=True)) == pytest.approx(0.2)

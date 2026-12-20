@@ -141,16 +141,12 @@ def test_the_python_engine_agrees_with_ngspice_meas_on_the_cycle_deck(pdk, tmp_p
     from dataclasses import replace
 
     from longhaul.ngspice import run_with_retry
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     if kind is None:
-        sides = SideRoutes(period_ns=20.0,
-                           left=Aggressor("opposite", stagger=0.25),
-                           right=Aggressor("shield"))
+        sides = SideRoutes(period_ns=20.0, mode="opposite", stagger=0.25)
     else:
-        sides = SideRoutes(period_ns=20.0,
-                           left=Aggressor("same", phase_deg=90.0),
-                           right=Aggressor("static0"))
+        sides = SideRoutes(period_ns=20.0, mode="same", phase_deg=90.0)
     r = route(pdk, **{**changes, "sides": sides})
     deck = _deck(pdk, r, n, "cycle", kind)
     assert deck.edge == "cycle"

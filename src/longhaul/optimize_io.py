@@ -24,16 +24,16 @@ MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
                    "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2",
                    "ir_drop_pct")
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
-                                "space_um", "track_pitch_um")
+                                "space_um", "track_pitch_um", "um_per_bit")
                + MEASURE_COLUMNS
                + ("wave", "seconds", "simulated", "cached"))
 CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
-                                "space_um", "track_pitch_um")
+                                "space_um", "track_pitch_um", "um_per_bit")
                + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
                   "rejections", "wave", "seconds", "simulated", "cached"))
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
-                                   "space_um", "track_pitch_um",
+                                   "space_um", "track_pitch_um", "um_per_bit",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
                                    "window_s", "sigma_early_s", "sigma_late_s",
                                    "energy_cycle_j", "area_um2", "ir_drop_pct", "objective"))
@@ -68,7 +68,7 @@ def _raw_document(row: CandidateRow) -> dict:
     doc.update(max_tran_ns=row.max_tran_ns, sigma_multiplier=row.sigma_multiplier,
                status=row.status, reason=row.reason,
                n_stages=row.n_stages, space_um=row.space_um,
-               track_pitch_um=row.track_pitch_um,
+               track_pitch_um=row.track_pitch_um, um_per_bit=row.um_per_bit,
                delay_worst_s=row.delay_worst_s,
                delay_base_s=row.delay_base_s, delay_late_s=row.delay_late_s,
                window_s=row.window_s,
@@ -156,6 +156,7 @@ def best_document(candidate, problem: Problem, stopped: str | None = None) -> di
         "sigma_multiplier": getattr(candidate, "sigma_multiplier", None),
         "status": candidate.status,
         "n_stages": candidate.n_stages,
+        "um_per_bit": getattr(candidate, "um_per_bit", None),
         "delay_worst_s": candidate.delay_worst_s,
         "delay_base_s": getattr(candidate, "delay_base_s", None),
         "delay_late_s": getattr(candidate, "delay_late_s", None),
@@ -236,8 +237,9 @@ def _plot(path: Path, views: Sequence[ScoredCandidate]) -> None:
 
 def _hover_text(view: ScoredCandidate) -> str:
     r = view.route
+    shield = " shield" if r.shielded else ""
     return (f"{r.layer} {r.family}_{r.drive} w={r.width_factor:g} "
-            f"s={r.spacing_factor:g} N={view.n_stages} "
+            f"s={r.spacing_factor:g}{shield} N={view.n_stages} "
             f"limit={view.max_tran_ns:g} ns obj={score_text(view.score)}")
 
 

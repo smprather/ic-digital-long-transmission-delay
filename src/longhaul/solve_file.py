@@ -13,8 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from longhaul.errors import PlanError
+from longhaul.logging_setup import logger
 from longhaul.model import RouteInputs
-from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
+from longhaul.sides import (
+    SideRoutes,
+    dump_sides_table,
+    legacy_sides_warning,
+    parse_sides,
+)
 from longhaul.sweep_spec import PARAMS, _coerce, _scalar, _table
 
 
@@ -55,7 +61,17 @@ def parse_solve(doc: dict) -> SolveFile:
     values = {k: _coerce(k, v, f"solve.{k}") for k, v in raw.items()}
     if "max_tran_ns" in values and values["max_tran_ns"] <= 0:
         raise PlanError("solve.max_tran_ns must be positive")
-    return SolveFile(values, sides=parse_sides_table(doc.get("sides")))
+    parsed = parse_sides(doc.get("sides"))
+    warning = legacy_sides_warning(parsed)
+    if warning is not None:
+        logger("sides").warning("%s", warning)
+    if parsed.shielded:
+        if values.get("shielded") is False:
+            raise PlanError(
+                "solve.shielded = false conflicts with old [sides] left/right "
+                "both mode = \"shield\" (shielded = true)")
+        values["shielded"] = True
+    return SolveFile(values, sides=parsed.sides)
 
 
 def load_solve(path: Path) -> SolveFile:

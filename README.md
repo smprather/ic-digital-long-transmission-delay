@@ -605,14 +605,26 @@ checked ahead, since each check would be an extraction; a single Solve
 refuses an unusable RC when it meets it.
 
 The `spacing_factor` input sets the requested minimum edge-to-edge space to
-each same-layer neighbor: `spacing_factor` times the width-dependent LEF
-minimum spacing. The victim sits centered on a routing track, and each
-neighbor sits on the nearest tech-LEF track on its side (the pitch across
-the layer's preferred direction) whose space meets that minimum, so the
-actual space is the snapped track space, which may be larger; an exact fit
-counts as meeting it. Extraction uses the actual snapped space in both
-coupling modes. A layer with no preferred direction, or no positive pitch
-across its routes, is refused naming the layer.
+each same-layer neighbor (`S = spacing_factor * min_spacing(W_victim)`, using
+the wider wire's width-dependent LEF rule when the shield is the wider wire):
+signal neighbors keep the victim's width, and a grounded shield is always 1x
+the layer's minimum width (`route.shielded = true`; both sides are shielded).
+The victim sits centered on a routing track, and each neighbor sits on the
+nearest tech-LEF track on its side (pitch `P` across the layer's preferred
+direction) whose space meets the rule with unequal widths:
+`k * P - (W_victim + W_neighbor) / 2 >= S`; equal widths reduce to today's
+`k * P - W >= S`. The actual space is the snapped track space, which may be
+larger; an exact fit counts as meeting it. Extraction uses the actual snapped
+space and draws each neighbor at its own width (`neighbor_width_um`);
+a custom wire-RC backend receives `neighbor_width_um` and a backend that
+ignores it gets the equal-width (victim-width neighbor) coupling.
+
+The output `um_per_bit` ("Signal pitch", `um/bit`) is the routing width one
+bit consumes: unshielded `k * P`; shielded `2 * k_shield * P` (sig | shield |
+sig | shield, each shield shared by two bits). Wider spacing/width raises `k`;
+an upper layer's larger LEF pitch raises `P`; shielding doubles it. Via cuts do
+not change `um_per_bit`. A layer with no preferred direction, or no positive
+pitch across its routes, is refused naming the layer.
 
 Every other `[rc]` key — `magicrc`, `magic_tech`, `magic_style`, `corner`,
 `tc_reference_c`, `magic_layers`, `magic_vias` and `tc1_ppm_per_k` — is
@@ -1128,12 +1140,12 @@ carries the same excerpt beside its log path.
 | Command | What it does |
 |---|---|
 | `longhaul demo` | Solve the packaged demo route; needs no PDK install. Flags: `--config PATH` (defaults to the packaged demo), `--root PATH`, `--gui`, `--set KEY=VALUE` (repeatable), `--max-tran-ns T`, `--json`. |
-| `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds tracked missing optional options at their defaults (the only command that writes the config). |
+| `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds tracked missing optional options at their defaults, deletes obsolete keys, and rewrites an old `[sides]` left/right table in any `--solve`/`--sweep`/`--opt` study file passed alongside `--config` (the only command that writes the config; study files get a `.bak`). Without `--update` it reports the old study-file form and writes nothing. |
 | `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
 | `longhaul calibrate` | Find the coarsest per-layer `solve.tran_step_divisor` and `path.mesh_rc_fraction` within a tolerance of a fine reference; writes `calibration.md`/`calibration.json` in the run directory and prints a paste-ready TOML snippet (never edits the config). |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
-| `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
+| `longhaul optimize` | Search designs by simulation: layer, width, spacing, shielding, driver, N (and limit); restarts until the domain is exhausted or `--max-minutes` elapses. |
 | `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. `--cache-from PATTERN [PATTERN ...]` (glob, quote it; repeatable) attaches earlier runs' probe caches read-only. |
 | `longhaul help [TOPIC]` | Topic help: `logs`, `results`, `config`, `studies`, `calibration`, `agents`. No topic lists them. Each subcommand's `--help` epilog states its stdout/stderr contract, exit codes and log location. |
 | `longhaul install-skills [PATH]` | Install the bundled `longhaul-debugging` agent skill (`SKILL.md`) into `PATH/.agents/skills/` and `PATH/.claude/skills/` (default: current directory; `--global` for the home directory). `--list` previews the bundled skills and `--dry-run` prints what would be written, both without writing; a modified existing copy is refused unless `--force`. |
@@ -1284,7 +1296,8 @@ uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tra
 settings come from a solve file or config defaults): `vth`, `family`, `drive`,
 `length_um`, `layer`, `below_layer`, `above_layer`, `below_density`,
 `above_density`, `below_scale`, `above_scale`, `width_factor`,
-`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `vdd_boost_pct`, `end_load`.
+`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `vdd_boost_pct`, `end_load`,
+`shielded`.
 Values are read with the same typed parsers the GUI uses, so a non-finite number
 is refused here too. When you omit `via_cuts`, Solve can raise the configured
 default to the smallest available count allowed for the wire width. The result
@@ -1294,7 +1307,9 @@ objects such as `route`, `probe`, `settings`, `facts`, `geometry`, `variation`,
 `probe_keys`, and `failed`; the human summary and log line then go to stderr, so
 `json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1
 for a failed simulation (or a `ConfigError`), 2 for a bad input / `RouteError` /
-`PlanError` / `OSError` / argparse error, 130 on Ctrl-C/cancellation.
+`PlanError` / `OSError` / argparse error, 130 on Ctrl-C/cancellation. A first
+Ctrl-C cancels and prints `cancelling (Ctrl-C again to quit now)`; a second
+exits at once with 130 (in-flight work killed; finished rows kept).
 
 `--accurate` checks what the fast settings cost. It solves the route as
 configured, then again with unreduced cell netlists (`[spice.lpe.reduce]
@@ -1342,17 +1357,25 @@ sigma = 3.0
 
 [sides]
 period_ns = 20.0
-left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
-right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+timing = "launched"
+mode = "opposite"
+phase_deg = 0.0
+stagger = 0.0
 ```
 
-Fields the file omits keep the config defaults. Neighbor settings cannot be
+Fields the file omits keep the config defaults. `shielded = true` in `[solve]`
+puts minimum-width grounded shields on both sides. Neighbor settings cannot be
 set with `--set`; they come from a solve, sweep or optimize file. A
 `cap_multiplier` key is refused here as it is in Sweep and Optimize files:
 it was removed in 0.10.0 because coupling is never scaled — use
 `below_scale` and `above_scale` for the layers below and above. An
 `active` key in `[sides]` is likewise refused, true or false, as removed
-in 0.10.0 — side routes are always simulated; delete the key.
+in 0.10.0 — side routes are always simulated; delete the key. Old
+`[sides] left/right` tables migrate when both sides are identical (one
+symmetric setting, loaded with one warning; `check --update` rewrites the old
+form); both `mode = "shield"` load as `shielded = true` with one warning.
+Different left/right settings or a one-sided shield are refused naming the
+difference and the new symmetric form.
 
 ### Calibrating the tech node
 
@@ -1595,14 +1618,14 @@ so it stays visible in both. It is derived from the accepted result only, and
 is drawn in two stacked parts, **Overview** on top and **Zoom** below it:
 
 - **Overview** shows every lane across the whole route, left to right: the
-  **VICTIM** lane in the centre, the left and right same-layer neighbors
-  beside it, and — only on a side whose neighbor is `same` or `opposite`
-  (the modes that have an outer route) — a dimmed **outer · secondary** lane
-  beyond that neighbor. A `static0` or `shield` side has no outer route and
-  gets no secondary lane. Each lane is labelled with its mode and, where
+  **VICTIM** lane in the centre, the two symmetric same-layer neighbors
+  beside it, and — when the neighbors switch (`same` or `opposite`, the modes
+  that have an outer route) — a dimmed **outer · secondary** lane beyond each
+  neighbor. A `static0` neighbor and a shielded route have no outer route and
+  get no secondary lanes. Each lane is labelled with its mode and, where
   relevant, how far it is shifted (`shifted N µm` for a staggered neighbor),
-  `held 0` for `static0`, `grounded` for a shield, and the side's total
-  coupling (`Cc …`) in the overview. Node **A** (input) starts the victim
+  `held 0` for `static0`, `grounded` for a shielded route's two minimum-width
+  shields, and the side's total coupling (`Cc …`) in the overview. Node **A** (input) starts the victim
   lane and node **B** (the delay target) ends it. The actual cell name sits
   with each shown repeater and an inverter gets a small output bubble. Every
   stage is drawn when they fit; a long route shows the first stages, an
@@ -1657,10 +1680,11 @@ is drawn in two stacked parts, **Overview** on top and **Zoom** below it:
   output when the cell inverts. The small step glyph beside a lane label
   shows its first edge — rising for the victim and for a `same` neighbor,
   falling for an `opposite` neighbor. A `static0` neighbor's repeaters are
-  tied to ground (a `0` ground tie at its input). A `shield` neighbor is a
-  grounded wire with ground taps and no repeaters at all (labelled
-  `grounded shield` in the zoom). **A** is the input point
-  and **B** is the delay target the measured delay is read at.
+  tied to ground (a `0` ground tie at its input). On a shielded route each
+  neighbor is a grounded minimum-width wire with ground taps and no repeaters
+  at all (labelled `grounded shield` in the zoom), and both sides are drawn
+  the same. **A** is the input point and **B** is the delay target the
+  measured delay is read at.
 - Clicking a stage in the overview zooms that stage: the clicked column is
   bracketed in the overview, connectors drop from the bracket to the zoom
   box, and the zoom heading follows the selection (the overview heading
@@ -1833,54 +1857,53 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 #### Side routes
 
 All three tabs inline the **Side routes** controls directly in the setup
-panel. There is no on/off switch: the neighbors are always simulated, and each
-does what its mode says. In the Solve and Optimize tabs the controls sit in the
+panel. The neighbors are always simulated and symmetric: one switching setting
+applies to both sides. In the Solve and Optimize tabs the controls sit in the
 **Same Layer** section; in the Sweep tab they sit just above the parameter
-table, since that table lists only what a sweep can vary. The controls hold, for
-each neighbor wire beside the victim:
+table, since that table lists only what a sweep can vary.
 
-- **Mode**: switch with the victim, switch against it, hold at 0, or act as a
-  grounded shield tied down every `shield_tap_um` of the config's
-  `[side_routes]` table.
-- **Phase lag** (degrees, 0 to 180): how far the neighbor's edges lag the
-  victim's; 180° is half a period behind.
-- **Stagger** (0 to 0.5, as a fraction of a stage): how far the neighbor's
-  repeaters shift toward B. Polarity is set at A, so in an inverter chain the
-  stretch before a shifted repeater switches with the victim's wire.
-
-and two shared fields:
-
+- **Shielded** checkbox: grounded shields on both sides at 1x the layer's
+  minimum width, tied down every `shield_tap_um` of the config's
+  `[side_routes]` table. While checked, the switching group below is disabled
+  (visible, greyed out), never hidden; only the period still applies.
+- **Neighbor switching group** (disabled when shielded): **Mode** (`same`,
+  `opposite` or `static0`), **Phase lag** (degrees, 0 to 180), **Stagger**
+  (0 to 0.5 of a stage), and **Neighbor timing** (`launched` or `aligned`).
+  Switching neighbors also get an outer route; aligned timing re-triggers each
+  neighbor and outer-route repeater from a copy of the victim's same-stage
+  signal (inverted for opposite polarity) and needs phase and stagger at 0 on
+  switching sides. Choosing aligned zeroes and disables those fields; choosing
+  launched again restores the typed values. A static0 neighbor is untouched by
+  aligned timing (its stagger stays editable).
 - **Period**: the switching period of the victim and its neighbors (the value
   shows `ns`). Half of it must exceed the input ramp; a stage count that cannot
   settle inside a half-period is reported infeasible (below).
-- **Neighbor timing**: **Launched together** (the default) starts every route
-  at A at the same time and lets the simulation decide where the edges meet —
-  the real answer for a bus whose bits launch together. **Re-aligned at every
-  stage** triggers each neighbor and outer-route repeater from a copy of the
-  victim's signal at the same stage (inverted for an opposite neighbor), so
-  the aggressor edges meet the victim's at every stage, as STA assumes when
-  timing windows overlap. That is not physical — a launched neighbor's edges
-  drift away from the victim's as rise and fall delays differ — but it shows
-  why STA reports more crosstalk delay than SPICE. Aligned timing needs phase
-  and stagger at 0 on every switching side; choosing it disables and zeroes
-  those fields, and choosing launched again restores the values typed before.
-  A static0 or shield side is untouched either way.
 
-The Solve tab's **Same Layer** section also draws the track plan to scale: the victim on its
-track between the two neighbor centerlines, with the wire width, the space
-between the victim and a neighbor wire, and that space against the requested
-minimum space (`spacing_factor` times the LEF minimum spacing) —
-`0.26 µm ≥ 0.18 µm`, or `=` on an exact fit. A centerline distance of two
-pitches or more (the tracks between drawn dashed) means the nearer tracks
-were left empty to meet the requested space. It redraws as the layer, width or
-spacing changes, without running anything.
+Enablement in every tab: `shielded` locked/fixed at true disables the switching
+group; locked/fixed at false enables it; and when `shielded` is free in Optimize
+or an axis of a Sweep the switching group stays enabled, because the
+`shielded = false` points are solved with it. In the Solve tab the checkbox
+itself decides and the period always applies.
 
-Neighbor settings are fixed inputs of a study: a sweep's axes and an optimize
-search's knobs never vary them, and in a file they live in the `[sides]`
-table. **Import Solve tab parameters** copies the Solve settings as entered
-into the Sweep and Optimize tabs; the copy is independent, so editing either
-tab's controls afterwards does not change the other. The entered values are
-kept in the study (and in its file) as entered.
+The Solve tab's **Same Layer** section also draws the track plan to scale: the
+victim on its track between the two neighbor centerlines (shield rects drawn at
+1x minimum width), with the wire width, the space between the victim and a
+neighbor wire, and that space against the requested minimum space
+(`S = spacing_factor * min_spacing(W_victim)`) — `0.26 µm ≥ 0.18 µm`, or `=`
+on an exact fit. A centerline distance of two pitches or more (the tracks
+between drawn dashed) means the nearer tracks were left empty to meet the
+requested space. It redraws as the layer, width, spacing or Shielded changes,
+without running anything.
+
+Neighbor switching settings are fixed inputs of a study: a sweep's axes and an
+optimize search's knobs never vary the switching settings themselves (though
+`shielded` and `spacing_factor` are searchable route fields), and in a file they
+live in the `[sides]` table. **Import Solve tab parameters** copies the Solve
+settings as entered into the Sweep and Optimize tabs; the copy is independent,
+so editing either tab's controls afterwards does not change the other. The
+entered values are kept in the study (and in its file) as entered. The Solve
+report and schematic show both sides the same: either identical switching
+neighbors or two grounded shields.
 
 A stage count whose signals cannot settle inside the half-period windows is
 reported in the progress as `N=1: infeasible at 5 ns (...)` and skipped, not
@@ -1936,27 +1959,38 @@ simulates them switching together with it:
 [sides]
 period_ns = 20.0            # switching period of victim and neighbors
 timing = "launched"         # launched together, or "aligned" (below)
-left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
-right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
+mode = "opposite"           # same | opposite | static0
+phase_deg = 0.0             # 0..180
+stagger = 0.0               # 0..0.5 of a stage
 ```
 
-`mode` is `same` (switches with the victim), `opposite` (switches against it),
-`static0` (held at 0) or `shield` (a grounded wire tied down every
-`shield_tap_um` of the config's `[side_routes]` table). `phase_deg` (0 to 180)
-delays a switching neighbor's waveform inside the period, and `stagger`
-(0 to 0.5) shifts its repeaters along the wire by that fraction of a stage.
-`timing` is `launched` (the default) or `aligned`; aligned re-triggers every
-neighbor and outer-route repeater from the victim's same-stage signal instead
-of launching it at A, and needs `phase_deg` and `stagger` at 0 on every
-same/opposite side — see the GUI's Side routes section above for what each
-mode means and why aligned exists.
+`sides` is the one symmetric neighbor setting for both sides. `mode` is `same`
+(switches with the victim), `opposite` (switches against it) or `static0` (held
+at 0). A grounded shield is not a mode: set `shielded = true` on the route
+(under `[solve]`, `[sweep.fixed]`, a Sweep axis/group, or Optimize `[lock]` /
+`[free]`), and both sides become 1x minimum-width shields tied down every
+`shield_tap_um` of `[side_routes]`; the switching settings do not apply.
+`phase_deg` (0 to 180) delays a switching neighbor's waveform inside the period,
+and `stagger` (0 to 0.5) shifts its repeaters along the wire by that fraction of
+a stage. `timing` is `launched` (the default) or `aligned`; aligned re-triggers
+every neighbor and outer-route repeater from the victim's same-stage signal
+instead of launching it at A, and needs `phase_deg` and `stagger` at 0 on
+same/opposite neighbors — see the GUI's Side routes section above.
 Every key is optional, and a file without the table gets the defaults:
-both neighbors `opposite`, no phase lag or stagger, `launched` timing
-and a 20 ns period. An `active` key, true or false, is refused as removed
-in 0.10.0 — side routes are always simulated; delete the key. Half the
-period must exceed the input ramp, and a stage count whose
-signals cannot settle inside a half-period window is reported infeasible
-rather than solved.
+`opposite`, no phase lag or stagger, `launched` timing and a 20 ns period. An
+`active` key, true or false, is refused as removed in 0.10.0 — side routes are
+always simulated; delete the key. Half the period must exceed the input ramp,
+and a stage count whose signals cannot settle inside a half-period window is
+reported infeasible rather than solved.
+
+Old files with `[sides] left/right` tables load when both sides are identical
+(one symmetric setting, one warning) and when both are `mode = "shield"`
+(`shielded = true`, one warning); `check --update` rewrites the old form in a
+study file. Different left/right settings or a one-sided shield are refused
+naming the difference and the new form. In Sweep files `shielded` and
+`spacing_factor` may also be axes, group-by parameters, or fixed values:
+`shielded` is two-valued (`false`/`true`) and `spacing_factor` samples its
+number grid. Outputs may list `um_per_bit` ("Signal pitch", `um/bit`).
 
 Each same- or opposite-polarity neighbor also gets an outer route beyond
 it: a copy of the victim chain (same stimulus, repeater placement and end)
@@ -2047,7 +2081,10 @@ refuses it.
 - 2: a sweep file/`PlanError`, `RouteError`, `OSError`, an argparse error, an
   out-of-domain override, an `--out` directory that already holds a
   `points.csv`, or `--strict` refusing a changed or unverifiable replay
-- 130: Ctrl-C; the run is cancelled and the partial results are written
+- 130: Ctrl-C; the run is cancelled and the partial results are written. The
+  first Ctrl-C cancels and prints `cancelling (Ctrl-C again to quit now)`; a
+  second Ctrl-C exits at once with 130, killing in-flight work and keeping the
+  journal of finished rows
 
 ## Optimizing a route
 
@@ -2069,14 +2106,17 @@ layers too) and searches drive and width:
 [optimize]
 name = "delay-example"
 jobs = 12             # candidates in flight
+# max_minutes = 30.0  # optional wall-clock limit
 
 [objective]
 # The score is sum(weight * metric / the locked base design's metric).
-# delay is the late variation delay; window is late - early.
+# delay is the late variation delay; window is late - early; um_per_bit is the
+# signal pitch (um/bit: k * track pitch, doubled when shielded).
 delay = 1.0
 window = 0.0
 energy = 0.0
 area = 0.0
+um_per_bit = 0.0
 
 [lock]
 # Omitted RouteInputs fields inherit config.toml defaults; `max_tran_ns` must
@@ -2084,6 +2124,7 @@ area = 0.0
 length_um = 5000.0
 max_tran_ns = 0.4
 spacing_factor = 1.0
+shielded = false
 # Relative rules: the layer below follows one layer down and the layer above
 # one layer up, so every candidate layer is compared like for like (FOX / none
 # at the stack's ends).
@@ -2101,7 +2142,8 @@ via_cuts = 1
 
 [free]
 # "all" expands to every routing layer / catalog value; a list names values; a
-# { min, max, step } table is a range on the slider grid.
+# { min, max, step } table is a range on the slider grid. spacing_factor = "all"
+# uses the config's [wire.spacing_factor] range; shielded = "all" is [false, true].
 #
 # max_tran_ns can be searched too, as a list or a range, instead of locked above.
 # It is the one knob whose delay response is U-shaped: a loose limit selects fewer
@@ -2109,37 +2151,46 @@ via_cuts = 1
 # layer = "all"
 drive = [1, 2, 4, 8, 16]
 width_factor = { min = 1.0, max = 4.0, step = 0.5 }
+# spacing_factor = [1.0, 1.5, 2.0]
+# shielded = [false, true]
 
 [search]
-tol = 0.001           # relative improvement that counts as a move
-restarts = 1          # independent descents from the best distinct seeds
-seed_max = 64         # the seed factorial's candidate cap
+seed_max = 64         # the seed factorial's candidate budget
 
-# Neighbor wires beside the victim wire, always simulated. Uncomment to change
-# them (see the README's Sweep file section for what each key means).
+# Neighbor wires beside the victim wire, always simulated and symmetric: one
+# mode/phase/stagger applies to both sides. `shielded = true` puts 1x
+# minimum-width grounded shields on both sides and ignores the switching
+# settings. Uncomment to change the defaults (see the README's Sweep file
+# section for what each key means).
 # [sides]
 # period_ns = 20.0
 # timing = "launched"
-# left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
-# right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+# mode = "opposite"
+# phase_deg = 0.0
+# stagger = 0.0
 ```
 
 Omitted `[lock]` fields inherit config defaults; only `max_tran_ns` must appear
-in `[lock]` or `[free]`. Only `vth`, `family`, `drive`, `layer`, `width_factor`
-and `max_tran_ns` are valid `[free]` knobs (the other route fields are anchored
-and monotonically better at a bound). The optional `[search]` table sets `tol`
-(default 0.001, `0 < tol < 1`), `restarts` (default 1) and `seed_max` (default
-64); `[optimize] sigma` overrides the config's N-sigma for the study (default
-uses `variation.sigma`). An optional `[sides]` table — the same one the Sweep
-file documents above — puts neighbor wires beside the victim wire in every
-candidate the search solves; a file without it uses the defaults (both
-neighbors `opposite`, `launched`, 20 ns). An `active` key is refused as removed
-in 0.10.0, as in Sweep files.
+in `[lock]` or `[free]`. The valid `[free]` knobs are `vth`, `family`, `drive`,
+`layer`, `width_factor`, `spacing_factor`, `shielded` and `max_tran_ns` (the
+other route fields are anchored and monotonically better at a bound).
+`spacing_factor = "all"` samples the config's `[wire.spacing_factor]` range;
+`shielded = "all"` is two-valued (`false`, `true`) and `shielded` is also a
+regular two-value knob (`[false, true]`). The optional `[search]` table sets
+`seed_max` (default 64); old `tol` / `restarts` keys load with one warning and
+are ignored. `[optimize] sigma` overrides the config's N-sigma for the study
+(default uses `variation.sigma`); `[optimize] max_minutes` (or `--max-minutes`
+on the CLI) sets an optional wall-clock limit above 0. An optional `[sides]`
+table — the same symmetric one the Sweep file documents above — puts neighbor
+wires beside the victim wire in every candidate the search solves; a file
+without it uses the defaults (`opposite`, `launched`, 20 ns). Old left/right
+sides tables migrate by the same rules (identical or both shield loads with one
+warning); an `active` key is refused as removed in 0.10.0, as in Sweep files.
 
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
   --opt configs/delay-example.optimize.toml \
-  [--jobs N] [--out DIR] [--html] [--strict] [--json]
+  [--jobs N] [--max-minutes MIN] [--out DIR] [--html] [--strict] [--json]
 ```
 
 `--jobs` overrides candidates in flight. The default comes from the farm job
@@ -2161,8 +2212,8 @@ log: /path/to/longhaul/runs/<run-id>/logs/optimize.log
 wave 1 (seed): 25 candidates, 87 new probes, 440 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
 reference: N=15 Metal4 buf_4 w=1 s=1 late variation delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
 best: N=3 TopMetal1 buf_16 w=1 s=1 | late variation delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
-rows: 25, new probes: 87, cached: 440, waves: 1, stopped: converged
-stop reason: the search converged
+rows: 25, new probes: 87, cached: 440, waves: 1, stopped: exhausted
+stop reason: the whole domain was evaluated
 pareto: 2 designs
 wrote /path/to/longhaul/runs/<run-id>/optimizations/<timestamp>-delay-example
 ```
@@ -2211,18 +2262,30 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   on every free numeric knob and to every value of each free categorical knob,
   all in one wave. An improving numeric move is extended up to four more steps
   in that direction; when nothing improves, the steps halve down to one grid
-  quantum, and the search stops at `converged`.
-- **The search ends on its own.** The seed factorial is capped by `seed_max`,
-  the alternatives wave is capped by `seed_max`, the pattern search stops at
-  `tol`, restarts are capped by `restarts`, and the run can be cancelled at any
-  time. There is no simulation cap.
+  quantum. Then the search restarts from a new unevaluated domain point, until
+  the whole domain has been evaluated, the run is cancelled, `max_minutes`
+  elapses, or `abort_on_failure` stops it. There is no convergence tolerance and
+  no simulation cap.
+- **Stop statuses.** `exhausted` (whole domain evaluated, replaces
+  `converged`), `time_limit` (label "time limit reached"; in-flight points are
+  cancelled and kept out of the results), `cancelled`, `aborted`,
+  `no_feasible` and `infeasible` (whole domain evaluated, none feasible).
+  `max_minutes` is a wall-clock limit in minutes; `[optimize] max_minutes` or
+  `--max-minutes MIN` overrides it.
+- **Ctrl-C.** The first Ctrl-C cancels and prints `cancelling (Ctrl-C again to
+  quit now)`; finished rows stay and the run exits 130 after publishing
+  candidates/best/pareto. A second Ctrl-C exits at once with 130, killing
+  in-flight work and keeping the journal of finished rows.
 - **Every candidate is recorded**, including `cannot_meet`, failures and
   skipped combinations, so you can see what the search rejected.
 
 ### The objective and the Pareto front
 
 The objective is `Σ weight · metric / reference`. The metrics are **late
-delay** (`delay`), **arrival window** (`window`), energy and area. `delay` is
+delay** (`delay`), **arrival window** (`window`), energy, area and **signal
+pitch** (`um_per_bit`, the routing width one bit consumes: `k * P` unshielded,
+`2 * k_shield * P` shielded, where `P` is the layer's track pitch; wider
+spacing or width raises `k`, an upper layer's larger pitch raises `P`). `delay` is
 the worst-case bound that includes N-sigma variation; with `N = 0` or a
 library without LVF data it is the measured base delay. `window` is
 late − early, the uncertainty span the variation creates, and it is 0 at
@@ -2236,9 +2299,12 @@ a one percentage point decrease in the delay ratio offsets a two percentage
 point increase in the energy ratio.
 
 The delay-optimal design is rarely the energy-optimal one, so every run also
-writes the non-dominated eligible designs over delay, window, energy and area as
-`pareto.csv`. With Matplotlib installed it also writes `pareto.png`. The GUI
-marks those rows in bold.
+writes the non-dominated eligible designs over delay, window, energy, area and
+signal pitch as `pareto.csv` (rows without geometry use 0 for the signal-pitch
+axis, keeping older four-metric tables equivalent). With Matplotlib installed
+it also writes `pareto.png`. The GUI marks those rows in bold. Results tables
+and exports include the `Spacing (× min)`, `Shielded` and `Signal pitch (µm/bit)`
+columns (column picker ids `spacing_factor`, `shielded`, `um_per_bit`).
 
 ### The run directory
 
@@ -2263,7 +2329,7 @@ the run as `"aborted"` (even if a winner exists), or for a `ConfigError`; 2 for
 a bad problem file/`PlanError`, an out-of-domain `RouteError`, `OSError`, an
 argparse error, an `--out` directory that already holds `candidates.csv`, or a
 refused replay under `--strict`; 130 on Ctrl-C or a cancelled search, winner or
-not.
+not (a `time_limit` stop is normal: exit 0 with a winner, 1 without).
 
 ### The Optimize tab
 
@@ -2276,19 +2342,19 @@ A wider search over family, drive, width and routing layer fills the scatter plo
 ![A wider Optimize search: 24 candidates scattered over late variation delay and energy, with the Pareto front dashed and the best design starred](docs/images/optimize-scatter.png)
 
 - The base geometry is shown above the settings — its base line names the
-  side routes by mode key, e.g. `side routes opposite/opposite` — with
-  **Import Solve tab parameters** to replace the snapshot explicitly. The
+  symmetric side routes, e.g. `side routes opposite` or `side routes shielded`
+  — with **Import Solve tab parameters** to replace the snapshot explicitly. The
   settings scroll; **Run optimization**
   stays pinned under them, and the file buttons and status line share the bottom
   bar with **Solve selected** and **Solve best**. The shared footer **Cancel**
   stops the run.
 - **Fixed Parameters** is a heading over every anchored field, always shown,
-  in the Solve tab's section order: length and N sigma (**Inputs**);
-  spacing and via cuts (**Geometry**); the inline side-routes controls
-  (**Same Layer**); **Metal below** with the layer below, below density and below
-  scale (**Below**); **Metal above** with the layer above, above density
-  and above scale (**Above**); end load (**Load**); supply-pin resistance
-  (**Supply**). The Metal
+  in the Solve tab's section order: length and N sigma (**Inputs**); via cuts
+  (**Geometry**); the inline side-routes controls (**Same Layer**); **Metal
+  below** with the layer below, below density and below scale (**Below**);
+  **Metal above** with the layer above, above density and above scale
+  (**Above**); end load (**Load**); supply-pin resistance (**Supply**).
+  Spacing is a searchable knob in **Search Parameters**. The Metal
   below/above checkboxes are views over `FOX`/`none` (the rules `fox`/`none`
   here): unchecked grays that plane's combo, density and scale. They are editable
   but never searched; Import replaces the route snapshot, and the line above
@@ -2297,16 +2363,18 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   scale together, e.g. `Metal3 (0.3, ×1.2)`.
 - **Weighted Objectives** holds one weight per term; each term is divided by
   the fixed reference design's value. Late variation delay starts at 1.0, and
-  the arrival window, energy and area at 0.0. Raise any term to trade it
-  against the others.
-- **Search Parameters** lists every non-monotonic knob, **Max transition**
-  included; spacing is always locked because more spacing only helps. A padlock
-  leads each knob row: closed locks the knob to one value, open searches it. A
-  numeric search knob has an explicit **Range** (`min`, `max`, `step`) or
-  **List** editor; a categorical knob is a checklist of its choices.
-- **Optimization Settings** holds the search name, **Max new sims** (cache hits
-  are free), **Candidates in flight**, **Convergence criteria (%)** and
-  **Restarts**, always shown.
+  the arrival window, energy, area and signal pitch (`µm/bit`) at 0.0. Raise any
+  term to trade it against the others.
+- **Search Parameters** lists every non-monotonic knob, **Max transition**,
+  **Spacing** (default grid from `[wire.spacing_factor]`) and **Shielded**
+  (`false, true`) included. A padlock leads each knob row: closed locks the
+  knob to one value, open searches it. A numeric search knob has an explicit
+  **Range** (`min`, `max`, `step`) or **List** editor; a categorical knob is a
+  checklist of its choices. The neighbor switching group is editable when
+  `shielded` is free (the `shielded = false` points use it) or locked false,
+  and greyed out when `shielded` is locked true.
+- **Optimization Settings** holds the search name, **Candidates in flight** and
+  **Max minutes** (optional; empty means no wall-clock limit), always shown.
 - The summary above the table carries the best design with units and says how
   many candidates were rejected; the run name and state appear once in the
   header, and the bottom bar carries live progress.
@@ -2330,7 +2398,9 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   `run_settings` or the technology revision.
 - **Solve selected** uses the row currently selected; **Solve best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
-  route and **Max transition** and re-solve it.
+  route and **Max transition** and re-solve it. The status line shows the stop
+  status (`exhausted`, `time_limit` as "time limit reached", `cancelled`,
+  `aborted`, `no_feasible`, `infeasible`).
 - The scatter under the table (drag the divider between them to trade height)
   plots any two numeric columns, late variation delay against energy by default,
   each axis linear or **log**. **Color** takes any column (an ordered one,
@@ -2492,7 +2562,9 @@ panel/JSON-only (not sweep outputs); these include `delay_worst_s`,
 `critical_edge`, `elmore_delay_s`, `worst_tran_stage`/`worst_tran_edge`, wire
 `r_ohm_per_um`/`c_*_f_per_um`/`r_total_ohm`, `min_space_um`/`track_pitch_um`,
 `vdd_v`, `ir_drop_v`/`ir_drop_stage`/`ir_drop_edge`, the RC component rows,
-`via_r_stage_ohm`, and the polarity entries.
+`via_r_stage_ohm`, and the polarity entries. `um_per_bit` ("Signal pitch",
+`um/bit`) is plottable and participates in the Optimize objective and Pareto
+front.
 
 ### RC
 
@@ -2549,7 +2621,7 @@ The names are:
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
 | supply | `vdd_v`, `cell_vdd_min_v`, `ir_drop_pct`, `ir_drop_v`, `ir_drop_rise_pct`, `ir_drop_fall_pct`, `ir_drop_stage`, `ir_drop_edge` |
 | rc | `c_raw_total_f`, `c_total_f`, `c_raw_stage_f`, `c_stage_f`, `c_couple_stage_f`, `c_below_stage_f`, `c_above_stage_f`, `c_sub_stage_f`, `c_ground_stage_f`, `load_stage_f`, `r_stage_ohm`, `via_r_stage_ohm` |
-| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `min_space_um`, `space_um`, `track_pitch_um` |
+| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `min_space_um`, `space_um`, `um_per_bit`, `track_pitch_um` |
 | polarity | `polarity_fix`, `polarity_alt_delay_s` |
 
 Sweep files written before the rename may still list `gap_um` or `min_gap_um`

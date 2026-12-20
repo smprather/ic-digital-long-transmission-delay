@@ -942,3 +942,104 @@ def update_mesh(path: Path, mesh: str | float) -> None:
     path_table = _ensure_toml_table(doc, "path")
     _set_key_preserving_comments(path_table, "mesh", value)
     _write_validated_config(path, original, tomlkit.dumps(doc))
+
+
+# -- study-file [sides] migration ---------------------------------------------
+
+_STUDY_ROUTE_TABLE = {"solve": ("solve",), "sweep": ("sweep", "fixed"),
+                      "optimize": ("lock",)}
+
+
+def check_study_file(path: Path, kind: str, *, update: bool = False) -> str | None:
+    """Report or rewrite an old `[sides]` left/right table in a study file.
+
+    Identical old sides become one symmetric setting; both old sides
+    `mode = "shield"` become `shielded = true` on the route (and the switching
+    keys are removed). Different sides or a one-sided shield raise PlanError
+    naming the difference and the new form. Returns the report line when a
+    rewrite is needed (or was done), else None.
+    """
+    from longhaul.errors import PlanError
+    from longhaul.sides import parse_sides
+
+    path = Path(path).expanduser().resolve()
+    try:
+        original = path.read_text(encoding="utf-8")
+        root = tomllib.loads(original)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise PlanError(f"{path}: cannot read study file: {exc}") from None
+    raw_sides = root.get("sides")
+    if raw_sides is None:
+        return None
+    parsed = parse_sides(raw_sides)
+    if not parsed.legacy:
+        return None
+    doc = tomlkit.parse(original)
+    sides = doc.get("sides")
+    if not isinstance(sides, dict):
+        raise PlanError(f"{path}: sides must be a table")
+    # Remove the old left/right entries, including the comment lines directly
+    # above them (they described the removed tables).
+    container = getattr(sides, "value", None)
+    body = getattr(container, "body", None)
+    if body is not None:
+        for leaf in ("left", "right"):
+            index = next((i for i, (k, _item) in enumerate(body)
+                          if k is not None and str(k).strip() == leaf), None)
+            if index is None:
+                continue
+            start = index
+            while start > 0 and type(body[start - 1][1]).__name__ == "Comment":
+                start -= 1
+            del body[start:index + 1]
+        _reindex(container)
+    else:
+        for leaf in ("left", "right"):
+            if leaf in sides:
+                del sides[leaf]
+    if parsed.legacy_shield:
+        # Both sides grounded: shielded = true on the route, no switching keys.
+        if "shielded" not in sides:
+            sides.pop("mode", None)
+            sides.pop("phase_deg", None)
+            sides.pop("stagger", None)
+        parents = _STUDY_ROUTE_TABLE[kind]
+        node: Any = doc
+        for part in parents:
+            if part not in node:
+                node[part] = tomlkit.table()
+            node = node[part]
+        if isinstance(node, dict):
+            current = node.get("shielded")
+            if current is False:
+                raise PlanError(
+                    f"{path}: route shielded = false conflicts with old [sides] "
+                    "left/right both mode = \"shield\" (shielded = true)")
+            node["shielded"] = True
+    else:
+        sides["mode"] = parsed.sides.mode
+        sides["phase_deg"] = float(parsed.sides.phase_deg)
+        sides["stagger"] = float(parsed.sides.stagger)
+    updated = tomlkit.dumps(doc)
+    # Validate the rewritten file before touching disk.
+    from longhaul.optimize_spec import parse_problem
+    from longhaul.solve_file import parse_solve
+    from longhaul.sweep_spec import parse_sweep
+
+    parsed_doc = tomllib.loads(updated)
+    if kind == "solve":
+        again = parse_solve(parsed_doc)
+        if parsed.legacy_shield is not True and again.sides != parsed.sides:
+            raise PlanError(f"{path}: rewrite did not preserve the symmetric sides")
+    elif kind == "sweep":
+        parse_sweep(parsed_doc)
+    elif kind == "optimize":
+        parse_problem(parsed_doc)
+    else:
+        raise PlanError(f"{path}: unknown study file kind {kind!r}")
+    if not update:
+        return (f"{path}: old [sides] left/right form; run longhaul check --update "
+                "--config <config> with this study option to rewrite it")
+    _write_backup(path, original)
+    _write_file(path, updated)
+    return f"rewrote old [sides] left/right form in {path}"

@@ -42,11 +42,11 @@ def _check(name: str, text: str) -> None:
 
 
 def _active_route(pdk):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     route = make_route(pdk, family="buf", drive=4)
     return replace(route, sides=SideRoutes(
-        20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield")))
+        20.0, mode="opposite", stagger=0.25))
 
 
 def _active_netlists(pdk, cfg, route, kind):

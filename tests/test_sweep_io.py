@@ -208,3 +208,25 @@ def test_a_variation_sigma_change_breaks_replay_and_keeps_the_probe_key(pdk, tmp
         out.write(pr, "s1")
     assert next(csv.DictReader(csv_path.open()))["sigma_multiplier"] == "2.0"
 
+
+def test_points_csv_lists_signal_pitch_and_shielded(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import canned_result
+    from helpers import route as make_route
+
+    from longhaul.model import track_geometry
+    from longhaul.sweep import Point, PointResult
+
+    assert "um_per_bit" in CSV_COLUMNS and "shielded" in CSV_COLUMNS
+    r = make_route(pdk, shielded=True)
+    result = replace(canned_result(r, 0.5),
+                     geometry=track_geometry(pdk.stack, r))
+    point = PointResult(r, Point(0.5, 1000.0, ()), result)
+    path = tmp_path / "points.csv"
+    with PointsCsv(path) as out:
+        out.write(point, "sweep-id")
+    row = next(csv.DictReader(path.open()))
+    assert row["shielded"] == "true"
+    assert float(row["um_per_bit"]) == pytest.approx(
+        track_geometry(pdk.stack, r).um_per_bit)

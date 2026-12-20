@@ -99,13 +99,13 @@ def test_opening_the_optimize_tab_locks_the_main_controls(win):
     win.length_edit.setText("3000")
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    # The anchored knobs have no Locked/Search row; spacing is always locked.
+    # The anchored knobs have no Locked/Search row.
     assert "length_um" not in tab.knobs and "via_cuts" not in tab.knobs
     assert "below_layer" not in tab.knobs and "end_load" not in tab.knobs
     assert "below_density" not in tab.knobs and "above_density" not in tab.knobs
-    assert "spacing_factor" not in tab.knobs
-    # The searched knobs are all present, each with a Locked/Search field.
-    for knob in ("layer", "drive", "width_factor", "max_tran_ns"):
+    # Spacing and shielding are searchable knobs now, each with Locked/Search.
+    for knob in ("layer", "drive", "width_factor", "max_tran_ns",
+                 "spacing_factor", "shielded"):
         assert [tab.knobs[knob].mode.itemText(i)
                 for i in range(tab.knobs[knob].mode.count())] == ["Locked", "Search"]
 
@@ -802,8 +802,7 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     assert out.weights == problem.weights
     assert out.seed_max == problem.seed_max
     assert out.jobs == problem.jobs == 12
-    assert out.tol == problem.tol
-    assert out.restarts == problem.restarts
+    assert out.max_minutes == problem.max_minutes
     assert out.name == problem.name
     assert out.free == problem.free
     check_problem(out, win.tech)
@@ -836,10 +835,10 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
 
 def test_a_loaded_problem_keeps_its_sides(win):
     from longhaul.optimize_spec import load_problem
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     tab = win.optimize_tab
-    sides = SideRoutes(period_ns=9.0, right=Aggressor("same"))
+    sides = SideRoutes(period_ns=9.0, mode="same")
     tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=sides))
     assert tab.problem().sides == sides
 
@@ -847,6 +846,7 @@ def test_a_loaded_problem_keeps_its_sides(win):
 def test_the_tab_has_inline_side_routes(win):
     tab = win.optimize_tab
     assert tab.side_routes.plan_view is None
+    assert tab.side_routes.settings().mode == "opposite"
     assert tab.side_routes.settings().left.mode == "opposite"
     assert tab.side_routes.settings().right.mode == "opposite"
 
@@ -874,43 +874,43 @@ def test_the_fixed_line_shows_the_side_routes_state(win):
 
     win.main_tabs.setCurrentIndex(2)  # the first open imports the Solve tab
     tab = win.optimize_tab
-    assert "side routes opposite/opposite" in tab.base_label.text()
-    combo = tab.side_routes.mode_combo["left"]
+    assert "side routes opposite" in tab.base_label.text()
+    assert "side routes same" not in tab.base_label.text()
+    combo = tab.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    assert "side routes same/opposite" in tab.base_label.text()
+    assert "side routes same" in tab.base_label.text()
     tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=SideRoutes()))
-    assert "side routes opposite/opposite" in tab.base_label.text()
+    assert "side routes opposite" in tab.base_label.text()
 
 
 def test_spec_carries_the_entered_settings(win):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
-    combo = tab.side_routes.mode_combo["left"]
+    combo = tab.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    tab.side_routes.phase_spin["left"].setValue(45.0)
+    tab.side_routes.phase_spin.setValue(45.0)
 
     # The entered values land in the problem: side routes are always simulated.
-    assert tab.problem().sides == SideRoutes(
-        left=Aggressor("same", 45.0, 0.0))
+    assert tab.problem().sides == SideRoutes(mode="same", phase_deg=45.0)
 
 
 def test_loading_a_study_sets_the_editor(win):
     from longhaul.optimize_spec import load_problem
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     tab = win.optimize_tab
-    sides = SideRoutes(period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
+    sides = SideRoutes(period_ns=9.0, mode="same", phase_deg=45.0, stagger=0.1)
     tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=sides))
 
-    assert tab.side_routes.settings().left == Aggressor("same", 45.0, 0.1)
+    assert tab.side_routes.settings() == sides
     assert tab.side_routes.period_spin.value() == 9.0
 
 
 def test_import_copies_the_solve_settings(win):
     tab = win.optimize_tab
-    combo = win.side_routes.mode_combo["left"]
+    combo = win.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
 
     tab.copy_from_main()
@@ -952,14 +952,14 @@ def test_study_file_round_trip_through_the_tab(win, tmp_path):
 
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
-    combo = tab.side_routes.mode_combo["left"]
+    combo = tab.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    tab.side_routes.phase_spin["left"].setValue(45.0)
+    tab.side_routes.phase_spin.setValue(45.0)
     saved = tab.problem().sides
     path = tmp_path / "optimize.toml"
     path.write_text(dump_problem(tab.problem()))
 
-    combo.setCurrentIndex(combo.findData("shield"))
+    combo.setCurrentIndex(combo.findData("opposite"))
     tab.set_problem(load_problem(path))
     assert tab.problem().sides == saved
 
@@ -1088,27 +1088,32 @@ def test_invalid_optimizer_length_blocks_run_and_save(
     assert load_problem(target).locked["length_um"] == 3001.25
 
 
-def test_loaded_tolerance_round_trips_exactly(win):
+def test_loaded_max_minutes_round_trips_exactly(win):
     from longhaul.optimize_spec import load_problem
 
-    problem = replace(load_problem(SHIPPED_PROBLEM), tol=0.0007)
+    problem = replace(load_problem(SHIPPED_PROBLEM), max_minutes=7.25)
     tab = win.optimize_tab
     tab.set_problem(problem)
-    assert tab.problem().tol == problem.tol
-    tab.tol.setText("1")
-    assert tab.problem().tol == 0.01
+    assert tab.problem().max_minutes == 7.25
+    tab.max_minutes.setText("")
+    assert tab.problem().max_minutes is None
+    tab.max_minutes.setText("0")
+    with pytest.raises(PlanError, match="max_minutes"):
+        tab.problem()
+    tab.max_minutes.setText("3.5")
+    assert tab.problem().max_minutes == 3.5
 
 
 def test_loaded_positive_integers_are_not_clamped(win):
     from longhaul.optimize_spec import load_problem
 
     problem = replace(load_problem(SHIPPED_PROBLEM),
-                      jobs=1025, restarts=65)
+                      jobs=1025, max_minutes=65.0)
     tab = win.optimize_tab
     tab.set_problem(problem)
     out = tab.problem()
     assert out.jobs == 1025
-    assert out.restarts == 65
+    assert out.max_minutes == 65.0
 
 
 def test_a_new_run_clears_the_previous_scatter_before_the_first_wave(win, qtbot,
@@ -1341,16 +1346,17 @@ def test_delay_is_the_default_weight_and_every_term_is_visible(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     assert tab.problem().weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
-                                      "area": 0.0}
+                                      "area": 0.0, "um_per_bit": 0.0}
     for box in (tab.weight_delay, tab.weight_window, tab.weight_energy,
-                tab.weight_area):
+                tab.weight_area, tab.weight_um_per_bit):
         assert box.isVisibleTo(tab)
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("2")
+    tab.weight_um_per_bit.setText("0.5")
     assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 2.0,
-                                     "area": 0.0}
+                                     "area": 0.0, "um_per_bit": 0.5}
     # Every search setting is visible; there is no tuning drawer.
-    for widget in (tab.jobs, tab.tol, tab.restarts):
+    for widget in (tab.jobs, tab.max_minutes):
         assert widget.isVisibleTo(tab)
     assert not hasattr(tab, "tuning_button") and not hasattr(tab, "search_box")
 
@@ -1816,7 +1822,7 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     assert tab.fixed_content.isVisibleTo(tab)
-    tab.spacing_slider.setValue(2.0)
+    tab.knobs["spacing_factor"].set_locked(2.0)
     tab.via_slider.setValue("2")
     tab.supply_slider.setValue(10.0)
     tab.below_scale_slider.setValue(1.5)
@@ -1832,7 +1838,7 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     assert problem.sigma == 1.5
     assert problem.locked["end_load"] is True
     # Import remains the explicit way to replace the whole snapshot.
-    tab.spacing_slider.setValue(1.0)
+    tab.knobs["spacing_factor"].set_locked(1.0)
     tab.copy_from_main()
     assert tab.problem().locked["spacing_factor"] == win.route().spacing_factor
 
@@ -3235,7 +3241,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
     assert initial_headers[0] == "Rank"
     assert [h.split(" (", 1)[0] for h in initial_headers] == [
         "Rank", "Stages", "Late variation delay", "IR drop", "Energy",
-        "Area", "Objective", "Window", "Base delay", "Delay / length",
+        "Area", "Signal pitch", "Objective", "Window", "Base delay", "Delay / length",
         "Sigma early", "Sigma late",
     ]
 
@@ -3249,7 +3255,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
     assert [h.split(" (", 1)[0] for h in headers] == [
         "Rank", "Family", "Drive", "Routing layer", "Width",
         "Stages", "Late variation delay", "IR drop", "Energy", "Area",
-        "Objective", "Window", "Base delay", "Delay / length",
+        "Signal pitch", "Objective", "Window", "Base delay", "Delay / length",
         "Sigma early", "Sigma late", "Max transition", "Vth",
     ]
 
@@ -3387,3 +3393,51 @@ def test_symbol_combo_categories_overflow_labels_and_state_round_trip(qtbot, pdk
     assert w2.optimize_tab.symbol_combo.currentData() == "Stages"
     w2.close()
     w.close()
+
+
+def test_shielded_knob_controls_neighbor_panel_enablement(win):
+    from longhaul.optimize_spec import load_problem
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    problem = load_problem(SHIPPED_PROBLEM)
+    tab.set_problem(problem)
+    # Fixed/locked shielded = false -> switching group editable.
+    assert tab.side_routes.mode_combo.isEnabled()
+    locked_true = replace(problem, locked={**problem.locked, "shielded": True})
+    tab.set_problem(locked_true)
+    assert tab.side_routes.shielded_check.isChecked()
+    assert not tab.side_routes.mode_combo.isEnabled()
+    assert tab.side_routes.mode_combo.isVisibleTo(tab.side_routes)
+    assert not tab.side_routes.timing_combo.isEnabled()
+    # Shielded free -> editable, because shielded=false points use the settings.
+    tab.knobs["shielded"].set_mode("Search")
+    assert tab.side_routes.mode_combo.isEnabled()
+    assert tab.side_routes.phase_spin.isEnabled()
+    # Locking it true again disables the group.
+    tab.knobs["shielded"].set_locked(True)
+    assert not tab.side_routes.mode_combo.isEnabled()
+    # Locking it false enables it.
+    tab.knobs["shielded"].set_locked(False)
+    assert tab.side_routes.mode_combo.isEnabled()
+
+
+def test_spacing_and_shielded_knobs_use_their_default_grids(win):
+    from longhaul.optimize_spec import knob_choices
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab._set_free("spacing_factor", True)
+    rng = tab.tech.cfg.spacing_factor
+    assert tab.knobs["spacing_factor"].spec_text() == (
+        f"{rng.min:g}:{rng.max:g}:{rng.step:g}")
+    assert tab.problem().free["spacing_factor"] == KnobRange(
+        rng.min, rng.max, rng.step)
+    tab._set_free("shielded", True)
+    assert tab.problem().free["shielded"] == "all"
+    assert knob_choices(tab.tech, "shielded") == (False, True)
+    # A list of booleans parses from the cell too.
+    tab._set_cell("shielded", "false")
+    assert tab.problem().free["shielded"] == (False,)
+    tab._set_cell("spacing_factor", "1, 2")
+    assert tab.problem().free["spacing_factor"] == (1.0, 2.0)

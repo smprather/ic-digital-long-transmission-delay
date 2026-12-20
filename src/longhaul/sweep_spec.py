@@ -9,7 +9,13 @@ from typing import Any
 
 from longhaul import outputs as outputs_mod
 from longhaul.errors import PlanError
-from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
+from longhaul.logging_setup import logger
+from longhaul.sides import (
+    SideRoutes,
+    dump_sides_table,
+    legacy_sides_warning,
+    parse_sides,
+)
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "below_density", "above_density", "below_scale", "above_scale",
@@ -17,7 +23,7 @@ NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
                "via_cuts", "end_load", "decap_cell", "decap_count",
-               "decap_neighbors")
+               "decap_neighbors", "shielded")
 PARAMS = NUMERIC + CATEGORICAL
 
 MAX_GROUP_BY = 3
@@ -25,7 +31,7 @@ DEFAULT_MAX_POINTS = 200
 DEFAULT_COUNT = 5
 
 _INT_PARAMS = ("drive", "via_cuts", "decap_count")
-_BOOL_PARAMS = ("end_load", "decap_neighbors")
+_BOOL_PARAMS = ("end_load", "decap_neighbors", "shielded")
 
 
 @dataclass(frozen=True)
@@ -282,10 +288,19 @@ def parse_sweep(doc: dict) -> SweepSpec:
             raise PlanError(f"sweep.fixed.{k}: not one of {', '.join(PARAMS)}")
         fixed[k] = _coerce(k, v, f"sweep.fixed.{k}")
 
+    parsed = parse_sides(doc.get("sides"))
+    warning = legacy_sides_warning(parsed)
+    if warning is not None:
+        logger("sides").warning("%s", warning)
+    if parsed.shielded:
+        if fixed.get("shielded") is False:
+            raise PlanError(
+                "sweep.fixed.shielded = false conflicts with old [sides] left/right "
+                "both mode = \"shield\" (shielded = true)")
+        fixed["shielded"] = True
     prov = _parse_provenance(doc["provenance"]) if "provenance" in doc else None
     return SweepSpec(name, max_points, x, tuple(groups), below, above,
-                     tuple(outs), fixed, prov,
-                     sides=parse_sides_table(doc.get("sides")))
+                     tuple(outs), fixed, prov, sides=parsed.sides)
 
 
 def load_sweep(path: Path) -> SweepSpec:

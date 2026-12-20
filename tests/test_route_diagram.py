@@ -29,7 +29,7 @@ from longhaul.gui.route_diagram import (
     export_schematic_svg,
     render_schematic_image,
 )
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import SideRoutes
 
 GOLDEN = Path(__file__).parent / "golden" / "schematic_demo.png"
 CELL = "sg13cmos5l_buf_4"
@@ -69,7 +69,7 @@ def _parts(n, end_kind, *, end_cell_name=None, end_fanout=1, inverting=False):
     return tuple(parts)
 
 
-def make_data(n=3, *, left=None, right=None, end_kind="open",
+def make_data(n=3, *, mode="opposite", shielded=False, stagger=0.0, end_kind="open",
               end_cell_name=None, end_cell_inverting=False, end_fanout=1,
               inverting=False, stage_length_um=500.0, default_stage=1,
               delays=(), irs=(), cc_side_stage_f=20e-15):
@@ -86,8 +86,7 @@ def make_data(n=3, *, left=None, right=None, end_kind="open",
         cell_name=CELL, cell_inverting=inverting,
         end_cell_name=end_cell_name, end_cell_inverting=end_cell_inverting,
         end_fanout=end_fanout,
-        sides=SideRoutes(left=left or Aggressor("opposite"),
-                         right=right or Aggressor("opposite")),
+        sides=SideRoutes(mode=mode, stagger=stagger), shielded=shielded,
         r_stage_ohm=12.0, via_r_stage_ohm=2.0,
         via_up_ohm=1.0, via_down_ohm=1.0, via_down_end_ohm=1.0,
         via_cuts=2, pin_layer="Metal1", end_pin_layer="Metal1",
@@ -158,7 +157,7 @@ def glyph_directions(scene, lane, *, zoom):
 # ---------------------------------------------------------------------------
 
 def test_opposite_mode_has_outer_lanes_fall_glyphs_and_couplings():
-    data = make_data(3, left=Aggressor("opposite"), right=Aggressor("opposite"))
+    data = make_data(3, mode="opposite")
     scene = scene_for(data)
 
     assert scene.lanes == ("outer_left", "left", "victim", "right", "outer_right")
@@ -193,7 +192,7 @@ def test_opposite_mode_has_outer_lanes_fall_glyphs_and_couplings():
 
 
 def test_same_mode_has_rise_glyphs_everywhere():
-    data = make_data(3, left=Aggressor("same"), right=Aggressor("same"))
+    data = make_data(3, mode="same")
     scene = scene_for(data)
 
     assert "outer_left" in scene.lanes and "outer_right" in scene.lanes
@@ -207,7 +206,7 @@ def test_same_mode_has_rise_glyphs_everywhere():
 
 
 def test_static0_mode_ties_to_zero_with_no_outer_lane():
-    data = make_data(3, left=Aggressor("static0"), right=Aggressor("static0"))
+    data = make_data(3, mode="static0")
     scene = scene_for(data)
 
     assert scene.lanes == ("left", "victim", "right")
@@ -229,7 +228,7 @@ def test_static0_mode_ties_to_zero_with_no_outer_lane():
 
 
 def test_shield_mode_draws_wire_and_ground_taps_with_zero_repeaters():
-    data = make_data(3, left=Aggressor("shield"), right=Aggressor("shield"))
+    data = make_data(3, shielded=True)
     scene = scene_for(data)
 
     assert scene.lanes == ("left", "victim", "right")
@@ -246,13 +245,23 @@ def test_shield_mode_draws_wire_and_ground_taps_with_zero_repeaters():
     assert glyph_directions(scene, "left", zoom=False) == []
 
 
-def test_mixed_modes_keep_outer_only_beside_active_neighbors():
-    data = make_data(3, left=Aggressor("shield"), right=Aggressor("opposite"))
+@pytest.mark.parametrize(("mode", "shielded", "primary", "outer"), [
+    ("opposite", False, "opposite", True),
+    ("same", False, "same", True),
+    ("static0", False, "static0", False),
+    ("opposite", True, "shield", False),
+])
+def test_both_sides_always_share_the_neighbor_mode(mode, shielded, primary, outer):
+    data = make_data(3, mode=mode, shielded=shielded)
     scene = scene_for(data)
-
-    assert scene.lanes == ("left", "victim", "right", "outer_right")
-    assert lane_items(scene, "shield_wire", "left", zoom=False)
-    assert lane_items(scene, "repeater", "right", zoom=False)
+    labels = {i.meta_dict()["lane"]: i.label
+              for i in items(scene, "lane_label")}
+    assert labels["left"] == f"left · {primary}"
+    assert labels["right"] == f"right · {primary}"
+    assert ("outer_left" in scene.lanes) is outer
+    assert ("outer_right" in scene.lanes) is outer
+    assert glyph_directions(scene, "left", zoom=False) == \
+        glyph_directions(scene, "right", zoom=False)
 
 
 def test_outer_secondary_lanes_are_dimmer_than_victim_and_neighbor():
@@ -264,7 +273,7 @@ def test_outer_secondary_lanes_are_dimmer_than_victim_and_neighbor():
     assert colors.for_role("outer_coupling") == colors.outer_coupling
     assert colors.outer_coupling != colors.coupling
 
-    data = make_data(3, left=Aggressor("opposite"), right=Aggressor("opposite"))
+    data = make_data(3, mode="opposite")
     scene = scene_for(data)
     outer_repeaters = lane_items(scene, "repeater", "outer_left", zoom=False)
     assert outer_repeaters and all(r.role == "outer_left" for r in outer_repeaters)
@@ -281,11 +290,9 @@ def test_outer_secondary_lanes_are_dimmer_than_victim_and_neighbor():
 # (2) shift / stagger
 # ---------------------------------------------------------------------------
 
-def test_staggered_neighbors_shift_right_and_slant_couplings():
-    data = make_data(
-        3, stage_length_um=500.0,
-        left=Aggressor("opposite", stagger=0.5),
-        right=Aggressor("same", stagger=0.25))
+@pytest.mark.parametrize("stagger, shift_um", [(0.5, 250.0), (0.25, 125.0)])
+def test_staggered_neighbors_shift_right_and_slant_couplings(stagger, shift_um):
+    data = make_data(3, stage_length_um=500.0, mode="opposite", stagger=stagger)
     scene = scene_for(data)
 
     def repeater_x(lane, stage):
@@ -313,12 +320,12 @@ def test_staggered_neighbors_shift_right_and_slant_couplings():
 
     labels = {i.meta_dict()["lane"]: i.sublabel
               for i in items(scene, "zoom_label")}
-    assert "shifted 250 µm" in labels["left"]
-    assert "shifted 125 µm" in labels["right"]
+    assert f"shifted {shift_um:g} µm" in labels["left"]
+    assert f"shifted {shift_um:g} µm" in labels["right"]
 
 
 def test_unstaggered_couplings_are_vertical():
-    data = make_data(3, left=Aggressor("opposite"), right=Aggressor("same"))
+    data = make_data(3, mode="opposite")
     scene = scene_for(data)
 
     assert all(i.meta_dict()["slanted"] is False
@@ -455,7 +462,7 @@ def test_zoom_separates_driver_and_receiver_via_pillar_resistors():
                  if i.meta_dict().get("lane") == "left"]
     assert len(left_vias) == 2 and all(i.label == "" for i in left_vias)
 
-    shield_scene = scene_for(make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")))
+    shield_scene = scene_for(make_data(3, shielded=True))
     assert [i for i in items(shield_scene, "via_resistor")
             if i.meta_dict().get("lane") == "left"] == []
 
@@ -522,7 +529,7 @@ def test_zoom_driver_supply_rails_with_and_without_series_resistance(pdk):
     # zoom always renders VDD, both series resistors (even 0 ohm), and the connected
     # decap cell with N=<count> (even when N=0) and neighbor scope label.
     data = dataclasses.replace(
-        make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")),
+        make_data(3, mode="opposite"),
         vdd_v=1.134, supply_pin_ohms=5.0,
         decap_cell="sg13cmos5l_decap_8", decap_count=4, decap_pin_ohms=100.0,
         decap_neighbors=True,
@@ -581,7 +588,7 @@ def test_driver_zoom_svg_annotations_and_layout_bounds(qapp, pdk):
     from longhaul.gui.route_diagram import render_schematic_image, render_schematic_svg
 
     rich = dataclasses.replace(
-        make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")),
+        make_data(3, mode="opposite"),
         vdd_v=1.134, supply_pin_ohms=5.0,
         decap_cell="sg13cmos5l_decap_8", decap_count=4, decap_pin_ohms=100.0,
         decap_neighbors=True,

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QGridLayout,
@@ -23,7 +24,6 @@ from longhaul.sides import (
     MODES,
     TIMING_LABELS,
     TIMINGS,
-    Aggressor,
     SideRoutes,
 )
 
@@ -116,12 +116,15 @@ class TrackPlanView(QWidget):
             return (QRectF(), QRectF(), QRectF())
         center, scale = scaled
         g = self._geometry
-        width_px = g.width_um * scale
+        neighbor_width = (g.neighbor_width_um if g.neighbor_width_um is not None
+                          else g.width_um)
         top = self._WIRE_TOP
         bottom = max(float(self.height()) - self._BELOW_WIRES, top + 10)
         rects = []
-        for track in (-g.tracks, 0, g.tracks):
+        for track, width in ((-g.tracks, neighbor_width), (0, g.width_um),
+                             (g.tracks, neighbor_width)):
             cx = center + track * g.pitch_um * scale
+            width_px = width * scale
             rects.append(QRectF(cx - width_px / 2, top, width_px, bottom - top))
         return (rects[0], rects[1], rects[2])
 
@@ -214,8 +217,25 @@ class TrackPlanView(QWidget):
         painter.end()
 
 
+class _Combo(QComboBox):
+    """A single combo that still accepts the old `["left"]` name, so callers and
+    tests written for the two-sided editor keep working."""
+
+    def __getitem__(self, _key):
+        return self
+
+
+class _Spin(QDoubleSpinBox):
+    def __getitem__(self, _key):
+        return self
+
+
 class SideRoutesEditor(QWidget):
-    """Inline neighbor settings editor shared by all three tabs."""
+    """Inline neighbor settings editor shared by all three tabs.
+
+    One symmetric aggressor applies to both sides; a Shielded checkbox replaces
+    the switching settings with grounded shields on both sides.
+    """
 
     changed = pyqtSignal()
 
@@ -223,16 +243,22 @@ class SideRoutesEditor(QWidget):
         super().__init__(parent)
         self.setAccessibleName("Side routes")
         self.setToolTip(SIDE_ROUTES_HELP)
-        self.mode_combo: dict[str, QComboBox] = {}
-        self.phase_spin: dict[str, QDoubleSpinBox] = {}
-        self.stagger_spin: dict[str, QDoubleSpinBox] = {}
+        self._switching_enabled = True
         # Phase/stagger values typed before aligned timing zeroed them, kept
         # so switching back to launched restores them.
-        self._saved_phase_stagger: dict[str, tuple[float, float]] = {}
+        self._saved_phase_stagger: tuple[float, float] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
+
+        self.shielded_check = QCheckBox("Shielded", self)
+        self.shielded_check.setToolTip(
+            "Ground the neighbors on both sides as 1x minimum-width shield wires "
+            "tied down every shield_tap_um. The neighbor switching settings do "
+            "not apply while shielded.")
+        self.shielded_check.toggled.connect(self._on_shielded_toggled)
+        layout.addWidget(self.shielded_check)
 
         sides_grid = QGridLayout()
         sides_grid.setContentsMargins(0, 0, 0, 0)
@@ -240,62 +266,48 @@ class SideRoutesEditor(QWidget):
         sides_grid.setVerticalSpacing(4)
         sides_grid.setColumnStretch(0, 0)
         sides_grid.setColumnStretch(1, 1)
-        sides_grid.setColumnStretch(2, 1)
-
-        for row, label in ((1, "Mode"), (2, "Phase lag"), (3, "Stagger")):
-            sides_grid.addWidget(QLabel(label, self), row, 0)
 
         mode_tip = (
-            "What the neighbor wire does: switch with the victim, switch "
-            "against it, hold low, or act as a grounded shield tied down "
-            "every shield_tap_um.")
+            "What both neighbor wires do: switch with the victim, switch "
+            "against it, or hold low. A grounded shield is the Shielded "
+            "checkbox above.")
         phase_tip = (
-            "Delay of this neighbor's edges after the victim's, as a "
+            "Delay of the neighbor's edges after the victim's, as a "
             "fraction of the period: 180° is half a period.")
         stagger_tip = (
-            "Shift of this neighbor's repeaters toward B, as a fraction "
+            "Shift of the neighbor's repeaters toward B, as a fraction "
             "of a stage. Polarity is set at A, so in an inverter chain "
             "the stretch before a shifted repeater switches with the "
             "victim's wire.")
 
-        for col, (side, title) in enumerate(
-                (("left", "Left neighbor"), ("right", "Right neighbor")), start=1):
-            heading = QLabel(title, self)
-            heading.setProperty("role", "muted")
-            sides_grid.addWidget(heading, 0, col)
+        for row, text in ((0, "Mode"), (1, "Phase lag"), (2, "Stagger")):
+            sides_grid.addWidget(QLabel(text, self), row, 0)
 
-            combo = QComboBox(self)
-            combo.setToolTip(mode_tip)
-            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            for mode in MODES:
-                combo.addItem(MODE_LABELS[mode], mode)
-            sides_grid.addWidget(combo, 1, col)
-
-            phase = QDoubleSpinBox(self)
-            phase.setToolTip(phase_tip)
-            phase.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            phase.setRange(0.0, 180.0)
-            phase.setDecimals(2)
-            phase.setSingleStep(5.0)
-            phase.setSuffix(" °")
-            sides_grid.addWidget(phase, 2, col)
-
-            stagger = QDoubleSpinBox(self)
-            stagger.setToolTip(stagger_tip)
-            stagger.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            stagger.setRange(0.0, 0.5)
-            stagger.setDecimals(3)
-            stagger.setSingleStep(0.05)
-            stagger.setSuffix(" × stage")
-            sides_grid.addWidget(stagger, 3, col)
-
-            self.mode_combo[side] = combo
-            self.phase_spin[side] = phase
-            self.stagger_spin[side] = stagger
-            combo.currentIndexChanged.connect(
-                lambda _i, s=side: self._mode_changed(s))
-            phase.valueChanged.connect(lambda _v: self.changed.emit())
-            stagger.valueChanged.connect(lambda _v: self.changed.emit())
+        self.mode_combo = _Combo(self)
+        self.mode_combo.setToolTip(mode_tip)
+        self.mode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for mode in MODES:
+            self.mode_combo.addItem(MODE_LABELS[mode], mode)
+        sides_grid.addWidget(self.mode_combo, 0, 1)
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self._mode_changed())
+        self.phase_spin = _Spin(self)
+        self.phase_spin.setToolTip(phase_tip)
+        self.phase_spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.phase_spin.setRange(0.0, 180.0)
+        self.phase_spin.setDecimals(2)
+        self.phase_spin.setSingleStep(5.0)
+        self.phase_spin.setSuffix(" °")
+        self.phase_spin.valueChanged.connect(lambda _v: self.changed.emit())
+        sides_grid.addWidget(self.phase_spin, 1, 1)
+        self.stagger_spin = _Spin(self)
+        self.stagger_spin.setToolTip(stagger_tip)
+        self.stagger_spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.stagger_spin.setRange(0.0, 0.5)
+        self.stagger_spin.setDecimals(3)
+        self.stagger_spin.setSingleStep(0.05)
+        self.stagger_spin.setSuffix(" × stage")
+        self.stagger_spin.valueChanged.connect(lambda _v: self.changed.emit())
+        sides_grid.addWidget(self.stagger_spin, 2, 1)
         layout.addLayout(sides_grid)
 
         shared_grid = QGridLayout()
@@ -305,19 +317,18 @@ class SideRoutesEditor(QWidget):
         shared_grid.setColumnStretch(0, 0)
         shared_grid.setColumnStretch(1, 1)
 
-        self.timing_combo = QComboBox(self)
+        self.timing_combo = _Combo(self)
         self.timing_combo.setToolTip(TIMING_TOOLTIP)
         self.timing_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for timing in TIMINGS:
             self.timing_combo.addItem(TIMING_LABELS[timing], timing)
-        self.timing_combo.currentIndexChanged.connect(
-            lambda _i: self._timing_changed())
+        self.timing_combo.currentIndexChanged.connect(lambda _i: self._timing_changed())
         timing_label = QLabel("Neighbor timing", self)
         timing_label.setBuddy(self.timing_combo)
         shared_grid.addWidget(timing_label, 0, 0)
         shared_grid.addWidget(self.timing_combo, 0, 1)
 
-        self.period_spin = QDoubleSpinBox(self)
+        self.period_spin = _Spin(self)
         self.period_spin.setToolTip(
             "Switching period of the victim and its neighbors. Half of it must "
             "exceed the input ramp; a stage count that cannot settle inside a "
@@ -334,12 +345,42 @@ class SideRoutesEditor(QWidget):
         shared_grid.addWidget(self.period_spin, 1, 1)
         layout.addLayout(shared_grid)
 
+        # Keep the compatibility mapping names from the old two-sided editor.
+        self.mode_combo_map = self.mode_combo
+        self.phase_spin_map = self.phase_spin
+        self.stagger_spin_map = self.stagger_spin
+
         self.plan_view: TrackPlanView | None = TrackPlanView(self) if plan else None
         if self.plan_view is not None:
             layout.addWidget(self.plan_view)
         self.set_settings(SideRoutes())
 
-    def _mode_changed(self, side: str) -> None:
+    def shielded(self) -> bool:
+        return self.shielded_check.isChecked()
+
+    def set_shielded(self, value: bool) -> None:
+        """Set the Shielded checkbox without emitting `changed`."""
+        self.shielded_check.blockSignals(True)
+        try:
+            self.shielded_check.setChecked(bool(value))
+        finally:
+            self.shielded_check.blockSignals(False)
+        self._sync_timing_fields()
+
+    def set_shielded_editable(self, enabled: bool) -> None:
+        self.shielded_check.setEnabled(bool(enabled))
+
+    def set_switching_enabled(self, enabled: bool) -> None:
+        """External enablement: tabs lock the switching group when shielded is
+        fixed true; it stays visible and disabled."""
+        self._switching_enabled = bool(enabled)
+        self._update_fields()
+
+    def _on_shielded_toggled(self, _checked: bool) -> None:
+        self._update_fields()
+        self.changed.emit()
+
+    def _mode_changed(self) -> None:
         self._sync_timing_fields()
         self.changed.emit()
 
@@ -348,54 +389,59 @@ class SideRoutesEditor(QWidget):
         self.changed.emit()
 
     def _sync_timing_fields(self) -> None:
-        """Zero a switching side's phase/stagger under aligned timing,
-        keeping the typed values to restore when launched timing (or a
-        non-switching mode) returns; then refresh which fields are enabled."""
+        """Zero phase/stagger under aligned timing, keeping the typed values to
+        restore when launched timing (or a non-switching mode) returns; then
+        refresh which fields are enabled."""
         aligned = self.timing_combo.currentData() == "aligned"
-        for side in ("left", "right"):
-            switching = self.mode_combo[side].currentData() in ("same", "opposite")
-            if aligned and switching:
-                if side not in self._saved_phase_stagger:
-                    self._saved_phase_stagger[side] = (
-                        self.phase_spin[side].value(), self.stagger_spin[side].value())
-                self.phase_spin[side].setValue(0.0)
-                self.stagger_spin[side].setValue(0.0)
-            elif side in self._saved_phase_stagger:
-                phase, stagger = self._saved_phase_stagger.pop(side)
-                self.phase_spin[side].setValue(phase)
-                self.stagger_spin[side].setValue(stagger)
-        self._update_fields("left")
-        self._update_fields("right")
+        switching = self.mode_combo.currentData() in ("same", "opposite")
+        if aligned and switching:
+            if self._saved_phase_stagger is None:
+                self._saved_phase_stagger = (
+                    self.phase_spin.value(), self.stagger_spin.value())
+            self.phase_spin.setValue(0.0)
+            self.stagger_spin.setValue(0.0)
+        elif self._saved_phase_stagger is not None:
+            phase, stagger = self._saved_phase_stagger
+            self._saved_phase_stagger = None
+            self.phase_spin.setValue(phase)
+            self.stagger_spin.setValue(stagger)
+        self._update_fields()
 
-    def _update_fields(self, side: str) -> None:
-        mode = self.mode_combo[side].currentData()
+    def _update_fields(self, *_args) -> None:
+        shielded = self.shielded()
+        active = self._switching_enabled and not shielded
+        mode = self.mode_combo.currentData()
         switching = mode in ("same", "opposite")
-        aligned_switching = switching and self.timing_combo.currentData() == "aligned"
-        self.phase_spin[side].setEnabled(switching and not aligned_switching)
-        self.stagger_spin[side].setEnabled(
-            mode in ("same", "opposite", "static0") and not aligned_switching)
+        aligned_switching = (self.timing_combo.currentData() == "aligned"
+                             and switching)
+        self.mode_combo.setEnabled(active)
+        self.timing_combo.setEnabled(active)
+        self.phase_spin.setEnabled(active and switching and not aligned_switching)
+        self.stagger_spin.setEnabled(
+            active and mode in ("same", "opposite", "static0")
+            and not aligned_switching)
 
     def settings(self) -> SideRoutes:
         timing = self.timing_combo.currentData()
+        mode = self.mode_combo.currentData()
+        if timing == "aligned" and mode in ("same", "opposite"):
+            phase, stagger = 0.0, 0.0
+        else:
+            phase, stagger = self.phase_spin.value(), self.stagger_spin.value()
+        return SideRoutes(period_ns=self.period_spin.value(), timing=timing,
+                          mode=mode, phase_deg=phase, stagger=stagger)
 
-        def aggressor(side: str) -> Aggressor:
-            mode = self.mode_combo[side].currentData()
-            if timing == "aligned" and mode in ("same", "opposite"):
-                return Aggressor(mode=mode, phase_deg=0.0, stagger=0.0)
-            return Aggressor(mode=mode,
-                             phase_deg=self.phase_spin[side].value(),
-                             stagger=self.stagger_spin[side].value())
+    def set_settings(self, sides: SideRoutes,
+                     shielded: bool | None = None) -> None:
+        """Fill the controls without emitting `changed`.
 
-        return SideRoutes(period_ns=self.period_spin.value(),
-                          timing=timing,
-                          left=aggressor("left"), right=aggressor("right"))
-
-    def set_settings(self, sides: SideRoutes) -> None:
-        """Fill the controls without emitting `changed`."""
-        widgets: list[QWidget] = [self.period_spin, self.timing_combo,
-                                  *self.mode_combo.values(),
-                                  *self.phase_spin.values(),
-                                  *self.stagger_spin.values()]
+        `shielded` updates the checkbox when given; None leaves it as set."""
+        widgets: list[QWidget] = [
+            self.period_spin, self.timing_combo, self.mode_combo,
+            self.phase_spin, self.stagger_spin,
+        ]
+        if shielded is not None:
+            widgets.append(self.shielded_check)
         for widget in widgets:
             widget.blockSignals(True)
         try:
@@ -403,13 +449,14 @@ class SideRoutesEditor(QWidget):
             timing_index = self.timing_combo.findData(sides.timing)
             if timing_index >= 0:
                 self.timing_combo.setCurrentIndex(timing_index)
-            for side, aggressor in (("left", sides.left), ("right", sides.right)):
-                index = self.mode_combo[side].findData(aggressor.mode)
-                if index >= 0:
-                    self.mode_combo[side].setCurrentIndex(index)
-                self.phase_spin[side].setValue(aggressor.phase_deg)
-                self.stagger_spin[side].setValue(aggressor.stagger)
-            self._saved_phase_stagger.clear()
+            index = self.mode_combo.findData(sides.mode)
+            if index >= 0:
+                self.mode_combo.setCurrentIndex(index)
+            self.phase_spin.setValue(sides.phase_deg)
+            self.stagger_spin.setValue(sides.stagger)
+            if shielded is not None:
+                self.shielded_check.setChecked(bool(shielded))
+            self._saved_phase_stagger = None
             self._sync_timing_fields()
         finally:
             for widget in widgets:

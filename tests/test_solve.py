@@ -128,7 +128,7 @@ def test_to_json_without_a_probe_is_all_none(tmp_tech, route):
     doc = r.to_json()
     assert set(outputs.names()) <= set(doc)
     # The geometry outputs read the route alone, so they survive a missing probe.
-    geometry_names = ("min_space_um", "space_um", "track_pitch_um")
+    geometry_names = ("min_space_um", "space_um", "um_per_bit", "track_pitch_um")
     assert all(doc[name] is None for name in outputs.names() if name not in geometry_names)
     assert all(doc[name] is not None for name in geometry_names)
 

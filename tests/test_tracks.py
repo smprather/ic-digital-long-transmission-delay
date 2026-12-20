@@ -93,3 +93,74 @@ def test_validate_route_reports_missing_track_data(tmp_path, pdk):
     route = replace(_route(pdk, "M2"), below_layer="FOX", above_layer="none")
     with pytest.raises(RouteError, match="layer: M2 has no track pitch"):
         validate_route(pdk.cfg, pdk.catalog, stack, route)
+
+
+# --- unequal neighbors, shielded buses and um_per_bit -------------------------
+
+
+def test_equal_widths_match_the_old_formula_on_every_demo_layer(pdk):
+    from longhaul.model import GRID_PER_UM, GRID_UM
+
+    for layer_name in pdk.stack.names():
+        layer = pdk.stack.layer(layer_name)
+        for wf, sf in ((1.0, 1.0), (1.5, 1.0), (2.0, 1.0), (1.0, 1.5), (3.0, 2.0)):
+            route = _route(pdk, layer_name, wf, sf)
+            g = track_geometry(pdk.stack, route)
+            pitch = layer.pitch_y_um if layer.direction == "HORIZONTAL" else layer.pitch_x_um
+            width = wf * layer.min_width_um
+            min_space = sf * layer.min_spacing(width)
+            P, W, S = (round(x / GRID_UM) for x in (pitch, width, min_space))
+            old_k = max(1, -(-(S + W) // P))
+            old_space = (old_k * P - W) / GRID_PER_UM
+            assert g.tracks == old_k, (layer_name, wf, sf)
+            assert g.space_um == pytest.approx(old_space), (layer_name, wf, sf)
+            assert g.neighbor_width_um == pytest.approx(width)
+            assert g.um_per_bit == pytest.approx(old_k * pitch)
+            assert g.exact is (round(old_space / GRID_UM) == S)
+
+
+@pytest.mark.parametrize("layer,wf,sf,pitch,width,neighbor,min_space,k,space,um_bit", [
+    # Metal4: victim 2x = 0.4 um, shield 1x = 0.2 um, P = 0.48
+    # k*0.48 - (0.4+0.2)/2 >= 0.24 -> k=2, space 0.66, um/bit 2*2*0.48 = 1.92
+    ("Metal4", 2.0, 1.0, 0.48, 0.40, 0.20, 0.24, 2, 0.66, 1.92),
+    # Metal1: victim 2x = 0.32 um, shield 1x = 0.16 um, P = 0.42
+    # k*0.42 - 0.24 >= 0.22 -> k=2, space 0.60, um/bit 2*2*0.42 = 1.68
+    ("Metal1", 2.0, 1.0, 0.42, 0.32, 0.16, 0.22, 2, 0.60, 1.68),
+])
+def test_shielded_track_geometry_by_hand(
+        pdk, layer, wf, sf, pitch, width, neighbor, min_space, k, space, um_bit):
+    route = replace(_route(pdk, layer, wf, sf), shielded=True)
+    g = track_geometry(pdk.stack, route)
+    assert g.shielded and g.neighbor_width_um == pytest.approx(neighbor)
+    assert g.width_um == pytest.approx(width)
+    assert g.min_space_um == pytest.approx(min_space)
+    assert g.tracks == k
+    assert g.space_um == pytest.approx(space)
+    assert g.um_per_bit == pytest.approx(um_bit)
+
+
+def test_um_per_bit_hand_calculations(pdk):
+    m4 = track_geometry(pdk.stack, _route(pdk, "Metal4", 1.0, 1.0))
+    assert m4.tracks == 1 and m4.um_per_bit == pytest.approx(0.48)
+    wide = track_geometry(pdk.stack, _route(pdk, "Metal4", 2.0, 1.0))
+    assert wide.tracks == 2 and wide.um_per_bit == pytest.approx(0.96)
+    shield = track_geometry(pdk.stack, replace(_route(pdk, "Metal4", 1.0, 1.0),
+                                               shielded=True))
+    assert shield.um_per_bit == pytest.approx(2 * 1 * 0.48)
+
+
+def test_um_per_bit_charges_spacing_width_and_upper_layers(pdk):
+    def um(layer, wf=1.0, sf=1.0, shielded=False):
+        return track_geometry(pdk.stack, replace(
+            _route(pdk, layer, wf, sf), shielded=shielded)).um_per_bit
+
+    # spacing
+    assert um("Metal4", sf=2.0) > um("Metal4", sf=1.0)
+    # width
+    assert um("Metal4", wf=2.0) > um("Metal4", wf=1.0)
+    # upper layer's larger LEF pitch
+    assert um("Metal1") == pytest.approx(0.42)
+    assert um("TopMetal1") == pytest.approx(3.28)
+    assert um("TopMetal1") > um("Metal4") > um("Metal1")
+    # shielding doubles the pitch at fixed spacing/width (where k stays 1)
+    assert um("Metal4", shielded=True) == pytest.approx(2 * um("Metal4"))

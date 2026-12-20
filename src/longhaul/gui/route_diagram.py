@@ -39,7 +39,7 @@ from longhaul import outputs
 from longhaul.gui import format as gui_format
 from longhaul.gui.theme import MONO_FONTS, UI_FONTS, install_fonts
 from longhaul.model import applied_vdd, wire_geometry
-from longhaul.sides import SideRoutes
+from longhaul.sides import Aggressor, SideRoutes
 
 # Legacy single-row elision constants (kept for `_needed`/`_fit` compatibility).
 GATE_WIDTH = 40
@@ -399,6 +399,7 @@ class RouteDiagramData:
     end_cell_inverting: bool = False
     end_fanout: int = 1
     sides: SideRoutes = field(default_factory=SideRoutes)
+    shielded: bool = False
     r_stage_ohm: float | None = None
     via_r_stage_ohm: float | None = None
     via_up_ohm: float | None = None
@@ -450,13 +451,17 @@ class RouteDiagramData:
             return f"{prefix} {from_layer}\u2192{to_layer}"
         return prefix
 
+    def neighbor_aggressor(self) -> Aggressor:
+        """Both sides share one aggressor; a shielded bus grounds both sides."""
+        return Aggressor("shield") if self.shielded else self.sides.aggressor
+
     @property
     def left_has_outer(self) -> bool:
-        return self.sides.left.mode in ("same", "opposite")
+        return self.neighbor_aggressor().mode in ("same", "opposite")
 
     @property
     def right_has_outer(self) -> bool:
-        return self.sides.right.mode in ("same", "opposite")
+        return self.neighbor_aggressor().mode in ("same", "opposite")
 
     def cg_footnote_lines(self) -> tuple[str, ...]:
         """Plain-text Cg plane-split lines for the zoom footnote and tooltip."""
@@ -548,6 +553,7 @@ class RouteDiagramData:
             end_cell_inverting=False if end_cell is None else end_cell.inverting,
             end_fanout=probe.end_fanout,
             sides=route.sides,
+            shielded=route.shielded,
             r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
             via_up_ohm=None if rf is None else rf.via_up_ohm,
             via_down_ohm=None if rf is None else rf.via_down_ohm,
@@ -613,6 +619,7 @@ class RouteDiagramData:
             layer=route.layer, stage_length_um=span,
             cell_name=cell.name, cell_inverting=cell.inverting,
             sides=route.sides,
+            shielded=route.shielded,
             r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
             via_up_ohm=None if rf is None else rf.via_up_ohm,
             via_down_ohm=None if rf is None else rf.via_down_ohm,
@@ -680,7 +687,7 @@ class RouteDiagramData:
 # ---------------------------------------------------------------------------
 
 def _neighbor_for(data: RouteDiagramData, side: str):
-    return data.sides.left if side == "left" else data.sides.right
+    return data.neighbor_aggressor()
 
 
 def _neighbor_role(mode: str) -> str:

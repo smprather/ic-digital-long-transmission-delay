@@ -1,4 +1,4 @@
-"""The track plan view and the inline side-routes editor."""
+"""The track plan view and the inline symmetric side-routes editor."""
 
 from dataclasses import replace
 
@@ -10,7 +10,7 @@ from longhaul.gui.side_routes import (
     plan_text,
 )
 from longhaul.model import default_route, track_geometry
-from longhaul.sides import TIMING_LABELS, TIMINGS, Aggressor, SideRoutes
+from longhaul.sides import TIMING_LABELS, TIMINGS, SideRoutes
 
 
 def route(pdk, layer, width_factor=1.0):
@@ -52,6 +52,21 @@ def test_plan_view_draws_every_track_to_scale(qtbot, pdk):
     assert "0.66 µm" in view.texts()
 
 
+def test_plan_view_draws_shield_neighbors_at_their_narrow_width(qtbot, pdk):
+    view = TrackPlanView()
+    qtbot.addWidget(view)
+    view.resize(560, 300)
+    shielded = replace(route(pdk, "Metal4", 2.0), shielded=True)
+    geom = track_geometry(pdk.stack, shielded)
+    assert geom.neighbor_width_um == pytest.approx(0.2)
+    view.set_geometry(geom)
+    left, victim, right = view.wire_rects()
+    assert victim.width() == pytest.approx(0.4 * (victim.width() / 0.4))
+    # The shield rects are half the victim's width on both sides.
+    assert left.width() == pytest.approx(right.width())
+    assert left.width() / victim.width() == pytest.approx(0.5, rel=0.02)
+
+
 def test_plan_view_shows_an_error_instead_of_a_drawing(qtbot):
     view = TrackPlanView()
     qtbot.addWidget(view)
@@ -66,29 +81,56 @@ def test_editor_round_trips(qtbot):
     qtbot.addWidget(editor)
     emitted = []
     editor.changed.connect(lambda: emitted.append(1))
-    entered = SideRoutes(12.5, Aggressor("same", 90.0, 0.25), Aggressor("shield"))
+    entered = SideRoutes(12.5, mode="same", phase_deg=90.0, stagger=0.25)
     editor.set_settings(entered)
     assert emitted == []
     assert editor.settings() == entered
+    assert editor.shielded() is False
+    editor.set_settings(entered, shielded=True)
+    assert editor.shielded() is True and emitted == []
 
 
 def test_mode_enables_its_fields(qtbot):
     editor = SideRoutesEditor()
     qtbot.addWidget(editor)
 
-    def pick(side, mode):
-        combo = editor.mode_combo[side]
-        combo.setCurrentIndex(combo.findData(mode))
+    combo = editor.mode_combo
+    combo.setCurrentIndex(combo.findData("static0"))
+    assert not editor.phase_spin.isEnabled()
+    assert editor.stagger_spin.isEnabled()
+    combo.setCurrentIndex(combo.findData("same"))
+    assert editor.phase_spin.isEnabled()
+    assert editor.stagger_spin.isEnabled()
+    combo.setCurrentIndex(combo.findData("opposite"))
+    assert editor.phase_spin.isEnabled() and editor.stagger_spin.isEnabled()
 
-    pick("left", "shield")
-    assert not editor.phase_spin["left"].isEnabled()
-    assert not editor.stagger_spin["left"].isEnabled()
-    pick("left", "static0")
-    assert not editor.phase_spin["left"].isEnabled()
-    assert editor.stagger_spin["left"].isEnabled()
-    pick("left", "same")
-    assert editor.phase_spin["left"].isEnabled()
-    assert editor.stagger_spin["left"].isEnabled()
+
+def test_shielded_checkbox_disables_the_switching_group_and_never_hides_it(qtbot):
+    editor = SideRoutesEditor()
+    qtbot.addWidget(editor)
+    emitted = []
+    editor.changed.connect(lambda: emitted.append(1))
+    assert editor.shielded_check.text() == "Shielded"
+    assert editor.shielded_check.isVisibleTo(editor)
+    editor.shielded_check.setChecked(True)
+    assert editor.shielded() is True
+    assert emitted == [1]
+    for widget in (editor.mode_combo, editor.phase_spin, editor.stagger_spin,
+                   editor.timing_combo):
+        assert not widget.isEnabled()
+        assert widget.isVisibleTo(editor)
+    # Period still applies to a shielded route's cycle windows.
+    assert editor.period_spin.isEnabled()
+    editor.shielded_check.setChecked(False)
+    assert emitted == [1, 1]
+    assert editor.mode_combo.isEnabled() and editor.timing_combo.isEnabled()
+    assert editor.phase_spin.isEnabled() and editor.stagger_spin.isEnabled()
+    # An external lock keeps the group greyed while visible.
+    editor.set_switching_enabled(False)
+    assert not editor.mode_combo.isEnabled()
+    assert editor.mode_combo.isVisibleTo(editor)
+    editor.set_switching_enabled(True)
+    assert editor.mode_combo.isEnabled()
 
 
 def test_editing_emits_changed(qtbot):
@@ -98,7 +140,7 @@ def test_editing_emits_changed(qtbot):
     editor.changed.connect(lambda: emitted.append(1))
     editor.period_spin.setValue(30.0)
     assert emitted == [1]
-    combo = editor.mode_combo["right"]
+    combo = editor.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
     assert emitted == [1, 1]
 
@@ -107,19 +149,20 @@ def test_editor_tooltips(qtbot):
     editor = SideRoutesEditor()
     qtbot.addWidget(editor)
 
-    mode_tip = ("What the neighbor wire does: switch with the victim, switch "
-                "against it, hold low, or act as a grounded shield tied down "
-                "every shield_tap_um.")
-    phase_tip = ("Delay of this neighbor's edges after the victim's, as a "
+    mode_tip = ("What both neighbor wires do: switch with the victim, switch "
+                "against it, or hold low. A grounded shield is the Shielded "
+                "checkbox above.")
+    phase_tip = ("Delay of the neighbor's edges after the victim's, as a "
                  "fraction of the period: 180° is half a period.")
-    stagger_tip = ("Shift of this neighbor's repeaters toward B, as a fraction "
+    stagger_tip = ("Shift of the neighbor's repeaters toward B, as a fraction "
                    "of a stage. Polarity is set at A, so in an inverter chain "
                    "the stretch before a shifted repeater switches with the "
                    "victim's wire.")
-    for side in ("left", "right"):
-        assert editor.mode_combo[side].toolTip() == mode_tip
-        assert editor.phase_spin[side].toolTip() == phase_tip
-        assert editor.stagger_spin[side].toolTip() == stagger_tip
+    assert editor.mode_combo.toolTip() == mode_tip
+    assert editor.phase_spin.toolTip() == phase_tip
+    assert editor.stagger_spin.toolTip() == stagger_tip
+    assert "Shielded" == editor.shielded_check.text()
+    assert "minimum-width" in editor.shielded_check.toolTip()
     assert editor.period_spin.toolTip() == (
         "Switching period of the victim and its neighbors. Half of it must "
         "exceed the input ramp; a stage count that cannot settle inside a "
@@ -147,29 +190,30 @@ def test_the_side_editor_offers_neighbor_timing(qtbot):
         "STA assumes when timing windows overlap. Not physical: use it to see "
         "why STA reports more crosstalk delay than SPICE. Needs phase and "
         "stagger at 0.")
-    # Typed phase/stagger on switching sides, and a static0 right side.
-    editor.phase_spin["left"].setValue(45.0)
-    editor.stagger_spin["left"].setValue(0.3)
-    right_mode = editor.mode_combo["right"]
-    right_mode.setCurrentIndex(right_mode.findData("static0"))
-    editor.stagger_spin["right"].setValue(0.25)
-
+    # Typed phase/stagger; aligned zeroes them and launched restores them.
+    editor.phase_spin.setValue(45.0)
+    editor.stagger_spin.setValue(0.3)
     editor.timing_combo.setCurrentIndex(editor.timing_combo.findData("aligned"))
     assert editor.settings().timing == "aligned"
-    assert editor.settings().left.phase_deg == 0.0
-    assert editor.settings().left.stagger == 0.0
-    assert not editor.phase_spin["left"].isEnabled()
-    assert not editor.stagger_spin["left"].isEnabled()
-    assert editor.stagger_spin["right"].isEnabled()  # static0 side untouched
-    assert editor.settings().right.stagger == 0.25
-
+    assert editor.settings().phase_deg == 0.0
+    assert editor.settings().stagger == 0.0
+    assert not editor.phase_spin.isEnabled()
+    assert not editor.stagger_spin.isEnabled()
     editor.timing_combo.setCurrentIndex(editor.timing_combo.findData("launched"))
     assert editor.settings().timing == "launched"
-    assert editor.phase_spin["left"].isEnabled()
-    assert editor.stagger_spin["left"].isEnabled()
-    assert editor.phase_spin["left"].value() == 45.0
-    assert editor.stagger_spin["left"].value() == 0.3
-    assert editor.settings().left == Aggressor("opposite", 45.0, 0.3)
+    assert editor.phase_spin.isEnabled() and editor.stagger_spin.isEnabled()
+    assert editor.phase_spin.value() == 45.0
+    assert editor.stagger_spin.value() == 0.3
+    # A static0 neighbor is untouched by aligned timing: only phase is disabled.
+    combo = editor.mode_combo
+    combo.setCurrentIndex(combo.findData("static0"))
+    editor.stagger_spin.setValue(0.25)
+    editor.timing_combo.setCurrentIndex(editor.timing_combo.findData("aligned"))
+    assert editor.settings().mode == "static0"
+    assert editor.settings().effective().phase_deg == 0.0
+    assert editor.settings().stagger == 0.25
+    assert not editor.phase_spin.isEnabled()
+    assert editor.stagger_spin.isEnabled()
 
 
 def test_plan_view_only_when_asked(qtbot):

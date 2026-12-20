@@ -4,20 +4,24 @@
 #   uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
 #     --opt configs/delay-example.optimize.toml
 #
-# The search runs until it converges or is cancelled; cached probes are free, so
-# a re-run of the same problem is nearly instant.
+# The search restarts from new unevaluated starts until the domain is exhausted,
+# cancelled, or optimize.max_minutes elapses; cached probes are free, so a rerun
+# of the same problem is nearly instant.
 
 [optimize]
 name = "delay-example"
 jobs = 12             # candidates in flight; default is half the machine's workers
+# max_minutes = 30.0  # optional wall-clock limit; stop status "time_limit"
 
 [objective]
 # The score is sum(weight * metric / the locked base design's metric).
-# delay is the late variation delay; window is late - early.
+# delay is the late variation delay; window is late - early; um_per_bit is the
+# signal pitch (um/bit: k * track pitch, doubled when shielded).
 delay = 1.0
 window = 0.0
 energy = 0.0
 area = 0.0
+um_per_bit = 0.0
 
 [lock]
 # Omitted RouteInputs fields inherit config.toml defaults; `max_tran_ns` must
@@ -25,6 +29,7 @@ area = 0.0
 length_um = 5000.0
 max_tran_ns = 0.4
 spacing_factor = 1.0
+shielded = false
 # Relative rules: the layer below follows one layer down and the layer above
 # one layer up, so every candidate layer is compared like for like (FOX / none
 # at the stack's ends).
@@ -46,7 +51,8 @@ via_cuts = 1
 
 [free]
 # "all" expands to every routing layer / catalog value; a list names values; a
-# { min, max, step } table is a range on the slider grid.
+# { min, max, step } table is a range on the slider grid. spacing_factor = "all"
+# uses the config's [wire.spacing_factor] range; shielded = "all" is [false, true].
 #
 # max_tran_ns can be searched too, as a list or a range, instead of locked above.
 # It is the one knob whose delay response is U-shaped: a loose limit selects fewer
@@ -54,16 +60,20 @@ via_cuts = 1
 # layer = "all"
 drive = [1, 2, 4, 8, 16]
 width_factor = { min = 1.0, max = 4.0, step = 0.5 }
+# spacing_factor = [1.0, 1.5, 2.0]
+# shielded = [false, true]
 
 [search]
-tol = 0.001           # relative improvement that counts as a move
-restarts = 1          # independent descents from the best distinct seeds
 seed_max = 64         # the seed factorial's candidate budget
 
-# Neighbor wires beside the victim wire, always simulated. Uncomment to change
-# them (see the README's Sweep file section for what each key means).
+# Neighbor wires beside the victim wire, always simulated and symmetric: one
+# mode/phase/stagger applies to both sides. `shielded = true` on the route puts
+# 1x minimum-width grounded shields on both sides and ignores the switching
+# settings. Uncomment to change the defaults (see the README's Sweep file
+# section for what each key means).
 # [sides]
 # period_ns = 20.0
 # timing = "launched"
-# left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
-# right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+# mode = "opposite"
+# phase_deg = 0.0
+# stagger = 0.0

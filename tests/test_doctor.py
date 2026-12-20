@@ -20,7 +20,7 @@ from longhaul.farm_worker import run_request
 from longhaul.model import end_spec
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import probe_job
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import SideRoutes
 from longhaul.transient import SimulationOutput
 
 
@@ -39,8 +39,7 @@ def test_probe_job_matches_simulate_key(pdk, tmp_path):
 
 def test_probe_job_builds_a_cycle_job_for_any_route(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path / "cache")
-    route = replace(make_route(pdk), sides=SideRoutes(
-        left=Aggressor("opposite")))
+    route = replace(make_route(pdk), sides=SideRoutes(mode="opposite"))
     job = probe_job(tech, route, 1)
     assert job.decks == ("cycle",) and job.retries == 0
 

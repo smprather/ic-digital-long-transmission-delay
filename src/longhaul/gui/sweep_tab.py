@@ -1250,7 +1250,30 @@ class SweepTab(QWidget):
                     item.setToolTip(text)
         finally:
             self.fixed_table.blockSignals(False)
+        self._sync_sides_from_params()
         self._update_vdd_boost_voltage()
+
+    def _sync_sides_from_params(self) -> None:
+        """Reflect the fixed/axis shielded parameter on the neighbor editor.
+
+        Shielded fixed true -> the switching group is disabled; fixed false or
+        a shielded axis -> enabled (unshielded points are solved with it)."""
+        editor = getattr(self, "side_routes", None)
+        if editor is None:
+            return
+        if "shielded" in self._swept():
+            shielded = False
+            enabled = True
+        else:
+            text = str(self._fixed_text.get("shielded", "false")).strip() or "false"
+            try:
+                shielded = bool(value_from_text("shielded", text, "fixed.shielded"))
+            except PlanError:
+                shielded = False
+            enabled = not shielded
+        editor.set_shielded(shielded)
+        editor.set_switching_enabled(enabled)
+        editor.set_shielded_editable(False)
 
     def _update_vdd_boost_voltage(self) -> None:
         """Show the supply the fixed VDD boost applies (bold above Liberty).
@@ -1291,7 +1314,7 @@ class SweepTab(QWidget):
                 item.setToolTip(text)
             finally:
                 self.fixed_table.blockSignals(False)
-        if name in ("below_layer", "above_layer"):
+        if name in ("below_layer", "above_layer", "shielded"):
             self._refresh_params_table()
         elif name == "vdd_boost_pct":
             self._update_vdd_boost_voltage()

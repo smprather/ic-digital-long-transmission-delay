@@ -151,6 +151,7 @@ class WireRCBackend(ABC):
         rules: MagicRules | None = None,
         stack: LayerStack | None = None,
         cancel: CancelToken | None = None,
+        neighbor_width_um: float | None = None,
     ) -> RCPerUm:
         """Compute RC per micron for the given geometry.
 
@@ -159,7 +160,7 @@ class WireRCBackend(ABC):
             pvt: The process corner, voltage and temperature the run uses.
             layer: Routing layer name (e.g., "Metal4")
             width_um: Wire width in microns
-            spacing_um: Wire spacing in microns
+            spacing_um: Edge-to-edge spacing in microns
             below_layer: Reference plane below the route (a metal layer, or
                 None for FOX/substrate)
             above_layer: Reference plane above the route (a metal layer, or
@@ -169,6 +170,10 @@ class WireRCBackend(ABC):
             rules: MagicRules for sheet/contact resistance (may be None)
             stack: LayerStack for via stack and neighbor track geometry (may be None)
             cancel: Cancellation token checked before starting a tool
+            neighbor_width_um: Width of each same-layer neighbor (the victim's
+                width for signal neighbors, the layer minimum for a shield).
+                A backend that ignores this field treats the neighbors as the
+                victim's width, so its coupling is insensitive to narrower shields.
 
         Returns:
             RCPerUm with resistance in ohm/um and capacitance in F/um; the
@@ -288,7 +293,8 @@ class MagicWireRCBackend(WireRCBackend):
                     below_layer: str | None, above_layer: str | None,
                     below_density: float, above_density: float,
                     stack: LayerStack | None,
-                    cancel: CancelToken | None) -> CapPerUm:
+                    cancel: CancelToken | None,
+                    neighbor_width_um: float | None = None) -> CapPerUm:
         from longhaul.magic_cap import CapGeometry, extract_cap_per_um
 
         _tech, _style, corner = _magic_keys(cfg)
@@ -309,6 +315,7 @@ class MagicWireRCBackend(WireRCBackend):
             above_width_um=above_w,
             above_pitch_um=above_p,
             above_density=1.0 if above_name is None else above_density,
+            neighbor_width_um=neighbor_width_um,
         )
         return extract_cap_per_um(geometry, self.magicrc, self.magic_style, self.cache_dir,
                                   self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir,
@@ -328,6 +335,7 @@ class MagicWireRCBackend(WireRCBackend):
         rules: MagicRules | None = None,
         stack: LayerStack | None = None,
         cancel: CancelToken | None = None,
+        neighbor_width_um: float | None = None,
     ) -> RCPerUm:
         from longhaul.ngspice import raise_if_cancelled
 
@@ -343,9 +351,21 @@ class MagicWireRCBackend(WireRCBackend):
         tc = cfg.tc1_ppm_per_k[layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
         r_per_um = sheet_ohm * (1.0 + tc) / width_um
 
+        cap_kwargs = {}
+        if neighbor_width_um is not None:
+            import inspect
+
+            try:
+                accepts = ("neighbor_width_um" in inspect.signature(self._cap_per_um).parameters
+                           or any(p.kind is inspect.Parameter.VAR_KEYWORD
+                                  for p in inspect.signature(self._cap_per_um).parameters.values()))
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                cap_kwargs["neighbor_width_um"] = neighbor_width_um
         cap = self._cap_per_um(cfg, layer, width_um, spacing_um, below_layer,
                                above_layer, below_density, above_density,
-                               stack, cancel=cancel)
+                               stack, cancel=cancel, **cap_kwargs)
         scale = 1e-18
         below = cap.down_af * scale
         above = cap.up_af * scale
@@ -425,6 +445,7 @@ class AnalyticalWireRCBackend(WireRCBackend):
         rules: MagicRules | None = None,
         stack: LayerStack | None = None,
         cancel: CancelToken | None = None,
+        neighbor_width_um: float | None = None,
     ) -> RCPerUm:
         from longhaul.ngspice import raise_if_cancelled
 

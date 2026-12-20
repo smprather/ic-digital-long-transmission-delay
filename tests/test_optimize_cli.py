@@ -1,6 +1,7 @@
 import csv
 import json
 import sys
+from pathlib import Path
 
 import pytest
 from conftest import CONFIG
@@ -446,3 +447,163 @@ def test_an_aborted_json_run_prints_the_best_with_stopped_aborted(
                  "--out", str(tmp_path / "run"), "--json"]) == 1
     doc = json.loads(capsys.readouterr().out)
     assert doc["stopped"] == "aborted" and doc["n_stages"] == 3
+
+
+def test_max_minutes_flag_overrides_the_problem_and_rejects_bad_values(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    seen = []
+
+    def fake(schedule, problem, **kwargs):
+        seen.append(problem.max_minutes)
+        return a_result(pdk)
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir), "--max-minutes", "2.5"]) == 0
+    assert seen == [2.5]
+    for bad in ("0", "-1", "nan", "inf"):
+        assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                     "--out", str(tmp_path / "bad"), "--max-minutes", bad]) == 2
+        assert "--max-minutes" in capsys.readouterr().err
+    assert not (tmp_path / "bad").exists()
+
+
+SUBPROCESS_FAKE = r'''
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])  # tests directory
+from conftest import DEMO_CONFIG, Pdk
+from longhaul.config import load_config
+from longhaul.liberty import load_libraries
+from longhaul.catalog import build_catalog
+from longhaul.techlef import read_tech_lef
+from longhaul.magic_rules import read_magic_rules
+from helpers import canned_result, fake_tech
+from longhaul import cli
+from longhaul.errors import Cancelled
+from longhaul.optimize import search as real_search
+
+cfg = load_config(DEMO_CONFIG)
+libs, pvt, th = load_libraries(cfg)
+pdk = Pdk(cfg, pvt, th, build_catalog(cfg, libs), read_tech_lef(cfg.lef_files[0]),
+          read_magic_rules(cfg.magic_tech, cfg.magic_style))
+root = Path(sys.argv[2])
+tech = fake_tech(pdk, root / "cache")
+cli.load_tech = lambda *a, **k: tech
+ignore_cancel = sys.argv[3] == "ignore"
+calls = [0]
+
+def solve_fn(tech_, route, limit, cancel=None, batch=None, ledger=None, **kwargs):
+    calls[0] += 1
+    if calls[0] == 1:
+        return canned_result(route, limit)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not ignore_cancel and cancel is not None and cancel.cancelled:
+            raise Cancelled("cancelled")
+        time.sleep(0.01)
+    raise Cancelled("cancelled")
+
+def fake_search(schedule, problem, **kwargs):
+    return real_search(schedule, problem, solve_fn=solve_fn, **kwargs)
+
+cli.search = fake_search
+sys.exit(cli.main(["optimize", "--config", str(DEMO_CONFIG),
+                   "--opt", sys.argv[4], "--out", sys.argv[5],
+                   "--root", str(root)]))
+'''
+
+PROBLEM_SMALL = """
+[optimize]
+name = "small"
+jobs = 1
+
+[objective]
+delay = 1.0
+
+[lock]
+length_um = 5000.0
+max_tran_ns = 0.5
+spacing_factor = 1.0
+below_layer = "one_below"
+above_layer = "one_above"
+family = "buf"
+end_load = true
+supply_pin_ohms = 50.0
+below_scale = 1.0
+above_scale = 1.0
+via_cuts = 1
+drive = 2
+layer = "Metal4"
+
+[free]
+width_factor = [1.0, 2.0]
+"""
+
+
+def _start_optimize_subprocess(tmp_path, mode="cancel"):
+    import os
+    import signal
+    import subprocess
+    import time
+
+    root = tmp_path / "root"
+    opt = write(tmp_path, PROBLEM_SMALL)
+    out = tmp_path / "run"
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    tests_dir = Path(__file__).parent.as_posix()
+    prefix = (
+        "import sys\n"
+        f"sys.argv = ['longhaul_sub', {tests_dir!r}, {str(root)!r}, {mode!r}, {str(opt)!r}, {str(out)!r}]\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", prefix + SUBPROCESS_FAKE],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    journal = out / "candidates.csv"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if journal.exists() and len(journal.read_text().splitlines()) >= 2:
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert proc.stdout is not None
+    assert journal.exists() and len(journal.read_text().splitlines()) >= 2, (
+        proc.poll(), proc.stdout.read() if proc.poll() is not None else "")
+    proc.send_signal(signal.SIGINT)
+    return proc, out
+
+
+def test_optimize_ctrl_c_writes_finished_rows_and_exits_130(tmp_path):
+    import csv
+
+    proc, out = _start_optimize_subprocess(tmp_path, mode="cancel")
+    stdout, stderr = proc.communicate(timeout=20)
+    assert proc.returncode == 130, (stdout, stderr)
+    assert "cancelling (Ctrl-C again to quit now)" in stderr
+    assert "cancelled" in stdout
+    assert "the run was cancelled" in stdout
+    assert (out / "best.json").exists() and (out / "pareto.csv").exists()
+    rows = list(csv.DictReader((out / "candidates.csv").open()))
+    assert rows and all(row["status"] == "met" for row in rows)
+    assert not any(row["status"] == "cancelled" for row in rows)
+
+
+def test_optimize_second_ctrl_c_exits_at_once_and_keeps_the_journal(tmp_path):
+    import csv
+    import signal
+    import time
+
+    proc, out = _start_optimize_subprocess(tmp_path, mode="ignore")
+    time.sleep(0.3)  # let the first signal start cancellation
+    start = time.monotonic()
+    proc.send_signal(signal.SIGINT)
+    stdout, stderr = proc.communicate(timeout=10)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"second Ctrl-C waited {elapsed:.1f}s"
+    assert proc.returncode == 130, (stdout, stderr)
+    assert "cancelling (Ctrl-C again to quit now)" in stderr
+    rows = list(csv.DictReader((out / "candidates.csv").open()))
+    assert rows and all(row["status"] == "met" for row in rows)
+    assert not any(row["status"] == "cancelled" for row in rows)

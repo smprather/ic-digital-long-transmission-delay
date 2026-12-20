@@ -152,8 +152,30 @@ Every Range table requires `default`, `min`, `max`, `step` (`float`, `step > 0`,
 | `wire.via_cuts.choices` | Yes | `list[int]` | non-empty positive ints, e.g. `[1, 2, 4]` | Valid radio choices | — |
 | `wire.via_cuts.default` | Yes | `int` | must be in `choices` | Default via cut count | — |
 | `wire.width_factor` | Yes | Range | `min > 0`, `default > 0` | Multiple of layer `min_width` | — |
-| `wire.spacing_factor` | Yes | Range | standard Range | Multiple of LEF min spacing at chosen width | — |
-| `side_routes.shield_tap_um` | No | `float` | `50.0` (finite `> 0`) | Ground-tie period along `shield` neighbors (um) | — |
+| `wire.spacing_factor` | Yes | Range | standard Range | One spacing knob for signal and shield neighbors: requested edge-to-edge space is `spacing_factor * min_spacing(W_victim)` (or the wider wire's rule for unequal widths); also the default search grid for Optimize `spacing_factor = "all"` | — |
+| `side_routes.shield_tap_um` | No | `float` | `50.0` (finite `> 0`) | Ground-tie period along shielded neighbors (`route.shielded = true`, both sides, 1x min width) (um) | — |
+
+### `[sides]` in Solve, Sweep and Optimize study files
+
+The main config has no `[sides]` table; Solve, Sweep and Optimize files do. It
+holds one symmetric neighbor setting applied to both sides:
+
+| Key | Req? | Type | Default / Constraint | Notes |
+|---|---|---|---|---|
+| `period_ns` | No | `float` | `20.0` (finite `> 0`) | Switching period of victim and neighbors; half must exceed the input ramp |
+| `timing` | No | `str` | `"launched"` (`launched` or `aligned`) | Aligned re-triggers neighbor repeaters from the victim at each stage; needs phase/stagger 0 on same/opposite neighbors |
+| `mode` | No | `str` | `"opposite"` (`same`, `opposite`, `static0`) | Switching polarity of both neighbors |
+| `phase_deg` | No | `float` | `0.0` (0..180) | Edge lag inside the period |
+| `stagger` | No | `float` | `0.0` (0..0.5) | Repeater shift toward B as a fraction of a stage |
+
+`shielded = true` is a scalar `RouteInputs` field on the route (`[solve]`,
+`[sweep.fixed]`, Sweep axis/group, Optimize `[lock]`/`[free]`), not a `[sides]`
+key: it replaces both neighbors with 1x minimum-width grounded shields tied
+down every `side_routes.shield_tap_um`, and ignores the switching fields. Old
+`left`/`right` tables: identical sides load as the one setting with one warning;
+both `mode = "shield"` load as `shielded = true` with one warning; different
+sides or a one-sided shield are PlanError/ConfigError naming the difference and
+the new symmetric form. GUI resume states with old sides follow the same rules.
 
 ### `[rc]` and `[rc.options]`
 
@@ -535,7 +557,8 @@ class SiteWireRC(WireRCBackend):
 
     def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um,
                   below_layer, above_layer, below_density=1.0,
-                  above_density=1.0, rules=None, stack=None, cancel=None) -> RCPerUm:
+                  above_density=1.0, rules=None, stack=None, cancel=None,
+                  neighbor_width_um=None) -> RCPerUm:
         ...  # Return RCPerUm(r_ohm_per_um, c_f_per_um, c_ground_f_per_um, c_couple_f_per_um)
 
     # Optional overrides:
@@ -550,7 +573,7 @@ def make_backend(cfg):
     return SiteWireRC(table, digest=...)
 ```
 
-Remember: `c_f_per_um` must equal `c_ground_f_per_um + c_couple_f_per_um`, where `c_couple_f_per_um` is the total capacitance to **both** same-layer neighbors combined.
+Remember: `c_f_per_um` must equal `c_ground_f_per_um + c_couple_f_per_um`, where `c_couple_f_per_um` is the total capacitance to **both** same-layer neighbors combined. `neighbor_width_um` is each neighbor's width: the victim's width for signal neighbors, the layer's minimum width for a grounded shield (`route.shielded = true`). A backend that ignores this field treats the neighbors as the victim's width, so its coupling is insensitive to narrower shields; the Magic backend draws each neighbor at its own width.
 
 ---
 

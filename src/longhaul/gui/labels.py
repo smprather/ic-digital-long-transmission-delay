@@ -26,6 +26,7 @@ SETTING_LABELS = {
     "decap_neighbors": "Neighbor decaps",
     "sigma": "N sigma",
     "end_load": "End load",
+    "shielded": "Shielded",
 }
 
 SETTING_UNITS = {

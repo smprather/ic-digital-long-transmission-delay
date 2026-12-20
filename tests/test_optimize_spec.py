@@ -171,8 +171,8 @@ def test_legacy_budget_key_warns_once_loads_and_is_not_written_back(pdk, tmp_pat
     with caplog.at_level(logging.WARNING, logger="longhaul"):
         problem = load_problem(write(tmp_path, legacy, "legacy.toml"))
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
-        ("optimize.budget_sims is no longer used: the search runs until it "
-         "converges or is cancelled")]
+        ("optimize.budget_sims is no longer used: the search restarts until "
+         "the domain is exhausted, cancelled, or max_minutes elapses")]
     assert problem.name == "legacy"
     check_problem(problem, tech)
     # A written problem never contains the removed key, so reloading is silent.
@@ -186,16 +186,16 @@ def test_legacy_budget_key_warns_once_loads_and_is_not_written_back(pdk, tmp_pat
 
 
 def test_problem_candidates_carry_the_sides(pdk, tmp_path):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     tech = fake_tech(pdk, tmp_path)
-    text = BASE + '\n[sides]\nperiod_ns = 5.0\n' \
-        'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+    text = BASE + '\n[sides]\nperiod_ns = 5.0\nmode = "same"\n' \
+        'phase_deg = 30.0\nstagger = 0.1\n'
     problem = load_problem(write(tmp_path, text))
     check_problem(problem, tech)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-    assert problem.sides == SideRoutes(period_ns=5.0,
-                                       left=Aggressor("same", 30.0, 0.1))
+    assert problem.sides == SideRoutes(period_ns=5.0, mode="same",
+                                       phase_deg=30.0, stagger=0.1)
     assert base.sides == problem.sides.effective()
 
 
@@ -207,9 +207,9 @@ def test_the_active_key_is_refused_in_an_optimize_file(tmp_path):
 
 
 def test_study_keeps_the_settings_in_its_file(tmp_path):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
-    entered = SideRoutes(7.0, Aggressor("same", 30.0, 0.2))
+    entered = SideRoutes(7.0, mode="same", phase_deg=30.0, stagger=0.2)
     problem = replace(load_problem(write(tmp_path, BASE)), sides=entered)
     text = dump_problem(problem)
     assert "[sides]" in text
@@ -536,15 +536,158 @@ def test_the_window_weight_round_trips(pdk, tmp_path):
     text = BASE.replace("[objective]\ndelay = 1.0\n",
                         "[objective]\ndelay = 1.0\nwindow = 0.5\n")
     problem = load_problem(write(tmp_path, text))
-    assert problem.weights == {"delay": 1.0, "window": 0.5, "energy": 0.0, "area": 0.0}
+    assert problem.weights == {"delay": 1.0, "window": 0.5, "energy": 0.0,
+                              "area": 0.0, "um_per_bit": 0.0}
     again = load_problem(write(tmp_path, dump_problem(problem), "window-again.toml"))
     assert again.weights == problem.weights
 
 
-def test_spacing_is_always_locked(tmp_path):
-    text = BASE.replace("[free]\n", "[free]\nspacing_factor = [1, 2]\n")
-    with pytest.raises(PlanError, match="spacing is always locked"):
+def test_spacing_factor_is_a_searchable_knob_with_its_config_grid(pdk, tmp_path):
+    from longhaul.optimize_spec import FIXED_FIELDS, KNOBS, NUMERIC
+
+    tech = fake_tech(pdk, tmp_path)
+    assert "spacing_factor" in KNOBS and "spacing_factor" not in FIXED_FIELDS
+    assert "spacing_factor" in NUMERIC
+    text = BASE.replace("spacing_factor = 1.0\n", "").replace(
+        "[free]\n", "[free]\nspacing_factor = [1, 2]\n")
+    problem = load_problem(write(tmp_path, text))
+    check_problem(problem, tech)
+    assert problem.free["spacing_factor"] == (1.0, 2.0)
+    assert problem.grid(tech, "spacing_factor").values == (1.0, 2.0)
+    # "all" expands to the config's [wire.spacing_factor] range.
+    ranged = load_problem(write(tmp_path, BASE.replace(
+        "spacing_factor = 1.0\n", "").replace(
+        "[free]\n", '[free]\nspacing_factor = "all"\n'), "all.toml"))
+    grid = ranged.grid(tech, "spacing_factor")
+    assert grid.values[0] == tech.cfg.spacing_factor.min
+    assert grid.values[-1] == tech.cfg.spacing_factor.max
+
+
+def test_shielded_is_a_two_value_knob(pdk, tmp_path):
+    from longhaul.optimize_spec import FIXED_FIELDS, KNOBS
+
+    tech = fake_tech(pdk, tmp_path)
+    assert "shielded" in KNOBS and "shielded" not in FIXED_FIELDS
+    text = BASE.replace("[free]\n", "[free]\nshielded = [false, true]\n")
+    problem = load_problem(write(tmp_path, text))
+    check_problem(problem, tech)
+    assert problem.free["shielded"] == (False, True)
+    assert problem.grid(tech, "shielded").values == (False, True)
+    text_all = BASE.replace("[free]\n", '[free]\nshielded = "all"\n')
+    assert load_problem(write(tmp_path, text_all, "all.toml")).free["shielded"] == "all"
+    assert load_problem(write(tmp_path, text_all, "all2.toml")).grid(
+        tech, "shielded").values == (False, True)
+    bad = BASE.replace("[free]\n", '[free]\nshielded = ["yes"]\n')
+    with pytest.raises(PlanError, match=r"free\.shielded"):
+        load_problem(write(tmp_path, bad, "bad.toml"))
+
+
+def test_max_minutes_is_parsed_validated_and_round_trips(tmp_path):
+    problem = load_problem(write(tmp_path, BASE))
+    assert problem.max_minutes is None
+    text = BASE.replace('name = "t"\n', 'name = "t"\nmax_minutes = 12.5\n')
+    problem = load_problem(write(tmp_path, text, "max.toml"))
+    assert problem.max_minutes == 12.5
+    dumped = dump_problem(problem)
+    assert "max_minutes = 12.5" in dumped
+    assert load_problem(write(tmp_path, dumped, "again.toml")).max_minutes == 12.5
+    for bad in ("0", "-1", "nan", "inf"):
+        with pytest.raises(PlanError, match=r"optimize\.max_minutes"):
+            load_problem(write(tmp_path, BASE.replace(
+                'name = "t"\n', f'name = "t"\nmax_minutes = {bad}\n'), "bad.toml"))
+
+
+def test_um_per_bit_is_an_objective_metric_and_round_trips(tmp_path):
+    from longhaul.optimize_spec import METRICS
+
+    assert "um_per_bit" in METRICS
+    text = BASE.replace("[objective]\ndelay = 1.0\n",
+                        "[objective]\ndelay = 1.0\num_per_bit = 0.25\n")
+    problem = load_problem(write(tmp_path, text))
+    assert problem.weights["um_per_bit"] == 0.25
+    assert load_problem(write(tmp_path, dump_problem(problem), "again.toml")).weights == problem.weights
+
+
+def test_old_tol_and_restarts_warn_once_and_do_not_round_trip(tmp_path, caplog):
+    text = BASE.replace('name = "t"\n', 'name = "t"\n') + \
+        "\n[search]\ntol = 0.05\nrestarts = 3\n"
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        problem = load_problem(write(tmp_path, text))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "search.tol/restarts" in warnings[0]
+    assert "no longer used" in warnings[0] and "max_minutes" in warnings[0]
+    assert not hasattr(problem, "tol") and not hasattr(problem, "restarts")
+    dumped = dump_problem(problem)
+    assert "tol" not in dumped and "restarts" not in dumped
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        load_problem(write(tmp_path, dumped, "again.toml"))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_old_sides_identical_loads_with_one_warning(tmp_path, caplog):
+    from longhaul.sides import SideRoutes
+
+    text = BASE + ('\n[sides]\nperiod_ns = 5.0\n'
+                   'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+                   'right = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n')
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        problem = load_problem(write(tmp_path, text))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "one symmetric setting" in warnings[0]
+    assert problem.sides == SideRoutes(period_ns=5.0, mode="same",
+                                       phase_deg=30.0, stagger=0.1)
+    dumped = dump_problem(problem)
+    assert "left = " not in dumped and "mode = \"same\"" in dumped
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        load_problem(write(tmp_path, dumped, "again.toml"))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_old_sides_both_shield_load_as_shielded_true_with_one_warning(tmp_path, caplog):
+    text = BASE + ('\n[sides]\nperiod_ns = 5.0\n'
+                   'left = { mode = "shield" }\nright = { mode = "shield" }\n')
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        problem = load_problem(write(tmp_path, text))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "shielded = true" in warnings[0]
+    assert problem.locked["shielded"] is True
+    assert problem.base_route.__self__ is problem
+    dumped = dump_problem(problem)
+    assert "shielded = true" in dumped
+    assert "mode = \"shield\"" not in dumped
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        again = load_problem(write(tmp_path, dumped, "again.toml"))
+    assert again.locked["shielded"] is True
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("conflict", ["lock", "free"])
+def test_old_sides_both_shield_conflicts_with_explicit_shielded_control(tmp_path, conflict):
+    if conflict == "lock":
+        body = "shielded = false\n"
+        table = "[lock]\n"
+    else:
+        body = "shielded = [false, true]\n"
+        table = "[free]\n"
+    text = BASE.replace(table, table + body) + \
+        '\n[sides]\nleft = { mode = "shield" }\nright = { mode = "shield" }\n'
+    with pytest.raises(PlanError, match=r"conflicts with old \[sides\]"):
         load_problem(write(tmp_path, text))
+
+
+def test_old_sides_different_and_one_sided_shield_fail(tmp_path):
+    diff = BASE + ('\n[sides]\nleft = { mode = "same" }\n'
+                   'right = { mode = "opposite" }\n')
+    with pytest.raises(PlanError, match="old left and right neighbors differ"):
+        load_problem(write(tmp_path, diff, "diff.toml"))
+    one = BASE + ('\n[sides]\nleft = { mode = "shield" }\n'
+                  'right = { mode = "opposite" }\n')
+    with pytest.raises(PlanError, match="one-sided shield"):
+        load_problem(write(tmp_path, one, "one.toml"))
 
 
 def test_vdd_boost_is_always_locked_not_a_free_knob(tmp_path):

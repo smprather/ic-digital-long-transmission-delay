@@ -12,8 +12,9 @@ from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.optimize import apply as apply_knob
 
 OPTIMIZE_COLUMN_IDS = (
-    "family", "drive", "layer", "width_factor",
+    "family", "drive", "layer", "width_factor", "spacing_factor", "shielded",
     "n_stages", "delay_late_s", "ir_drop_pct", "energy_cycle_j", "area_um2",
+    "um_per_bit",
     "objective", "window_s", "delay_base_s", "delay_per_um_s",
     "sigma_early_s", "sigma_late_s",
     "max_tran_ns", "vth",
@@ -470,3 +471,29 @@ def test_page_reset_restores_the_config_values(qtbot, pdk, tmp_path):
     assert _page_item(dialog, "sigma_early_s").checkState() == Qt.CheckState.Unchecked
     assert _page_item(dialog, "n_stages").checkState() == Qt.CheckState.Checked
     assert w.tech.cfg.optimize_column_order == ("vth", "delay_late_s", "family")
+
+
+def test_density_and_shielded_columns_and_picker_ids(qtbot, pdk, tmp_path):
+    from longhaul.column_layout import known_ids
+
+    w, tab = _window(qtbot, pdk, tmp_path)
+    labels = tab.column_labels()
+    assert labels["um_per_bit"] == "Signal pitch (µm/bit)"
+    assert labels["spacing_factor"] == "Spacing (× min)"
+    assert labels["shielded"] == "Shielded"
+    for key in ("um_per_bit", "spacing_factor", "shielded"):
+        assert key in OPTIMIZE_COLUMN_IDS
+        assert known_ids([key, "bogus"], OPTIMIZE_COLUMN_IDS) == ((key,), ("bogus",))
+    tab._set_free("spacing_factor", True)
+    tab._set_free("shielded", True)
+    tab.run()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    visible = _visual_headers(tab)
+    assert "Spacing (× min)" in visible
+    assert "Shielded" in visible
+    assert "Signal pitch (µm/bit)" in visible
+    dialog = w.open_config_dialog()
+    qtbot.addWidget(dialog)
+    keys = _page_keys(dialog)
+    for key in ("um_per_bit", "spacing_factor", "shielded"):
+        assert key in keys

@@ -50,13 +50,15 @@ class FakeMagicBackend(MagicWireRCBackend):
         return ()  # the fake magicrc path does not exist and is never read
 
     def _cap_per_um(self, cfg, layer, width_um, spacing_um, below_layer, above_layer,
-                    below_density=1.0, above_density=1.0, stack=None, cancel=None):
+                    below_density=1.0, above_density=1.0, stack=None, cancel=None,
+                    neighbor_width_um=None):
         return self._fake_cap_fn(CapGeometry(
             layer=cfg.magic_layers[layer], width_um=width_um, spacing_um=spacing_um,
             below=None if below_layer in (None, "FOX", "none") else cfg.magic_layers[below_layer],
             above=None if above_layer in (None, "none") else cfg.magic_layers[above_layer],
             variant=cfg.rc_corner,
-            below_density=below_density, above_density=above_density))
+            below_density=below_density, above_density=above_density,
+            neighbor_width_um=neighbor_width_um))
 
 
 def test_magic_backend_matches_the_temperature_aware_wire_model(pdk):
@@ -478,9 +480,9 @@ def test_the_magic_backend_receives_the_cancel_token(pdk):
     seen = []
     real = backend._cap_per_um
 
-    def cap(*args, cancel=None):
+    def cap(*args, cancel=None, **kwargs):
         seen.append(cancel)
-        return real(*args, cancel=cancel)
+        return real(*args, cancel=cancel, **kwargs)
 
     backend._cap_per_um = cap
     token = CancelToken()
@@ -593,3 +595,21 @@ def test_a_backend_can_supply_its_own_via_resistance(pdk):
                           make_route(pdk))
     n = len(pdk.stack.vias_between("Metal1", make_route(pdk).layer))
     assert w.via_up_ohm == pytest.approx(7.0 * n / w.cuts)
+
+
+def test_magic_backend_passes_the_neighbor_width_to_cap_geometry(pdk, monkeypatch):
+    backend = FakeMagicBackend()
+    seen = {}
+
+    def cap(cfg, layer, width_um, spacing_um, below_layer, above_layer,
+            below_density=1.0, above_density=1.0, stack=None, cancel=None,
+            neighbor_width_um=None):
+        seen["neighbor_width_um"] = neighbor_width_um
+        return CapPerUm(500.0, 40.0, 0.0, 0.0)
+
+    backend._cap_per_um = cap
+    backend.rc_per_um(
+        cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.4,
+        spacing_um=0.4, below_layer="FOX", above_layer="none",
+        neighbor_width_um=0.2)
+    assert seen["neighbor_width_um"] == pytest.approx(0.2)

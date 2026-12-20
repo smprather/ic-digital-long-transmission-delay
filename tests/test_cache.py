@@ -250,7 +250,7 @@ def test_deck_digest_keeps_dollar_substitutions():
 
 def test_uncommented_decks_are_unchanged(pdk, fake_tech):
     from longhaul.model import end_spec
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
     from longhaul.spectre import build_spectre_deck
 
     root = Path(__file__).parents[1]
@@ -269,7 +269,7 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
     netlists = {c.name: pdk.cfg.netlists[0] for c in cells if c is not None}
     lumped = deck.build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "rise",
                              end=end, netlists=netlists, drive_ohms=1000.0)
-    sides = SideRoutes(20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite", stagger=0.25)
     active_route = replace(r, sides=sides)
     active_wire = fake_tech.wire(active_route)
     active_end = end_spec(pdk.cfg, pdk.catalog, active_route)
@@ -285,7 +285,7 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                                  netlists=netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     expected = {
         "cycle": (504, "51391b6b9509e5942a70b411414e9cbb8617a6d0213822d1e92bff458b059a50"),
-        "active": (1643, "8a310fd507eb134672b67710efb1f612e7295264dcb476b207ee08344af13947"),
+        "active": (499, "d09f791c189107175b8b4f956dc7d6c84c1e649101ce8c141732480bae9665bf"),
         "spectre": (456, "39f2c031f70e1d54ad237c896beed7a592ff8819423784eb779f09e58cb8eb4a"),
     }
     for name, built in (("cycle", lumped), ("active", active), ("spectre", spectre)):
@@ -334,31 +334,39 @@ def _sides_route(pdk, sides):
 
 
 def test_keys_follow_every_side_setting(pdk, fake_tech):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     base = _sides_route(pdk, SideRoutes(period_ns=5.0))
     before = probe_key(fake_tech, base, 3)
     variants = [
         SideRoutes(period_ns=6.0),
-        SideRoutes(left=Aggressor("same")),
-        SideRoutes(right=Aggressor("same")),
-        SideRoutes(left=Aggressor("opposite", phase_deg=45.0)),
-        SideRoutes(right=Aggressor("opposite", stagger=0.25)),
+        SideRoutes(period_ns=5.0, mode="same"),
+        SideRoutes(period_ns=5.0, mode="static0"),
+        SideRoutes(period_ns=5.0, mode="opposite", phase_deg=45.0),
+        SideRoutes(period_ns=5.0, mode="opposite", stagger=0.25),
+        SideRoutes(period_ns=5.0, timing="aligned"),
     ]
     for sides in variants:
         assert probe_key(fake_tech, _sides_route(pdk, sides), 3) != before, sides
+    shielded = route(pdk, shielded=True)
+    assert probe_key(fake_tech, shielded, 3) != before
+    # The shielded route's propagation period still reaches the cycle windows.
+    assert probe_key(fake_tech, replace(shielded, sides=SideRoutes(period_ns=6.0)), 3) \
+        != probe_key(fake_tech, shielded, 3)
 
 
 def test_ignored_fields_do_not_split_keys(pdk, fake_tech):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
-    shield_phase = _sides_route(pdk, SideRoutes(
-        left=Aggressor("shield", phase_deg=90.0, stagger=0.3)))
-    shield_plain = _sides_route(pdk, SideRoutes(left=Aggressor("shield")))
+    # A shielded bus ignores all neighbor-switching fields; only period matters.
+    shield_phase = route(pdk, shielded=True,
+                         sides=SideRoutes(period_ns=5.0, mode="same",
+                                          phase_deg=90.0, stagger=0.3))
+    shield_plain = route(pdk, shielded=True, sides=SideRoutes(period_ns=5.0))
     assert probe_key(fake_tech, shield_phase, 3) == probe_key(fake_tech, shield_plain, 3)
     static_phase = _sides_route(pdk, SideRoutes(
-        right=Aggressor("static0", phase_deg=90.0)))
-    static_plain = _sides_route(pdk, SideRoutes(right=Aggressor("static0")))
+        period_ns=5.0, mode="static0", phase_deg=90.0))
+    static_plain = _sides_route(pdk, SideRoutes(period_ns=5.0, mode="static0"))
     assert probe_key(fake_tech, static_phase, 3) == probe_key(fake_tech, static_plain, 3)
 
 

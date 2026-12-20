@@ -323,3 +323,49 @@ def test_extract_passes_log_and_failed_dir_to_a_new_signature(tmp_path, monkeypa
         assert failed_dir.parent == tmp_path / "magic" / "failed"
     assert seen[0][2].name.endswith("-short.log")
     assert seen[1][2].name.endswith("-long.log")
+
+
+@pytest.mark.slow
+def test_a_narrower_neighbor_extracts_lower_coupling_than_equal_width(tmp_path):
+    equal = extract(tmp_path / "equal", CapGeometry(
+        "metal4", 0.4, 0.4, "metal3", None, "hrhc"))
+    narrow = extract(tmp_path / "narrow", CapGeometry(
+        "metal4", 0.4, 0.4, "metal3", None, "hrhc", neighbor_width_um=0.2))
+    # The victim is 0.4 um wide; signal neighbors equal it, a shield is 0.2 um.
+    assert narrow.couple_af > 0 and narrow.couple_af <= equal.couple_af
+    assert narrow.down_af == pytest.approx(equal.down_af, rel=1e-2)
+    # The narrow extraction is a distinct cache entry and is served as a hit.
+    base = CapGeometry("metal4", 0.4, 0.4, "metal3", None, "hrhc")
+    narrow_geom = CapGeometry("metal4", 0.4, 0.4, "metal3", None, "hrhc",
+                              neighbor_width_um=0.2)
+    cfg = load_config(CONFIG)
+    assert cfg.magicrc is not None and cfg.magic_style is not None
+    assert (magic_cap._cache_key(narrow_geom, cfg.magicrc, cfg.magic_style, magic_identity())
+            != magic_cap._cache_key(base, cfg.magicrc, cfg.magic_style, magic_identity()))
+    assert extract(tmp_path / "narrow", narrow_geom) == narrow
+
+
+def test_the_script_draws_each_neighbor_at_its_own_width():
+    geom = CapGeometry("metal4", 0.4, 0.3, None, None, "hrhc",
+                       neighbor_width_um=0.2)
+    script = magic_cap._script(geom, 100.0, "ngspice")
+    assert "box -0.5000um 0.0000um -0.3000um 100.0000um; paint metal4" in script
+    assert "box 0.7000um 0.0000um 0.9000um 100.0000um; paint metal4" in script
+    assert "box 0.0000um 0.0000um 0.4000um 100.0000um; paint metal4" in script
+    # Defaults to the victim width when the field is unset, exactly as before.
+    legacy = magic_cap._script(CapGeometry("metal4", 0.4, 0.3, None, None, "hrhc"),
+                               100.0, "ngspice")
+    assert "box -0.7000um 0.0000um -0.3000um 100.0000um; paint metal4" in legacy
+    assert "box 0.7000um 0.0000um 1.1000um 100.0000um; paint metal4" in legacy
+
+
+def test_the_cache_key_changes_with_the_neighbor_width(tmp_path):
+    rc = tmp_path / "x.magicrc"
+    rc.write_text("")
+    base = CapGeometry("metal4", 0.4, 0.3, None, None, "hrhc",
+                       neighbor_width_um=0.2)
+    wider = CapGeometry("metal4", 0.4, 0.3, None, None, "hrhc",
+                        neighbor_width_um=0.4)
+    assert (magic_cap._cache_key(base, rc, "ngspice", "magic 8")
+            != magic_cap._cache_key(wider, rc, "ngspice", "magic 8"))
+    assert magic_cap._rounded(base) == base

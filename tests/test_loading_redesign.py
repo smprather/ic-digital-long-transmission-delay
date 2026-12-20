@@ -55,7 +55,7 @@ class SplitBackend(SiteWireRCBackend):
 
     def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer, above_layer,
                   below_density=1.0, above_density=1.0, rules=None, stack=None,
-                  cancel=None):
+                  cancel=None, neighbor_width_um=None):
         return RCPerUm(
             r_ohm_per_um=0.05,
             c_f_per_um=160e-18,
@@ -117,17 +117,18 @@ def test_wire_from_backend_applies_the_same_rule_and_forwards_no_multiplier(pdk)
 
         def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer,
                       above_layer, below_density=1.0, above_density=1.0,
-                      rules=None, stack=None, cancel=None):
+                      rules=None, stack=None, cancel=None, neighbor_width_um=None):
             self.seen = {
                 "cfg": cfg, "pvt": pvt, "layer": layer, "width_um": width_um,
                 "spacing_um": spacing_um, "below_layer": below_layer,
                 "above_layer": above_layer, "below_density": below_density,
                 "above_density": above_density, "rules": rules, "stack": stack,
-                "cancel": cancel,
+                "cancel": cancel, "neighbor_width_um": neighbor_width_um,
             }
             return super().rc_per_um(
                 cfg, pvt, layer, width_um, spacing_um, below_layer, above_layer,
-                below_density, above_density, rules, stack, cancel)
+                below_density, above_density, rules, stack, cancel,
+                neighbor_width_um)
 
     backend = RecordingSplit()
     route = make_route(pdk, below_layer="Metal3", above_layer="TopMetal1",

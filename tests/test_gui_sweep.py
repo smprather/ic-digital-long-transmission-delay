@@ -199,11 +199,11 @@ def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
 
 
 def test_a_loaded_sweep_keeps_its_sides(win):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
     from longhaul.sweep_spec import parse_sweep
 
     tab = win.sweep_tab
-    sides = SideRoutes(period_ns=9.0, left=Aggressor("same"))
+    sides = SideRoutes(period_ns=9.0, mode="same")
     loaded = parse_sweep({"sweep": {"x": {"param": "drive"}}})
     tab.set_spec(replace(loaded, sides=sides))
     assert tab.spec().sides == sides
@@ -212,41 +212,41 @@ def test_a_loaded_sweep_keeps_its_sides(win):
 def test_the_tab_has_inline_side_routes(win):
     tab = win.sweep_tab
     assert tab.side_routes.plan_view is None
+    assert tab.side_routes.settings().mode == "opposite"
     assert tab.side_routes.settings().left.mode == "opposite"
     assert tab.side_routes.settings().right.mode == "opposite"
 
 
 def test_spec_carries_the_entered_settings(win):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     configure(tab)
-    combo = tab.side_routes.mode_combo["left"]
+    combo = tab.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    tab.side_routes.phase_spin["left"].setValue(45.0)
+    tab.side_routes.phase_spin.setValue(45.0)
 
     # The entered values land in the spec: side routes are always simulated.
-    assert tab.spec().sides == SideRoutes(
-        left=Aggressor("same", 45.0, 0.0))
+    assert tab.spec().sides == SideRoutes(mode="same", phase_deg=45.0)
 
 
 def test_loading_a_study_sets_the_editor(win):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
     from longhaul.sweep_spec import parse_sweep
 
     tab = win.sweep_tab
-    sides = SideRoutes(period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
+    sides = SideRoutes(period_ns=9.0, mode="same", phase_deg=45.0, stagger=0.1)
     tab.set_spec(replace(parse_sweep({"sweep": {"x": {"param": "drive"}}}),
                          sides=sides))
 
-    assert tab.side_routes.settings().left == Aggressor("same", 45.0, 0.1)
+    assert tab.side_routes.settings() == sides
     assert tab.side_routes.period_spin.value() == 9.0
 
 
 def test_import_copies_the_solve_settings(win):
     tab = win.sweep_tab
-    combo = win.side_routes.mode_combo["left"]
+    combo = win.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
 
     tab.copy_from_main()
@@ -256,19 +256,41 @@ def test_import_copies_the_solve_settings(win):
 
 def test_edits_after_import_stay_in_their_tab(win):
     tab = win.sweep_tab
-    combo = win.side_routes.mode_combo["left"]
+    combo = win.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
     main_before = win.side_settings()
     tab.copy_from_main()
     assert tab.side_settings() == main_before
 
-    tab_combo = tab.side_routes.mode_combo["left"]
+    tab_combo = tab.side_routes.mode_combo
     tab_combo.setCurrentIndex(tab_combo.findData("opposite"))
-    assert tab.side_settings().left.mode == "opposite"
+    assert tab.side_settings().mode == "opposite"
     assert win.side_settings() == main_before
 
-    combo.setCurrentIndex(combo.findData("shield"))
-    assert tab.side_settings().left.mode == "opposite"
+    combo.setCurrentIndex(combo.findData("static0"))
+    assert tab.side_settings().mode == "opposite"
+
+
+def test_shielded_fixed_disables_and_axis_enables_the_switching_group(win):
+    from longhaul.sweep_spec import parse_sweep
+
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    assert tab.side_routes.mode_combo.isEnabled()
+    assert not tab.side_routes.shielded_check.isEnabled()
+    tab.set_fixed({"shielded": True})
+    assert tab.side_routes.shielded_check.isChecked()
+    assert not tab.side_routes.mode_combo.isEnabled()
+    assert not tab.side_routes.phase_spin.isEnabled()
+    assert not tab.side_routes.timing_combo.isEnabled()
+    assert tab.side_routes.mode_combo.isVisibleTo(tab.side_routes)
+    tab.set_fixed({"shielded": False})
+    assert tab.side_routes.mode_combo.isEnabled()
+    tab.set_spec(parse_sweep({"sweep": {
+        "x": {"param": "shielded", "values": [False, True]}}}))
+    assert tab.side_routes.mode_combo.isEnabled()
+    assert not tab.side_routes.shielded_check.isEnabled()
 
 
 def test_a_side_edit_is_a_draft_edit(win):
@@ -284,14 +306,14 @@ def test_study_file_round_trip_through_the_tab(win, tmp_path):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     configure(tab)
-    combo = tab.side_routes.mode_combo["left"]
+    combo = tab.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    tab.side_routes.phase_spin["left"].setValue(45.0)
+    tab.side_routes.phase_spin.setValue(45.0)
     saved = tab.spec().sides
     path = tmp_path / "sweep.toml"
     tab.save_to(path)
 
-    combo.setCurrentIndex(combo.findData("shield"))
+    combo.setCurrentIndex(combo.findData("opposite"))
     tab.load_from(path)
     assert tab.spec().sides == saved
 

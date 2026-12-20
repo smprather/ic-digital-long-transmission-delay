@@ -32,7 +32,8 @@ _CAP_LINE = re.compile(r"^C\d+\s+(\S+)\s+(\S+)\s+([-+0-9.eE]+)([fap]?)\s*(?:\*\*
 # In the cache key: a parser fix must re-extract what the old parser misread.
 # 2: "**FLOATING" capacitors are counted (version 1 read such a wire as 0 F/um).
 # 3: below/above metal layers use on-track orthogonal stripes with density pattern.
-PARSER_VERSION = 3
+# 4: same-layer neighbors use their own width (signal = victim, shield = min width).
+PARSER_VERSION = 4
 MAX_PATTERN_PERIOD = 20
 PATTERN_REL_TOL = 0.05
 _RECORD_FIELDS = ("couple_af", "down_af", "up_af", "sub_af")
@@ -85,6 +86,7 @@ class CapGeometry:
     above_width_um: float | None = None
     above_pitch_um: float | None = None
     above_density: float = 1.0
+    neighbor_width_um: float | None = None
 
 
 @dataclass(frozen=True)
@@ -173,11 +175,14 @@ def _rounded(geom: CapGeometry) -> CapGeometry:
     above_w = None if geom.above is None or geom.above_width_um is None else round(geom.above_width_um, 4)
     above_p = None if geom.above is None or geom.above_pitch_um is None else round(geom.above_pitch_um, 4)
     above_d = 1.0 if geom.above is None else round(geom.above_density, 4)
+    neighbor_w = (None if geom.neighbor_width_um is None
+                  else round(geom.neighbor_width_um, 4))
     return CapGeometry(
         geom.layer, round(geom.width_um, 3), round(geom.spacing_um, 3),
         geom.below, geom.above, geom.variant,
         below_width_um=below_w, below_pitch_um=below_p, below_density=below_d,
         above_width_um=above_w, above_pitch_um=above_p, above_density=above_d,
+        neighbor_width_um=neighbor_w,
     )
 
 
@@ -205,6 +210,7 @@ def _cache_key(geom: CapGeometry, magicrc: Path, style: str, magic_id: str) -> s
 
 def _script(geom: CapGeometry, length_um: float, style: str) -> str:
     w, s, layer = geom.width_um, geom.spacing_um, geom.layer
+    nw = w if geom.neighbor_width_um is None else geom.neighbor_width_um
     lines = ["drc off", "load capt -silent"]
 
     def rect(x0: float, y0: float, x1: float, y1: float, lyr: str) -> None:
@@ -213,12 +219,14 @@ def _script(geom: CapGeometry, length_um: float, style: str) -> str:
     def label(x0: float, y0: float, x1: float, y1: float, name: str, lyr: str) -> None:
         lines.append(f"box {x0:.4f}um {y0:.4f}um {x1:.4f}um {y1:.4f}um; label {name} c {lyr}")
 
-    wires = [("sig", 0.0, w), ("nl", -s - w, -s), ("nr", w + s, 2 * w + s)]
+    # Both same-layer neighbors use their own width: signal neighbors match
+    # the victim, a shield is a minimum-width wire.
+    wires = [("sig", 0.0, w), ("nl", -s - nw, -s), ("nr", w + s, w + s + nw)]
     for name, x0, x1 in wires:
         rect(x0, 0, x1, length_um, layer)
         label(x0, 0, x1, length_um, name, layer)
-    x0 = -20.0 - s - w
-    x1 = 20.0 + 2 * w + s
+    x0 = -20.0 - s - nw
+    x1 = 20.0 + w + s + nw
     y_lo, y_hi = -20.0, length_um + 20.0
     neighbors = (
         ("gp", geom.below, geom.below_width_um, geom.below_pitch_um, geom.below_density),

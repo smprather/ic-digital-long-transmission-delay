@@ -18,8 +18,8 @@ def plan(pdk, catalog=None, backend=None, **sweep):
 def test_sweep_routes_carry_the_sides(pdk):
     spec = parse_sweep({
         "sweep": {"x": {"param": "length_um", "values": [1000.0, 2000.0]}},
-        "sides": {"period_ns": 5.0,
-                  "left": {"mode": "same", "phase_deg": 30.0, "stagger": 0.1}}})
+        "sides": {"period_ns": 5.0, "mode": "same",
+                  "phase_deg": 30.0, "stagger": 0.1}})
     planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
 
     assert planned.routes
@@ -632,3 +632,29 @@ def test_sweep_skips_a_layer_without_track_data(pdk):
         pdk.cfg, pdk.catalog, stack, pdk.th)
     assert [r.route.layer for r in p.routes] == ["Metal2"]
     assert any("Metal1 has no track pitch" in reason for reason in p.skipped)
+
+
+def test_a_shielded_axis_plans_both_shielded_and_unshielded_routes(pdk):
+    from longhaul.sides import SideRoutes
+
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "shielded", "values": [False, True]},
+        "fixed": {"spacing_factor": 1.5, "max_tran_ns": 0.5}},
+        "sides": {"period_ns": 6.0, "mode": "same"}})
+    planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+    by_shield = {r.route.shielded: r.route for r in planned.routes}
+    assert set(by_shield) == {False, True}
+    assert by_shield[False].sides == SideRoutes(period_ns=6.0, mode="same").effective()
+    assert by_shield[True].sides == SideRoutes(period_ns=6.0)
+    assert all(r.spacing_factor == 1.5 for r in by_shield.values())
+
+
+def test_a_shielded_fixed_route_carries_shielded_and_um_per_bit(pdk):
+    planned = plan(pdk, x={"param": "length_um", "values": [1000.0]},
+                   fixed={"shielded": True, "max_tran_ns": 0.5})
+    route = planned.routes[0].route
+    assert route.shielded is True
+    from longhaul.model import track_geometry
+
+    g = track_geometry(pdk.stack, route)
+    assert g.shielded is True and g.um_per_bit == pytest.approx(2 * g.tracks * g.pitch_um)

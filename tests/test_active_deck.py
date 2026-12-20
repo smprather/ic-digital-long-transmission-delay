@@ -23,11 +23,11 @@ from longhaul.sides import Aggressor, SideRoutes
 
 def _circuit(pdk, sides, n=3, length=300.0, layer="Metal4", width_factor=1.0,
              below_scale=1.0, above_scale=1.0, cfg=None, kind=None, max_tran_ns=None,
-             vdd_boost_pct=0.0):
+             vdd_boost_pct=0.0, shielded=False):
     cfg = cfg or pdk.cfg
     route = replace(make_route(pdk), layer=layer, length_um=length,
                     width_factor=width_factor, below_scale=below_scale,
-                    above_scale=above_scale, sides=sides,
+                    above_scale=above_scale, sides=sides, shielded=shielded,
                     vdd_boost_pct=vdd_boost_pct)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(pdk.cfg, pdk.catalog, route, kind)
@@ -81,10 +81,9 @@ def test_mesh_positions(length, stage, staggers, taps, piece, expected):
 def test_every_victim_span_keeps_four_pieces(pdk):
     # Stagger marks and shield taps subdivide the mesh further, but no victim
     # span may drop below four pieces with a 25 um max piece on 100 um stages.
-    sides = SideRoutes(20.0, Aggressor("opposite", stagger=0.5),
-                       Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite", stagger=0.5)
     cfg = replace(pdk.cfg, mesh=25.0)
-    circuit, _wire = _circuit(pdk, sides, cfg=cfg)
+    circuit, _wire = _circuit(pdk, sides, cfg=cfg, shielded=True)
     taps = tuple(i * cfg.shield_tap_um
                  for i in range(int(300.0 // cfg.shield_tap_um) + 1)) + (300.0,)
     positions = mesh_positions(300.0, 100.0, (0.5,), taps, 100.0 / 4)
@@ -98,28 +97,26 @@ def test_every_victim_span_keeps_four_pieces(pdk):
 
 
 def test_capacitance_totals(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite")
     circuit, wire = _circuit(pdk, sides)
     length = 300.0
     couple_half = wire.c_couple_f_per_um / 2
     assert _cap_sum(circuit, "Cgvw") == pytest.approx(
         wire.c_ground_f_per_um * length, rel=1e-9)
-    assert _cap_sum(circuit, "Cllw") == pytest.approx(couple_half * length, rel=1e-9)
-    assert _cap_sum(circuit, "Clrw") == pytest.approx(couple_half * length, rel=1e-9)
-    # abs=0: these sums are far below pytest.approx's default absolute
-    # tolerance, and the element values are formatted to 6 significant figures.
-    assert _cap_sum(circuit, "Cllxw") == pytest.approx(
-        couple_half * length, rel=1e-6, abs=0.0)
-    # The neighbor with an outer route drops the +couple_half ground term its
-    # outer side used to carry; the outer route carries it instead.
-    assert _cap_sum(circuit, "Cglw") == pytest.approx(
-        wire.c_ground_f_per_um * length, rel=1e-6, abs=0.0)
-    assert _cap_sum(circuit, "Cglxw") == pytest.approx(
-        (wire.c_ground_f_per_um + couple_half) * length, rel=1e-6, abs=0.0)
+    for prefix in ("Cllw", "Clrw", "Cllxw", "Clrxw"):
+        assert _cap_sum(circuit, prefix) == pytest.approx(
+            couple_half * length, rel=1e-6, abs=0.0)
+    # Both neighbors have outer routes, so each neighbor wire's ground cap is
+    # the victim's ground cap; each outer route carries the extra couple_half.
+    for side in ("l", "r"):
+        assert _cap_sum(circuit, f"Cg{side}w") == pytest.approx(
+            wire.c_ground_f_per_um * length, rel=1e-6, abs=0.0)
+        assert _cap_sum(circuit, f"Cg{side}xw") == pytest.approx(
+            (wire.c_ground_f_per_um + couple_half) * length, rel=1e-6, abs=0.0)
 
 
 def test_below_scale_scales_only_ground_terms(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite")
     plain, _w1 = _circuit(pdk, sides)
     scaled, _w2 = _circuit(pdk, sides, below_scale=1.5)
     for prefix in ("Cllw", "Clrw", "Cllxw"):
@@ -128,19 +125,20 @@ def test_below_scale_scales_only_ground_terms(pdk):
 
 
 def test_outer_routes_follow_same_and_opposite_neighbors(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"))
-    circuit, _wire = _circuit(pdk, sides)
-    assert any("lxw" in line for line in circuit.elements)
-    assert any("rxw" in line for line in circuit.elements)
+    for mode in ("same", "opposite"):
+        circuit, _wire = _circuit(pdk, SideRoutes(20.0, mode=mode))
+        assert any("lxw" in line for line in circuit.elements)
+        assert any("rxw" in line for line in circuit.elements)
 
-    quiet = SideRoutes(20.0, Aggressor("static0"), Aggressor("shield"))
+    quiet = SideRoutes(20.0, mode="static0")
     circuit, _wire = _circuit(pdk, quiet)
     assert not any("xw" in line for line in circuit.elements)
+    shielding, _wire = _circuit(pdk, SideRoutes(20.0), shielded=True)
+    assert not any("xw" in line for line in shielding.elements)
 
 
 def test_an_outer_route_copies_the_victim_chain(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite", stagger=0.5),
-                       Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite", stagger=0.5)
     circuit, _wire = _circuit(pdk, sides)
     first = next(line.split() for line in circuit.elements
                  if line.split()[0] == "Xlx1")
@@ -164,7 +162,7 @@ def _outer_cell_lines(circuit, side):
 
 
 def test_outer_route_copies_the_victim_end(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite")
     loaded, _wire = _circuit(pdk, sides, kind="end_load")
     lines = _outer_cell_lines(loaded, "l")
     assert any(p[0] == "XlxL" for p in lines)
@@ -182,7 +180,7 @@ def test_outer_route_copies_the_victim_end(pdk):
 
 
 def test_the_outer_end_cell_sits_behind_the_last_via_like_the_victims(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite")
     for kind, tag in (("end_load", "L"), ("restorer", "R")):
         circuit, wire = _circuit(pdk, sides, kind=kind)
         assert wire.via_down_end_ohm > 0
@@ -195,27 +193,29 @@ def test_the_outer_end_cell_sits_behind_the_last_via_like_the_victims(pdk):
 
 
 def test_the_cycle_waveform_saves_both_outer_far_ends(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite")
     circuit, _wire = _circuit(pdk, sides)
     positions = mesh_positions(300.0, 100.0, (0.0,), (), 100.0 / 8)
     last = len(positions) - 1
     assert circuit.waveform[6] == Signal("v", f"lxw{last}")
-    assert circuit.waveform[7] == Signal("v", "rxfar")
-    assert "Vrxfar rxfar 0 0" in circuit.elements
+    assert circuit.waveform[7] == Signal("v", f"rxw{last}")
+    assert any(line.startswith("Vlsrc ") for line in circuit.elements)
+    assert any(line.startswith("Vrsrc ") for line in circuit.elements)
 
 
 def test_aggressor_repeater_positions(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite", 0.0, 0.5), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite", stagger=0.5)
     circuit, _wire = _circuit(pdk, sides)
     positions = mesh_positions(300.0, 100.0, (0.5,), (), 100.0 / 8)
     ups = [p for p in _parts(circuit, "Rupl") if p[0] in ("Rupl1", "Rupl2", "Rupl3")]
     assert len(ups) == 3
     landed = [positions[int(p[2][2:].removesuffix("b"))] for p in ups]
     assert landed == pytest.approx([50.0, 150.0, 250.0])
-    aligned, _w = _circuit(pdk, SideRoutes(20.0, Aggressor("opposite"),
-                                           Aggressor("shield")))
+    aligned, _w = _circuit(pdk, SideRoutes(20.0, mode="opposite"))
     assert len([p for p in _parts(aligned, "Rupl")
                 if p[0] in ("Rupl1", "Rupl2", "Rupl3")]) == 3
+    assert len([p for p in _parts(aligned, "Rupr")
+                if p[0] in ("Rupr1", "Rupr2", "Rupr3")]) == 3
     assert not _parts(aligned, "Rdnl1")
     first = next(line.split() for line in aligned.elements
                  if line.split()[0] == "Xl1")
@@ -223,7 +223,7 @@ def test_aggressor_repeater_positions(pdk):
 
 
 def test_stagger_half_with_one_stage(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite", 0.0, 0.5), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite", stagger=0.5)
     circuit, _wire = _circuit(pdk, sides, n=1)
     assert len([l for l in circuit.elements if l.split()[0] == "Xl1"]) == 1
     down = _parts(circuit, "Rdnl1")
@@ -233,62 +233,69 @@ def test_stagger_half_with_one_stage(pdk):
 
 
 def test_shield_taps(pdk):
-    sides = SideRoutes(20.0, Aggressor("shield"), Aggressor("shield"))
-    short, _wire = _circuit(pdk, sides, n=1, length=30.0,
+    sides = SideRoutes(20.0)
+    short, _wire = _circuit(pdk, sides, n=1, length=30.0, shielded=True,
                             cfg=replace(pdk.cfg, shield_tap_um=15.0, mesh=15.0))
     # Shorter than one tap interval: tied at A and B only, nothing between.
-    assert _parts(short, "Rlw") == []
-    assert all(p[2] == "0" for p in _parts(short, "Cllw"))
-    # Ground itself cannot be saved as a waveform, so shield terminals get
-    # constant-zero nodes (the hand ngspice run showed v(0) breaks wrdata).
-    assert "Vlsrc lsrc 0 0" in short.elements
-    assert "Vlfar lfar 0 0" in short.elements
+    for side in ("l", "r"):
+        assert _parts(short, f"R{side}w") == []
+        assert all(p[2] == "0" for p in _parts(short, f"C{side}lw"))
+        assert f"V{side}src {side}src 0 0" in short.elements
+        assert f"V{side}far {side}far 0 0" in short.elements
     cfg = replace(pdk.cfg, mesh=25.0)  # 25 um pieces on a 50 um stage
-    long, _w = _circuit(pdk, sides, n=3, length=150.0, cfg=cfg)
-    series = _parts(long, "Rlw")
-    grounded = [p for p in series if "0" in p[1:3]]
-    assert len(grounded) == 6  # two mesh intervals meet each of the 4 taps (ends: one)
-    assert all(p[1] != p[2] for p in _parts(long, "Rlw"))  # no 0-to-0 resistor
+    long, _w = _circuit(pdk, sides, n=3, length=150.0, shielded=True, cfg=cfg)
+    for side in ("l", "r"):
+        series = _parts(long, f"R{side}w")
+        grounded = [p for p in series if "0" in p[1:3]]
+        assert grounded and len(grounded) == 6
+        assert all(p[1] != p[2] for p in series)  # no 0-to-0 resistor
 
 
 def test_static0_source_is_dc_zero(pdk):
-    sides = SideRoutes(20.0, Aggressor("static0"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="static0")
     circuit, _wire = _circuit(pdk, sides)
     assert "Vlsrc lsrc 0 0" in circuit.elements
+    assert "Vrsrc rsrc 0 0" in circuit.elements
     assert any(line.split()[0] == "Xl1" for line in circuit.elements)  # still driven
+    assert any(line.split()[0] == "Xr1" for line in circuit.elements)
 
 
 def test_phase_shifts_the_aggressor_edges(pdk):
-    plain = SideRoutes(20.0, Aggressor("same", 0.0), Aggressor("shield"))
+    plain = SideRoutes(20.0, mode="same", phase_deg=0.0)
     circuit, _wire = _circuit(pdk, plain)
     victim = _edge_starts(_pwl_points(
         next(l for l in circuit.elements if l.startswith("VIN "))))
-    aggressor = _edge_starts(_pwl_points(
-        next(l for l in circuit.elements if l.startswith("Vlsrc "))))
-    assert aggressor == pytest.approx(victim)
-    shifted = SideRoutes(20.0, Aggressor("same", 180.0), Aggressor("shield"))
+    for side in ("l", "r"):
+        aggressor = _edge_starts(_pwl_points(
+            next(l for l in circuit.elements if l.startswith(f"V{side}src "))))
+        assert aggressor == pytest.approx(victim)
+    shifted = SideRoutes(20.0, mode="same", phase_deg=180.0)
     circuit, _wire = _circuit(pdk, shifted)
-    points = _pwl_points(next(l for l in circuit.elements if l.startswith("Vlsrc ")))
-    assert _edge_starts(points) == pytest.approx([s + 10e-9 for s in victim])
-    assert _edge_starts(points)[-1] == pytest.approx(QUIET_S + 40e-9)
-    times = [t for t, _v in points]
-    assert all(b > a for a, b in itertools.pairwise(times))
+    for side in ("l", "r"):
+        points = _pwl_points(next(
+            l for l in circuit.elements if l.startswith(f"V{side}src ")))
+        assert _edge_starts(points) == pytest.approx([s + 10e-9 for s in victim])
+        assert _edge_starts(points)[-1] == pytest.approx(QUIET_S + 40e-9)
+        times = [t for t, _v in points]
+        assert all(b > a for a, b in itertools.pairwise(times))
 
 
 def test_opposite_polarity_inverts_the_source(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
+    sides = SideRoutes(20.0, mode="opposite")
     circuit, _wire = _circuit(pdk, sides)
     victim = _pwl_points(next(l for l in circuit.elements if l.startswith("VIN ")))
-    aggressor = _pwl_points(next(l for l in circuit.elements if l.startswith("Vlsrc ")))
-    assert [t for t, _v in aggressor] == pytest.approx([t for t, _v in victim])
-    assert [v for _t, v in aggressor] == pytest.approx(
-        [pdk.pvt.voltage - v for _t, v in victim])
+    for side in ("l", "r"):
+        aggressor = _pwl_points(next(
+            l for l in circuit.elements if l.startswith(f"V{side}src ")))
+        assert [t for t, _v in aggressor] == pytest.approx([t for t, _v in victim])
+        assert [v for _t, v in aggressor] == pytest.approx(
+            [pdk.pvt.voltage - v for _t, v in victim])
 
 
 def test_a_boosted_supply_raises_every_rail_source_and_threshold(pdk):
     from longhaul.model import applied_vdd
 
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"))
+    sides = SideRoutes(20.0, mode="opposite")
     plain, _w = _circuit(pdk, sides)
     boosted, _w2 = _circuit(pdk, sides, vdd_boost_pct=6.0)
     applied = applied_vdd(pdk.pvt.voltage, 6.0)
@@ -329,7 +336,7 @@ def test_a_boosted_supply_raises_every_rail_source_and_threshold(pdk):
 
 
 def test_an_unboosted_supply_header_is_unchanged(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"))
+    sides = SideRoutes(20.0, mode="opposite")
     plain, _w = _circuit(pdk, sides)
     assert "boosted" not in "\n".join(plain.header)
     (vdd,) = [e for e in plain.elements if e.split()[0] == "VDD"]
@@ -337,7 +344,7 @@ def test_an_unboosted_supply_header_is_unchanged(pdk):
 
 
 def test_measures_are_windowed_and_optional(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("opposite"))
+    sides = SideRoutes(20.0, mode="opposite")
     circuit, _wire = _circuit(pdk, sides)
     assert circuit.edge == CYCLE
     timing = CycleTiming(QUIET_S, 20e-9)
@@ -446,26 +453,23 @@ def _element(circuit, name):
 
 
 def test_aligned_neighbor_repeaters_copy_the_victim_stage_inputs(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"),
-                       timing="aligned")
+    sides = SideRoutes(20.0, mode="opposite", timing="aligned")
     circuit, _wire = _circuit(pdk, sides, kind="end_load")
     # The victim's stage ends 1 and 2: the nodes its X2/X3 repeaters read.
     end1 = _element(circuit, "Rdn1")[2]
     end2 = _element(circuit, "Rdn2")[2]
     assert end1 in _element(circuit, "X2")[1:-1]
     assert end2 in _element(circuit, "X3")[1:-1]
-    # Left (opposite): each repeater input is the inverted victim stage input.
-    for k in (1, 2, 3):
-        assert f"la{k}" in _element(circuit, f"Xl{k}")[1:-1]
-    assert _element(circuit, "Ela1") == ["Ela1", "la1", "0", "vddn", "in", "1"]
-    assert _element(circuit, "Ela2") == ["Ela2", "la2", "0", "vddn", end1, "1"]
-    assert _element(circuit, "Ela3") == ["Ela3", "la3", "0", "vddn", end2, "1"]
-    # Right (same): uninverted copies.
-    for k in (1, 2, 3):
-        assert f"ra{k}" in _element(circuit, f"Xr{k}")[1:-1]
-    assert _element(circuit, "Era1") == ["Era1", "ra1", "0", "in", "0", "1"]
-    assert _element(circuit, "Era2") == ["Era2", "ra2", "0", end1, "0", "1"]
-    assert _element(circuit, "Era3") == ["Era3", "ra3", "0", end2, "0", "1"]
+    # Both sides are opposite: each repeater input is the inverted victim input.
+    for side in ("l", "r"):
+        for k in (1, 2, 3):
+            assert f"{side}a{k}" in _element(circuit, f"X{side}{k}")[1:-1]
+        assert _element(circuit, f"E{side}a1") == [f"E{side}a1", f"{side}a1", "0",
+                                                   "vddn", "in", "1"]
+        assert _element(circuit, f"E{side}a2") == [f"E{side}a2", f"{side}a2", "0",
+                                                   "vddn", end1, "1"]
+        assert _element(circuit, f"E{side}a3") == [f"E{side}a3", f"{side}a3", "0",
+                                                   "vddn", end2, "1"]
     # No launched sources remain, and the at-A waveform signals are the copies.
     names = [line.split()[0] for line in circuit.elements]
     assert "Vlsrc" not in names and "Vrsrc" not in names
@@ -480,34 +484,41 @@ def test_aligned_neighbor_repeaters_copy_the_victim_stage_inputs(pdk):
                    if line.split()[0].startswith("E"))
 
 
+def test_aligned_same_copies_are_uninverted_on_both_sides(pdk):
+    sides = SideRoutes(20.0, mode="same", timing="aligned")
+    circuit, _wire = _circuit(pdk, sides, kind="end_load")
+    end1 = _element(circuit, "Rdn1")[2]
+    for side in ("l", "r"):
+        assert _element(circuit, f"E{side}a1") == [f"E{side}a1", f"{side}a1", "0",
+                                                   "in", "0", "1"]
+        assert _element(circuit, f"E{side}a2") == [f"E{side}a2", f"{side}a2", "0",
+                                                   end1, "0", "1"]
+
+
 def test_aligned_builder_refuses_phase_and_stagger(pdk):
-    phased = SideRoutes(20.0, Aggressor("opposite", phase_deg=45.0),
-                        Aggressor("shield"), timing="aligned")
-    with pytest.raises(ValueError, match=r"sides\.left\.phase_deg"):
+    phased = SideRoutes(20.0, mode="opposite", phase_deg=45.0, timing="aligned")
+    with pytest.raises(ValueError, match=r"sides\.phase_deg"):
         _circuit(pdk, phased)
-    staggered = SideRoutes(20.0, Aggressor("opposite", stagger=0.5),
-                           Aggressor("shield"), timing="aligned")
-    with pytest.raises(ValueError, match=r"sides\.left\.stagger"):
+    staggered = SideRoutes(20.0, mode="opposite", stagger=0.5, timing="aligned")
+    with pytest.raises(ValueError, match=r"sides\.stagger"):
         _circuit(pdk, staggered)
 
 
-def test_aligned_leaves_a_static0_side_launched(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("static0"),
-                       timing="aligned")
+def test_aligned_leaves_a_static0_neighbor_launched(pdk):
+    sides = SideRoutes(20.0, mode="static0", timing="aligned")
     circuit, _wire = _circuit(pdk, sides, kind="end_load")
     names = [line.split()[0] for line in circuit.elements]
-    assert "Vlsrc" not in names  # aligned side: E copies, no launched source
-    assert "Vrsrc" in names  # static0 side: untouched
+    assert "Vlsrc" in names and "Vrsrc" in names  # static0: untouched
+    assert "lsrc" in _element(circuit, "Xl1")[1:-1]
     assert "rsrc" in _element(circuit, "Xr1")[1:-1]
-    assert not any(name.startswith("Era") for name in names)
-    assert not any(name.startswith("Cpinr") for name in names)
-    assert circuit.waveform[2] == Signal("v", "la1")
+    assert not any(name.startswith(("Ela", "Era")) for name in names)
+    assert not any(name.startswith(("Cpinl", "Cpinr")) for name in names)
+    assert circuit.waveform[2] == Signal("v", "lsrc")
     assert circuit.waveform[4] == Signal("v", "rsrc")
 
 
 def test_aligned_stage_ends_keep_the_pin_load(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"),
-                       timing="aligned")
+    sides = SideRoutes(20.0, mode="opposite", timing="aligned")
     circuit, _wire = _circuit(pdk, sides, kind="end_load")
     route = make_route(pdk)
     cell = pdk.catalog.get(route.vth, route.family, route.drive)
@@ -532,7 +543,7 @@ def test_aligned_stage_ends_keep_the_pin_load(pdk):
 
 
 def test_launched_decks_are_unchanged(pdk):
-    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"))
+    sides = SideRoutes(20.0, mode="opposite")
     circuit, _wire = _circuit(pdk, sides, kind="end_load")
     names = [line.split()[0] for line in circuit.elements]
     assert "Vlsrc" in names and "Vrsrc" in names
@@ -542,7 +553,7 @@ def test_launched_decks_are_unchanged(pdk):
 
 
 def test_launched_sides_get_copy_predrivers_outside_route_energy(pdk):
-    sides = SideRoutes(20.0, Aggressor("same"), Aggressor("opposite"))
+    sides = SideRoutes(20.0, mode="same")
     circuit, _wire = _circuit(pdk, sides)
     cell = pdk.catalog.get("std", "buf", 4)
     for side in ("l", "r"):
@@ -560,18 +571,27 @@ def test_launched_sides_get_copy_predrivers_outside_route_energy(pdk):
                     and line.split()[-1] == cell.name]) == 3
 
 
-def test_shield_and_static0_sides_get_no_predriver(pdk):
-    sides = SideRoutes(20.0, Aggressor("shield"), Aggressor("static0"))
+def test_static0_sides_get_no_predriver(pdk):
+    sides = SideRoutes(20.0, mode="static0")
     circuit, _wire = _circuit(pdk, sides)
     names = [line.split()[0] for line in circuit.elements]
     assert "XlP" not in names and "XrP" not in names
     assert "Vlsrc" in names and "Vrsrc" in names
+    assert _element(circuit, "Vlsrc")[1:] == ["lsrc", "0", "0"]
+    assert _element(circuit, "Vrsrc")[1:] == ["rsrc", "0", "0"]
+
+
+def test_shielded_sides_get_no_predriver(pdk):
+    circuit, _wire = _circuit(pdk, SideRoutes(20.0), shielded=True)
+    names = [line.split()[0] for line in circuit.elements]
+    assert "XlP" not in names and "XrP" not in names
+    assert "Vlsrc" in names and "Vrsrc" in names
+    assert _element(circuit, "Vlsrc")[1:] == ["lsrc", "0", "0"]
     assert _element(circuit, "Vrsrc")[1:] == ["rsrc", "0", "0"]
 
 
 def test_active_deck_ir_measures_victim_only(pdk):
-    sides = SideRoutes(period_ns=5.0,
-                       left=Aggressor("same"), right=Aggressor("opposite"))
+    sides = SideRoutes(period_ns=5.0, mode="same")
     circuit, _wire = _circuit(pdk, sides, n=2)
     by = {m.name: m for m in circuit.measures}
     expected = {f"ir{part}_{k}_{edge}" for part in ("s", "e", "p", "g")
@@ -597,14 +617,18 @@ def test_active_deck_ir_measures_victim_only(pdk):
 
 
 _ACTIVE_CASES = [
-    ("launched-opposite-shield",
-     SideRoutes(20.0, Aggressor("opposite", 45.0, 0.25), Aggressor("shield"))),
-    ("launched-same-static0",
-     SideRoutes(20.0, Aggressor("same"), Aggressor("static0"))),
-    ("aligned-same-opposite",
-     SideRoutes(20.0, Aggressor("same"), Aggressor("opposite"), timing="aligned")),
-    ("aligned-shield-static0",
-     SideRoutes(20.0, Aggressor("shield"), Aggressor("static0"), timing="aligned")),
+    ("launched-opposite",
+     SideRoutes(20.0, mode="opposite", phase_deg=45.0, stagger=0.25), {}),
+    ("launched-same",
+     SideRoutes(20.0, mode="same"), {}),
+    ("launched-static0",
+     SideRoutes(20.0, mode="static0"), {}),
+    ("shielded",
+     SideRoutes(20.0), {"shielded": True}),
+    ("aligned-opposite",
+     SideRoutes(20.0, mode="opposite", timing="aligned"), {}),
+    ("aligned-static0",
+     SideRoutes(20.0, mode="static0", timing="aligned"), {}),
 ]
 
 
@@ -633,16 +657,22 @@ def _active_deck(pdk, sides, *, n=2, length=300.0, kind=None, route_edit=None,
     return render_ngspice(circuit, ()), route, wire
 
 
-@pytest.mark.parametrize(("name", "sides"), _ACTIVE_CASES, ids=[c[0] for c in _ACTIVE_CASES])
-def test_an_active_deck_explains_its_sides_and_cycle(pdk, name, sides):
-    text, route, wire = _active_deck(pdk, sides, n=3)
-    eff = route.sides
+@pytest.mark.parametrize(("name", "sides", "edit"), _ACTIVE_CASES,
+                         ids=[c[0] for c in _ACTIVE_CASES])
+def test_an_active_deck_explains_its_sides_and_cycle(pdk, name, sides, edit):
+    text, route, wire = _active_deck(pdk, sides, n=3, route_edit=edit)
     flat = _comment_text(text)
     low = flat.lower()
     assert "one probe of a repeated route, cycle input." in flat
     assert "50% duty square wave, period 20 ns: two cycles, measured in the second" in flat
     assert "(rise window 20.1-30.1 ns, fall window 30.1-40.1 ns)" in flat
-    for side, aggressor in (("left", eff.left), ("right", eff.right)):
+    if route.shielded:
+        aggressor = Aggressor("shield")
+        timing = "launched"
+    else:
+        aggressor = route.sides.aggressor
+        timing = route.sides.timing
+    for side in ("left", "right"):
         assert f"{side}: {aggressor.mode}" in flat
         if aggressor.mode == "shield":
             assert f"tapped to ground every {pdk.cfg.shield_tap_um:g} um" in flat
@@ -653,7 +683,7 @@ def test_an_active_deck_explains_its_sides_and_cycle(pdk, name, sides):
             assert "held at 0 V" in flat
         if aggressor.mode == "shield":
             assert "grounded at the taps; zero-volt nodes stand in for its waveform signals" in low
-    assert f"timing {eff.timing}" in flat
+    assert f"timing {timing}" in flat
     assert "victim and neighbor wires share" in flat and "mesh points" in flat
     assert "pieces of at most" in flat
     assert f"coupling {wire.c_couple_f_per_um * 1e15:.4g} fF/um as extracted " \
@@ -665,23 +695,23 @@ def test_an_active_deck_explains_its_sides_and_cycle(pdk, name, sides):
     assert "End load: XL" in flat
     assert "Mesh:" in flat and "Piece of length" in flat
     assert "ground cap" in flat and "lateral cap" in flat
-    if any(a.mode in ("same", "opposite") for a in (eff.left, eff.right)):
+    if aggressor.mode in ("same", "opposite"):
         assert "Neighbor repeaters" in flat
         assert "Outer route" in flat
-    if eff.timing == "aligned" and any(
-            a.mode in ("same", "opposite") for a in (eff.left, eff.right)):
+    if timing == "aligned" and aggressor.mode in ("same", "opposite"):
         assert "E source" in flat
-    for side, aggressor in (("left", eff.left), ("right", eff.right)):
-        if aggressor.mode in ("same", "opposite") and eff.timing == "launched":
+    for side in ("left", "right"):
+        if aggressor.mode in ("same", "opposite") and timing == "launched":
             assert "side source" in low
         if aggressor.mode == "static0":
             assert "side source" in low
 
 
-@pytest.mark.parametrize(("name", "sides"), _ACTIVE_CASES, ids=[c[0] for c in _ACTIVE_CASES])
-def test_active_comment_lines_are_ascii_and_short(pdk, name, sides):
+@pytest.mark.parametrize(("name", "sides", "edit"), _ACTIVE_CASES,
+                         ids=[c[0] for c in _ACTIVE_CASES])
+def test_active_comment_lines_are_ascii_and_short(pdk, name, sides, edit):
     for kind in (None, "restorer", "open"):
-        text, _route, _wire = _active_deck(pdk, sides, kind=kind)
+        text, _route, _wire = _active_deck(pdk, sides, kind=kind, route_edit=edit)
         comments = [line for line in text.splitlines() if line.lstrip().startswith("*")]
         assert comments
         for line in comments:
@@ -737,18 +767,23 @@ def test_active_node_rows_list_only_nodes_in_the_deck(pdk):
             assert name not in tokens, name
 
     _text, _route, _wire = _active_deck(pdk, _ACTIVE_CASES[0][1])
-    check(_text, expect=("in", "o<k>", "vw<j>", "lw<j>", "rw<j>", "lxw<j>", "eo",
-                         "vddn"),
-          forbid=("rxw<j>", "la<k>", "ra<k>", "ro"))
+    check(_text, expect=("in", "o<k>", "vw<j>", "lw<j>", "rw<j>", "lxw<j>",
+                         "rxw<j>", "eo", "vddn"),
+          forbid=("la<k>", "ra<k>", "ro"))
 
-    aligned = _active_deck(pdk, _ACTIVE_CASES[2][1])[0]
+    aligned = _active_deck(pdk, _ACTIVE_CASES[4][1])[0]
     check(aligned, expect=("l<k>o", "r<k>o", "la<k>", "ra<k>", "lxw<j>", "rxw<j>",
                            "eo"),
           forbid=("ro",))
 
-    aligned_static = _active_deck(pdk, _ACTIVE_CASES[3][1])[0]
-    check(aligned_static, expect=("r<k>o",), forbid=("l<k>o", "la<k>", "ra<k>",
-                                                     "lxw<j>", "rxw<j>"))
+    aligned_static = _active_deck(pdk, _ACTIVE_CASES[5][1])[0]
+    check(aligned_static, expect=("l<k>o", "r<k>o"), forbid=("la<k>", "ra<k>",
+                                                             "lxw<j>", "rxw<j>"))
+
+    shielded = _active_deck(pdk, _ACTIVE_CASES[3][1],
+                            route_edit=_ACTIVE_CASES[3][2])[0]
+    check(shielded, expect=("in", "vw<j>", "lw<j>", "rw<j>", "eo", "o<k>"),
+          forbid=("lxw<j>", "rxw<j>", "la<k>", "ra<k>"))
 
     open_deck = _active_deck(pdk, _ACTIVE_CASES[0][1], n=1, kind="open")[0]
     check(open_deck, forbid=("p<k>", "ro", "eo"))
@@ -853,8 +888,7 @@ def test_stage_one_may_lead_the_input_threshold():
 def test_cycle_arrivals_read_each_windows_edge_from_the_deck(pdk):
     from longhaul.active_deck import cycle_arrivals
 
-    circuit, _wire = _circuit(pdk, SideRoutes(20.0, Aggressor("opposite"),
-                                              Aggressor("opposite")))
+    circuit, _wire = _circuit(pdk, SideRoutes(20.0, mode="opposite"))
     arrivals = cycle_arrivals(circuit.measures)
     assert set(arrivals) == {"rise", "fall"}
     for rise, fall in zip(arrivals["rise"], arrivals["fall"]):

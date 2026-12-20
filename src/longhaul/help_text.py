@@ -26,7 +26,11 @@ and routing layers to stdout, then the log: line. No simulation runs.
 {_EXIT_LINE}
 check --update is the only command that writes the config: it adds the
 tracked missing options at their defaults, deletes no-longer-used keys,
-and keeps a <name>.bak backup. Without --update, check never writes.""",
+and keeps a <name>.bak backup. Without --update, check never writes.
+--solve FILE / --sweep FILE / --opt FILE also check those study files'
+[sides] table: an old left/right form is reported, and check --update
+rewrites it to the symmetric form (identical sides -> one setting; both
+mode = "shield" -> shielded = true with a .bak backup).""",
     "solve": f"""\
 Prints the result summary to stdout and the log: line first. With --json,
 stdout carries only the JSON document (json.loads works); the summary and
@@ -34,8 +38,10 @@ log: line go to stderr. Exit 0 for met and for cannot_meet.
 {_LOG_LINE}
 Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError; 2 bad
 --set/--max-tran-ns/--solve input, RouteError, OSError or argparse error;
-130 cancelled. Machine-readable numbers: use --json, do
-not parse the text summary (units auto-scale). See 'longhaul help results'.
+130 cancelled (first Ctrl-C cancels and prints `cancelling (Ctrl-C again to
+quit now)`; a second exits at once with 130). Machine-readable numbers: use
+--json, do not parse the text summary (units auto-scale). See 'longhaul help
+results'.
 --accurate solves twice, as configured and with unreduced cell netlists at
 >= 10 mesh pieces per stage (plus the configured N re-simulated accurately
 when the stage counts differ), and prints one comparison table with signed
@@ -126,12 +132,19 @@ Exit codes: 0 every point met/cannot_meet; 1 a point failed, or
 abort_on_failure stopped the run, or ConfigError; 2 bad sweep file/plan,
 RouteError, OSError, argparse error, an --out dir that already holds
 points.csv, or --strict refusing a changed/unverifiable replay;
-130 cancelled (partial results kept). Skipped points are reported, not
-failures. Default solves include the coarse search. See 'longhaul help
-studies'.""",
+130 cancelled (partial results kept). The first Ctrl-C cancels and prints
+`cancelling (Ctrl-C again to quit now)`; a second exits at once with 130,
+killing in-flight work and keeping the journal of finished rows. Skipped
+points are reported, not failures. Default solves include the coarse search.
+See 'longhaul help studies'.""",
     "optimize": f"""\
 Searches the problem file's design space by simulation, printing each
-wave and the winning design. Results land in
+wave and the winning design. The search restarts from new unevaluated
+starts until the whole domain is evaluated (`exhausted`), cancelled
+(`cancelled`), aborted (`aborted`), or `optimize.max_minutes` /
+--max-minutes elapses (`time_limit`, label "time limit reached";
+in-flight points cancelled and kept out of the results). Statuses also
+include `no_feasible` and `infeasible`. Results land in
 <run>/optimizations/<timestamp>-<name>/ (candidates.csv per candidate,
 pareto.csv, best.json). With --json, stdout is only the best-design
 document; progress and paths go to stderr.
@@ -139,7 +152,10 @@ document; progress and paths go to stderr.
 Exit codes: 0 a feasible winner was found; 1 no feasible design,
 abort_on_failure stopped the run, or ConfigError; 2 bad problem file,
 RouteError, OSError, argparse error, an --out dir that already holds
-candidates.csv, or --strict refusing a replay; 130 cancelled.
+candidates.csv, or --strict refusing a replay; 130 cancelled or Ctrl-C
+(first Ctrl-C prints `cancelling (Ctrl-C again to quit now)` and cancels;
+a second Ctrl-C exits at once with 130, killing in-flight work and
+keeping the journal of finished rows).
 Its default solves include the coarse search. See 'longhaul help studies'.""",
     "gui": f"""\
 Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
@@ -252,8 +268,11 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
 
 Status vocabulary: solve returns met, cannot_meet, failed or cancelled
 (see the failed array / error_logs in JSON). A count that cannot settle
-in the half-period is skipped, not failed. Exit codes are listed in each
-command's --help epilog.
+in the half-period is skipped, not failed. Optimize stop statuses are
+exhausted, time_limit (label "time limit reached"), cancelled, aborted,
+no_feasible and infeasible. `um_per_bit` ("Signal pitch", um/bit) is a
+flat solve JSON key, a Sweep output/CSV column, and an Optimize metric
+and table column. Exit codes are listed in each command's --help epilog.
 
 Cache expectations: separate CLI invocations never share probes —
 cached: 0 on a rerun is normal. Reuse happens within one invocation, a
@@ -315,6 +334,9 @@ Traps that cost agents the most time:
     Tools > Configure config.toml > Optimize Table); unknown ids warn once
     and are ignored, check --update removes them, and [gui] never enters
     cache keys or the technology revision.
+  * Study files' old [sides] left/right form loads with one warning when
+    symmetric (identical or both shield); check --update can rewrite the
+    old form. The main config has no [sides] table.
   * check --update is the only command that writes the config (.bak kept).
 
 The complete key-by-key schema is docs/config-guide.md in the repo.""",
@@ -390,11 +412,27 @@ Solve, sweep and optimize study files
                must be plottable names (solve --json keys), not
                panel-only ones. Validate cheaply: the run prints its
                plan (routes, cache hits, estimated time) before solving.
---opt FILE     [optimize] name/jobs, [objective] weights,
+--opt FILE     [optimize] name/jobs/sigma/max_minutes, [objective]
+               weights (delay, window, energy, area, um_per_bit),
                [lock] anchored fields, [free] searched knobs — only
-               vth, family, drive, layer, width_factor, max_tran_ns may
-               be free, and max_tran_ns must appear in exactly one of
-               [lock]/[free]. Template: configs/delay-example.optimize.toml.
+               vth, family, drive, layer, width_factor, spacing_factor,
+               shielded and max_tran_ns may be free, and max_tran_ns
+               must appear in exactly one of [lock]/[free].
+               Template: configs/delay-example.optimize.toml.
+               Search restarts until exhausted; stop statuses exhausted,
+               time_limit, cancelled, aborted, no_feasible, infeasible.
+               spacing_factor = "all" uses [wire.spacing_factor];
+               shielded = "all" is [false, true]. Old tol/restarts keys
+               warn once and are ignored.
+
+[sides] in any study file is symmetric: period_ns, timing (launched or
+aligned), mode (same | opposite | static0), phase_deg, stagger.
+shielded = true is a route field, not a [sides] key: both neighbors are
+1x minimum-width grounded shields and switching settings do not apply.
+Old left/right tables: identical sides load as one setting with one
+warning; both mode = "shield" load as shielded = true with one warning;
+different sides or a one-sided shield are refused naming the difference
+and the new form.
 
 Removed in 0.10.0 and refused wherever they appear: cap_multiplier
 (use below_scale/above_scale) and sides.active (neighbors always run).

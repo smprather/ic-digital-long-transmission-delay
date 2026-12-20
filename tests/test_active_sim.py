@@ -11,7 +11,7 @@ import pytest
 
 from longhaul.model import default_route, end_spec
 from longhaul.probe import simulate
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import SideRoutes
 from longhaul.solve import solve
 
 pytestmark = pytest.mark.slow
@@ -23,9 +23,7 @@ def _route(tech, sides, length_um=1000.0, **changes):
 
 
 def _both(mode, period_ns=20.0, **aggressor):
-    return SideRoutes(period_ns=period_ns,
-                      left=Aggressor(mode, **aggressor),
-                      right=Aggressor(mode, **aggressor))
+    return SideRoutes(period_ns=period_ns, mode=mode, **aggressor)
 
 
 def test_both_edges_from_one_transient(tech):
@@ -56,7 +54,7 @@ def test_quiet_neighbors_sit_between(tech):
 
 def test_shield_on_a_route_longer_than_the_tap(tech):
     # 1000 um with the default 50 um shield tap: several ground ties.
-    result = simulate(tech, _route(tech, _both("shield")), 2)
+    result = simulate(tech, _route(tech, SideRoutes(), shielded=True), 2)
 
     assert result.infeasible is None
     assert result.delay_rise_s > 0 and result.delay_fall_s > 0
@@ -64,7 +62,7 @@ def test_shield_on_a_route_longer_than_the_tap(tech):
 
 def test_shield_on_a_route_shorter_than_the_tap(tech):
     # 30 um: no interior tap, the ends tie the shield down.
-    result = simulate(tech, _route(tech, _both("shield"), length_um=30.0), 2)
+    result = simulate(tech, _route(tech, SideRoutes(), shielded=True, length_um=30.0), 2)
 
     assert result.infeasible is None
     assert result.delay_rise_s > 0 and result.delay_fall_s > 0
@@ -149,8 +147,7 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
     # aligned neighbors stay within one transition. (At 5 mm the aligned
     # delay misses the 20 ns windows entirely, and the solve takes minutes.)
     tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, mesh=1e6))
-    sides = SideRoutes(period_ns=12.0, timing="aligned",
-                       left=Aggressor("opposite"), right=Aggressor("opposite"))
+    sides = SideRoutes(period_ns=12.0, timing="aligned", mode="opposite")
     result = solve(tech, _route(tech, sides, length_um=2000.0), 0.5, batch=2)
 
     assert result.status == "met"
@@ -194,7 +191,7 @@ def test_entered_side_settings_are_simulated(tech, tmp_path):
     fresh = dataclasses.replace(tech, cache_dir=tmp_path)
     plain = _route(fresh, SideRoutes(), length_um=1000.0)
     entered = dataclasses.replace(
-        plain, sides=SideRoutes(7.0, Aggressor("same", 30.0, 0.2)))
+        plain, sides=SideRoutes(7.0, mode="same", phase_deg=30.0, stagger=0.2))
     first = simulate(fresh, entered, 2)
     second = simulate(fresh, plain, 2)
 

@@ -2231,22 +2231,38 @@ def test_side_routes_reach_the_route(qtbot, gui_tech):
 
     w = window(qtbot, gui_tech)
     assert w.route().sides == SideRoutes()
-    combo = w.side_routes.mode_combo["left"]
+    assert w.route().shielded is False
+    combo = w.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
+    assert w.route().sides.mode == "same"
     assert w.route().sides.left.mode == "same"
+    assert w.route().sides.right.mode == "same"
+    w.side_routes.shielded_check.setChecked(True)
+    assert w.route().shielded is True
+    assert not w.side_routes.mode_combo.isEnabled()
+    assert w.side_routes.mode_combo.isVisibleTo(w.side_routes)
+    w.side_routes.shielded_check.setChecked(False)
+    assert w.route().shielded is False
+    assert w.side_routes.mode_combo.isEnabled()
     qtbot.waitUntil(lambda: w.status_text() != "")
     assert "not simulated yet" not in w.status_text()
 
 
 def test_showing_a_route_brings_its_settings(qtbot, gui_tech):
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
-    sides = SideRoutes(period_ns=10.0, right=Aggressor(mode="shield"))
+    sides = SideRoutes(period_ns=10.0, mode="same", phase_deg=30.0)
     w.show_route(dataclasses.replace(w.route(), sides=sides), 0.5)
-
     assert w.route().sides == sides.effective()
     assert w.side_routes.period_spin.value() == 10.0
+    assert w.side_routes.mode_combo.currentData() == "same"
+
+    shielded = dataclasses.replace(w.route(), shielded=True, sides=sides)
+    w.show_route(shielded, 0.5)
+    assert w.route().shielded is True
+    assert w.side_routes.shielded_check.isChecked()
+    assert not w.side_routes.mode_combo.isEnabled()
 
 
 def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
@@ -2254,10 +2270,11 @@ def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
 
     w = window(qtbot, gui_tech)
     w.length_edit.setText("4321")
-    combo = w.side_routes.mode_combo["left"]
+    combo = w.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    w.side_routes.phase_spin["left"].setValue(45.0)
+    w.side_routes.phase_spin.setValue(45.0)
     w.side_routes.period_spin.setValue(9.0)
+    w.side_routes.shielded_check.setChecked(True)
     w.sigma_slider.setValue(2.5, preserve_exact=True)
     path = tmp_path / "solve.toml"
     w.save_to(path)
@@ -2272,17 +2289,17 @@ def test_loading_keeps_entered_settings(qtbot, gui_tech, tmp_path):
     from longhaul.sides import Aggressor, SideRoutes
     from longhaul.solve_file import SolveFile, dump_solve
 
-    entered = SideRoutes(period_ns=9.0,
-                         left=Aggressor("same", 45.0, 0.0))
+    entered = SideRoutes(period_ns=9.0, mode="same", phase_deg=45.0)
     path = tmp_path / "solve.toml"
     path.write_text(dump_solve(SolveFile({"length_um": 4000.0}, entered)))
     w = window(qtbot, gui_tech)
 
     w.load_from(path)
 
-    assert w.side_settings().left == Aggressor("same", 45.0, 0.0)
+    assert w.side_settings() == entered
     assert w.side_settings().period_ns == 9.0
-    assert w.route().sides.left == Aggressor("same", 45.0, 0.0)
+    assert w.route().sides == entered.effective()
+    assert w.route().sides.left == w.route().sides.right == Aggressor("same", 45.0, 0.0)
 
 
 def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tmp_path):
@@ -2292,8 +2309,7 @@ def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tm
     path.write_text(
         "[solve]\nlength_um = 4000.0\n\n[sides]\n"
         'timing = "aligned"\nperiod_ns = 20.0\n'
-        'left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }\n'
-        'right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }\n')
+        'mode = "opposite"\nphase_deg = 0.0\nstagger = 0.0\n')
     w = window(qtbot, gui_tech)
 
     w.load_from(path)
@@ -2341,13 +2357,13 @@ def test_gui_preloads_a_solve_file(launch):
     path = launch.write("solve.toml",
                         "[solve]\nlength_um = 4321.0\n\n[sides]\n"
                         "period_ns = 9.0\n"
-                        'left = { mode = "same", phase_deg = 45.0, stagger = 0.0 }\n')
+                        'mode = "same"\nphase_deg = 45.0\nstagger = 0.0\n')
     assert launch.run("--solve", path) == 0
     assert launch.errors == []
     w = launch.windows[0]
-    assert w.route().sides.left.mode == "same"
+    assert w.route().sides.mode == "same"
     assert w.route().length_um == 4321.0
-    assert w.side_settings().left.mode == "same"
+    assert w.side_settings().mode == "same"
 
 
 def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
@@ -2370,9 +2386,10 @@ def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
     t = 0.1
     while t <= 40.1 + 1e-9:
         line = (f"{t * 1e-9:.10e} {vin(t):.10g} {vin(t - 0.3):.10g} "
-                f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g} 0 0")
+                f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g} "
+                f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g}")
         if outer:
-            line += f" {vin(t - 0.35):.10g} 0"
+            line += f" {vin(t - 0.35):.10g} {vin(t - 0.35):.10g}"
         lines.append(line)
         t += 0.25
     return "\n".join(lines) + "\n"
@@ -2381,8 +2398,7 @@ def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
 def _active_result(result, run_dir, amplitude=None, outer=False):
     from longhaul.sides import Aggressor, SideRoutes
 
-    sides = SideRoutes(period_ns=20.0, left=Aggressor("opposite"),
-                       right=Aggressor("shield"))
+    sides = SideRoutes(period_ns=20.0, mode="opposite")
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude, outer=outer))
     return dataclasses.replace(
@@ -2405,9 +2421,9 @@ def test_active_waveform_plots_victim_and_driven_neighbors(qtbot, gui_tech, tmp_
     assert not any("neighbor" in label for label in victim)
     sides = [line.get_label() for line in side_ax.get_lines()]
     for expected in ("left neighbor at A", "left neighbor at B",
+                     "right neighbor at A", "right neighbor at B",
                      "victim end of line, for reference"):
         assert expected in sides
-    assert not any("right neighbor" in label for label in sides)
     texts = [text.get_text() for text in ax.texts]
     assert "rise window" in texts and "fall window" in texts
     assert ax.get_xlim() == pytest.approx((20.1, 40.1))
@@ -2427,11 +2443,12 @@ def test_the_side_panel_names_how_far_each_neighbor_runs_ahead(qtbot, gui_tech,
     tran_ps = {"rise": active.probe.tran_rise_s[-1] * 1e12,
                "fall": active.probe.tran_fall_s[-1] * 1e12}
     for edge in ("rise", "fall"):
-        assert (f"{edge} window: left trails by 100 ps, "
+        assert (f"{edge} window: left trails by 100 ps, right trails by 100 ps, "
                 f"victim tran {tran_ps[edge]:.0f} ps") in title
     marks = {line.get_gid(): line.get_xdata()[0] for line in w.side_axes.get_lines()
              if str(line.get_gid()).startswith("lead:")}
     assert marks["lead:left:rise"] - marks["lead:victim:rise"] == pytest.approx(0.1)
+    assert marks["lead:right:rise"] - marks["lead:victim:rise"] == pytest.approx(0.1)
     assert marks["lead:left:fall"] == pytest.approx(36.0)
 
 
@@ -2442,11 +2459,10 @@ def test_the_side_panel_draws_the_outer_route(qtbot, gui_tech, tmp_path, result)
     w._draw_waveform(active, gui_tech)
 
     lines = {line.get_gid(): line for line in w.side_axes.get_lines()}
-    assert "trace:lx:B" in lines
+    assert "trace:lx:B" in lines and "trace:rx:B" in lines
     assert lines["trace:lx:B"].get_label() == "outer left route at B"
     assert lines["trace:lx:B"].get_linestyle() == "-."
-    assert not any("outer right" in line.get_label()
-                   for line in w.side_axes.get_lines())
+    assert lines["trace:rx:B"].get_label() == "outer right route at B"
 
 
 def test_the_side_panel_names_the_outer_lead(qtbot, gui_tech, tmp_path, result):
@@ -2461,7 +2477,8 @@ def test_the_side_panel_names_the_outer_lead(qtbot, gui_tech, tmp_path, result):
     tran_ps = {"rise": active.probe.tran_rise_s[-1] * 1e12,
                "fall": active.probe.tran_fall_s[-1] * 1e12}
     for edge in ("rise", "fall"):
-        assert (f"{edge} window: left trails by 100 ps, outer left trails by 50 ps, "
+        assert (f"{edge} window: left trails by 100 ps, right trails by 100 ps, "
+                f"outer left trails by 50 ps, outer right trails by 50 ps, "
                 f"victim tran {tran_ps[edge]:.0f} ps") in title
 
 
@@ -2533,19 +2550,20 @@ def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
 
 def test_inline_settings_reach_the_route(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    combo = w.side_routes.mode_combo["left"]
+    combo = w.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
-    assert w.route().sides.left.mode == "same"
+    assert w.route().sides.mode == "same"
+    assert w.route().sides.right.mode == "same"
 
 
 def test_showing_a_route_replaces_the_entered_settings(qtbot, gui_tech):
     from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
-    combo = w.side_routes.mode_combo["left"]
+    combo = w.side_routes.mode_combo
     combo.setCurrentIndex(combo.findData("same"))
     w.show_route(dataclasses.replace(w.route(), sides=SideRoutes()), 0.5)
-    assert w.side_routes.settings().left.mode == "opposite"
+    assert w.side_routes.settings().mode == "opposite"
 
 
 def test_plan_view_shows_a_route_error(qtbot, gui_tech):

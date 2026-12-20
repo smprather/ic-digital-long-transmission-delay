@@ -49,11 +49,11 @@ def test_the_active_key_is_refused_in_a_sweep_file():
 
 
 def test_sides_round_trip_through_the_dump():
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     spec = parse_sweep(tomllib.loads(EXAMPLE))
-    active = replace(spec, sides=SideRoutes(period_ns=5.0,
-                                            left=Aggressor("same", 30.0, 0.1)))
+    active = replace(spec, sides=SideRoutes(period_ns=5.0, mode="same",
+                                            phase_deg=30.0, stagger=0.1))
     text = dump_sweep(active)
     assert "[sides]" in text
     assert parse_sweep(tomllib.loads(text)).sides == active.sides
@@ -62,9 +62,9 @@ def test_sides_round_trip_through_the_dump():
 
 
 def test_inactive_study_keeps_the_settings_in_its_file():
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
-    entered = SideRoutes(7.0, Aggressor("same", 30.0, 0.2))
+    entered = SideRoutes(7.0, mode="same", phase_deg=30.0, stagger=0.2)
     spec = replace(parse_sweep(tomllib.loads(EXAMPLE)), sides=entered)
     again = parse_sweep(tomllib.loads(dump_sweep(spec)))
     assert again.sides == entered  # as entered, not collapsed to the default
@@ -202,3 +202,74 @@ def test_a_step_axis_round_trips_through_a_sweep_file():
     assert spec.x.step == 100.0 and spec.x.count is None
     again = parse_sweep(tomllib.loads(dump_sweep(spec)))
     assert again.x == spec.x
+
+
+def test_shielded_and_spacing_factor_are_sweepable():
+    from longhaul.sweep_spec import CATEGORICAL, NUMERIC
+
+    assert "shielded" in CATEGORICAL and "spacing_factor" in NUMERIC
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "shielded", "values": [False, True]},
+        "group_by": [{"param": "spacing_factor", "values": [1.0, 2.0]}],
+    }})
+    assert spec.x.values == (False, True)
+    assert spec.group_by[0].values == (1.0, 2.0)
+    again = parse_sweep(tomllib.loads(dump_sweep(spec)))
+    assert again.x == spec.x and again.group_by == spec.group_by
+    with pytest.raises(PlanError, match=r"sweep\.x\.values.*shielded"):
+        parse_sweep({"sweep": {"x": {"param": "shielded", "values": ["yes"]}}})
+    assert value_from_text("shielded", "true", "fixed.shielded") is True
+    assert value_from_text("shielded", "false", "fixed.shielded") is False
+
+
+def test_sweep_fixed_accepts_shielded():
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "drive", "values": [1, 2]},
+        "fixed": {"shielded": True},
+    }})
+    assert spec.fixed == {"shielded": True}
+
+
+def test_sweep_old_sides_identical_warns_once_and_dumps_symmetric(caplog):
+    import logging
+
+    text = EXAMPLE + ('\n[sides]\nperiod_ns = 5.0\n'
+                      'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+                      'right = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n')
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        spec = parse_sweep(tomllib.loads(text))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "one symmetric setting" in warnings[0]
+    assert spec.sides.mode == "same" and spec.sides.phase_deg == 30.0
+    dumped = dump_sweep(spec)
+    assert "left = " not in dumped and 'mode = "same"' in dumped
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        parse_sweep(tomllib.loads(dumped))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_sweep_old_sides_both_shield_sets_fixed_shielded_true(caplog):
+    import logging
+
+    doc = {"sweep": {"x": {"param": "drive", "values": [1, 2]}},
+           "sides": {"left": {"mode": "shield"}, "right": {"mode": "shield"}}}
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        spec = parse_sweep(doc)
+    assert spec.fixed["shielded"] is True
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "shielded = true" in warnings[0]
+    doc_bad = {"sweep": {"x": {"param": "drive", "values": [1, 2]},
+                         "fixed": {"shielded": False}},
+               "sides": {"left": {"mode": "shield"}, "right": {"mode": "shield"}}}
+    with pytest.raises(PlanError, match="conflicts with old \\[sides\\]"):
+        parse_sweep(doc_bad)
+
+
+def test_sweep_old_sides_different_and_one_sided_shield_fail():
+    with pytest.raises(PlanError, match="old left and right neighbors differ"):
+        parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}},
+                     "sides": {"left": {"mode": "same"}, "right": {"mode": "opposite"}}})
+    with pytest.raises(PlanError, match="one-sided shield"):
+        parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}},
+                     "sides": {"left": {"mode": "shield"}, "right": {"mode": "same"}}})

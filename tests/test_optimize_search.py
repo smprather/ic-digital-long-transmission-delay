@@ -1,4 +1,5 @@
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -110,7 +111,7 @@ def test_pattern_search_finds_the_known_optimum(pdk, tmp_path):
     best = found.best
     assert (best.route.layer, best.route.drive, best.route.width_factor) == (
         "Metal3", 2, 2.0)
-    assert found.stopped == "converged"
+    assert found.stopped == "exhausted"
     assert found.simulated >= 20
 
 
@@ -131,11 +132,12 @@ def test_a_search_with_every_knob_free_converges_on_its_own(pdk, tmp_path):
     p = problem(locked=locked, free={
         "vth": ["std"], "family": ["buf"], "drive": [1, 2],
         "layer": ["Metal2", "Metal3"], "width_factor": (1.0, 1.5),
+        "spacing_factor": (1.0,), "shielded": (False,),
         "max_tran_ns": (0.4, 0.5)})
     assert set(p.free_knobs) == set(KNOBS)
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p, solve_fn=landscape(tech))
-    assert found.stopped == "converged"
+    assert found.stopped == "exhausted"
     assert found.best is not None and found.simulated > 0
 
 
@@ -265,9 +267,10 @@ def test_search_probes_an_alternate_width_after_infeasible_reference(pdk, tmp_pa
     assert {r.route.width_factor for r in found.rows} == {1.0, 2.0}
 
 
-def test_reported_best_can_improve_by_less_than_move_tolerance(pdk, tmp_path):
+def test_removed_tolerance_does_not_stop_a_5_percent_improvement(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    p = problem(free={"width_factor": KnobRange(1.0, 2.0, 0.5)}, tol=0.10)
+    p = problem(free={"width_factor": KnobRange(1.0, 2.0, 0.5)})
+    assert not hasattr(p, "tol") and not hasattr(p, "restarts")
     delays = {1.0: 1.0e-9, 1.5: 0.95e-9, 2.0: 0.94e-9}
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
@@ -275,9 +278,9 @@ def test_reported_best_can_improve_by_less_than_move_tolerance(pdk, tmp_path):
 
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p, solve_fn=fake)
-    # 5% better than the incumbent: too little to be a move at tol=0.10, but it is
-    # still the best design that was evaluated, so it is the one reported.
-    assert found.best.route.width_factor == 1.5
+    # A 5% improvement keeps descending; the search exhausts the whole grid.
+    assert found.best.route.width_factor == 2.0
+    assert found.stopped == "exhausted"
 
 
 def test_a_concrete_plane_keeps_only_the_layers_it_can_serve(pdk, tmp_path):
@@ -545,7 +548,7 @@ def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     locked = {k: v for k, v in problem().locked.items() if k != "max_tran_ns"}
     p = problem(locked=locked, free={"max_tran_ns": (0.2, 0.4, 0.6, 0.8)},
-                max_tran_ns=0.8, seed_max=2, restarts=2)
+                max_tran_ns=0.8, seed_max=2)
     delays = {0.2: 1.0e-9, 0.4: 1.2e-9, 0.6: 0.9e-9, 0.8: 1.5e-9}
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
@@ -694,6 +697,9 @@ def test_expansion_can_continue_a_free_transition_limit_move(pdk, tmp_path):
         def improves(self, candidate, incumbent):
             return candidate.delay_worst_s < incumbent.delay_worst_s
 
+        def stop_requested(self):
+            return False
+
     def row(limit):
         return CandidateRow(route=base, status="met", max_tran_ns=limit,
                             delay_worst_s=delays[limit], delay_late_s=delays[limit],
@@ -838,10 +844,12 @@ def test_a_cached_alternative_can_win(pdk, tmp_path, monkeypatch):
         found = search(schedule, p)
     assert found.best is not None and found.best.route.width_factor == 2.0
     assert found.best.delay_worst_s == pytest.approx(80e-12, rel=1e-9, abs=0.0)
-    assert found.stopped == "converged"
-    # Width 2 was pre-simulated: the search serves it from cache without a launch.
+    assert found.stopped == "exhausted"
+    # Width 2's N=1 probe was pre-simulated, so every wide row serves it from
+    # cache. A wave that gives the route two slots may also start a speculative
+    # N=64 probe before the cached N=1 answers; whether it launches is a race.
     wide_rows = [r for r in found.rows if r.route.width_factor == 2.0]
-    assert wide_rows and all(r.cached >= 1 and r.simulated == 0 for r in wide_rows)
+    assert wide_rows and all(r.cached >= 1 and r.simulated <= 1 for r in wide_rows)
 
 
 # --- Task 8: the run's counts are the probes it admitted ----------------------
@@ -907,7 +915,7 @@ def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
     assert len(calls) == ledger.launched
     assert found.simulated == ledger.launched
     assert found.simulated + found.cached == ledger.launched + ledger.hits
-    assert found.stopped == "converged"
+    assert found.stopped == "exhausted"
     assert all(r.status == "met" for r in found.rows)
     assert found.best is not None
 
@@ -924,7 +932,7 @@ def test_a_run_keeps_every_candidate_it_finished(pdk, tmp_path, monkeypatch):
     assert found.simulated == ledger.launched
     finished = [r for r in found.rows if r.status == "met"]
     assert finished and found.best is not None
-    assert found.stopped == "converged"
+    assert found.stopped == "exhausted"
 
 
 
@@ -1094,9 +1102,9 @@ def test_the_log_ends_with_why_the_search_stopped_and_what_it_rejected(pdk, tmp_
         log.removeHandler(handler)
         log.setLevel(level)
     rejected = sum(1 for row in found.rows if not row.feasible)
-    assert rejected and found.stopped == "converged"
+    assert rejected and found.stopped == "exhausted"
     assert messages[-1] == (
-        f"search done: converged after {found.waves} waves, {len(found.rows)} candidates"
+        f"search done: exhausted after {found.waves} waves, {len(found.rows)} candidates"
         f" ({len(found.rows) - rejected} met, {rejected} rejected),"
         f" {found.simulated} new probes, {found.cached} cached")
 
@@ -1224,3 +1232,91 @@ def test_reference_normalisers_land_before_the_seed_wave_barrier(pdk, tmp_path):
         found = search(schedule, p, solve_fn=fake, refs=refs, on_row=on_row)
     assert seen["refs"].get("delay") == 2e-9
     assert found.refs == {"delay": 2e-9, "energy": 4e-12}
+
+
+# --- spread/shielded search, time limit and um_per_bit charging ----------------
+
+
+def _geometric_result(tech_, route, limit, delay):
+    from longhaul.model import track_geometry
+
+    return replace(result(route, limit, delay),
+                   geometry=track_geometry(tech_.stack, route))
+
+
+def test_spacing_and_shielded_free_exhausts_the_domain(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"spacing_factor": (1.0, 2.0), "shielded": (False, True)})
+    seen = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        seen.append((route.spacing_factor, route.shielded))
+        return _geometric_result(tech_, route, limit, 1e-9)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    assert found.stopped == "exhausted"
+    assert set(seen) == {(1.0, False), (1.0, True), (2.0, False), (2.0, True)}
+    assert len(found.rows) == 4
+    assert all(row.um_per_bit is not None for row in found.rows)
+    shielded = next(row for row in found.rows
+                    if row.route.shielded and row.route.spacing_factor == 2.0)
+    assert shielded.track_pitch_um is not None
+    assert shielded.um_per_bit == pytest.approx(2 * shielded.track_pitch_um * 2)
+
+
+def test_max_minutes_with_a_fake_clock_ends_time_limit_and_drops_in_flight(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"shielded": (False, True)}, max_minutes=1.0)
+    clock = [0.0]
+    other_started = threading.Event()
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.shielded:
+            other_started.set()
+            deadline = time.monotonic() + 5
+            while not (cancel is not None and cancel.cancelled):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.002)
+            raise Cancelled("cancelled")
+        assert other_started.wait(5), "the other candidate never started"
+        clock[0] = 120.0  # jump past the 60 s deadline
+        return _geometric_result(tech_, route, limit, 1e-9)
+
+    observed = []
+    start = time.monotonic()
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake, clock=lambda: clock[0],
+                       on_row=observed.append)
+    assert time.monotonic() - start < 5
+    assert found.stopped == "time_limit"
+    assert [row.status for row in found.rows] == ["met"]
+    assert [row.status for row in observed] == ["met"]
+    assert found.best is not None
+
+
+def test_um_per_bit_is_charged_in_the_objective(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    delays = {"Metal1": 2e-9, "Metal4": 1.5e-9, "TopMetal1": 1e-9}
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        return _geometric_result(tech_, route, limit, delays[route.layer])
+
+    delay_only = problem(free={"layer": ("Metal1", "TopMetal1")},
+                         weights={"delay": 1.0, "energy": 0.0, "area": 0.0})
+    with Schedule(tech, jobs=2) as schedule:
+        fast = search(schedule, delay_only, solve_fn=fake)
+    assert fast.stopped == "exhausted"
+    assert fast.best is not None
+    assert fast.best.route.layer == "TopMetal1"
+
+    weighted = problem(free={"layer": ("Metal1", "TopMetal1")},
+                       weights={"delay": 1.0, "energy": 0.0, "area": 0.0,
+                                "um_per_bit": 1.0})
+    with Schedule(tech, jobs=2) as schedule:
+        dense = search(schedule, weighted, solve_fn=fake)
+    assert dense.stopped == "exhausted"
+    assert dense.best is not None
+    assert dense.best.route.layer == "Metal1"
+    assert dense.refs["um_per_bit"] > 0

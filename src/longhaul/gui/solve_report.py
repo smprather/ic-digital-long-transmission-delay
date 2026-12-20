@@ -27,6 +27,7 @@ from longhaul.gui.netlist_window import STOP_TIME_NOTE
 from longhaul.gui.route_diagram import RouteDiagramData, render_schematic_svg
 from longhaul.gui.solve_waveform import render_waveform_svg
 from longhaul.model import applied_vdd, end_spec, track_geometry, wire_geometry
+from longhaul.sides import Aggressor
 from longhaul.probe import ProbeDecks, probe_decks
 from longhaul.solve import SolveResult
 from longhaul.tech import Tech
@@ -41,6 +42,7 @@ _SUMMARY_METRICS = (
     ("Stages", "n_stages"),
     ("Energy / cycle", "energy_cycle_j"),
     ("Area", "area_um2"),
+    ("Signal pitch", "um_per_bit"),
 )
 
 _STATUS_LABELS = {
@@ -294,6 +296,14 @@ def _input_groups(
         ))
         skip_note = (f", {geom.skipped} track(s) skipped" if geom.skipped else "")
         wire_rows.append(("Track pitch", f"{geom.pitch_um:.4g} µm{skip_note}", None))
+        if geom.um_per_bit is not None:
+            wire_rows.append((
+                "Signal pitch", f"{geom.um_per_bit:.4g} µm/bit",
+                ("Shielded: 2 × k × pitch (shield shared by two bits)"
+                 if route.shielded else "k × pitch (one victim per bit)")))
+        wire_rows.append((
+            "Shielded", "yes (minimum-width ground shield on both sides)"
+            if route.shielded else "no", None))
     elif spacing_um is not None:
         wire_rows.append((
             "Spacing",
@@ -322,17 +332,22 @@ def _input_groups(
             None,
         ))
 
-    # 3. Same-Layer Side Routes
+    # 3. Same-Layer Side Routes (symmetric: both sides are the same)
     sides = route.sides
-    left_val, left_det = _fmt_neighbor(sides.left, stage_um)
-    right_val, right_det = _fmt_neighbor(sides.right, stage_um)
-    outer_sides = [s for s, a in (("left", sides.left), ("right", sides.right))
-                   if a.mode in ("same", "opposite")]
+    aggressor = Aggressor("shield") if route.shielded else sides.aggressor
+    neighbor_val, neighbor_det = _fmt_neighbor(aggressor, stage_um)
+    outer_sides = (["left", "right"]
+                   if not route.shielded and aggressor.mode in ("same", "opposite")
+                   else [])
     side_rows: list[tuple[str, str, str | None]] = [
-        ("Timing mode", sides.timing, "launched = driven at stage 1 input; aligned = phase aligned at victim"),
+        ("Shielded", "yes" if route.shielded else "no",
+         "Both neighbors are minimum-width grounded shield wires"),
+        ("Timing mode",
+         "n/a (shielded)" if route.shielded else sides.timing,
+         "launched = driven at stage 1 input; aligned = phase aligned at victim"),
         ("Cycle period", f"{sides.period_ns:g} ns", None),
-        ("Left neighbor", left_val, left_det),
-        ("Right neighbor", right_val, right_det),
+        ("Left neighbor", neighbor_val, neighbor_det),
+        ("Right neighbor", neighbor_val, neighbor_det),
         ("Outer aggressors", ", ".join(outer_sides) if outer_sides else "None",
          "Secondary outer routes simulated beyond switching neighbors"),
         ("Shield tap pitch", f"{cfg.shield_tap_um:g} µm",

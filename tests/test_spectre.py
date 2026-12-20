@@ -479,12 +479,10 @@ def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, 
 def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatch):
     from longhaul.deck import build_deck
     from longhaul.ngspice import run_with_retry as ng_run_with_retry
-    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sides import SideRoutes
 
     cfg = pdk.cfg
-    sides = SideRoutes(period_ns=20.0,
-                       left=Aggressor("opposite", stagger=0.25),
-                       right=Aggressor("shield"))
+    sides = SideRoutes(period_ns=20.0, mode="opposite", stagger=0.25)
     r = route(pdk, length_um=2000.0, family="buf", drive=4, supply_pin_ohms=10.0,
               sides=sides)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)

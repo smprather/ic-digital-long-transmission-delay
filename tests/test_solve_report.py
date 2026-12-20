@@ -30,8 +30,9 @@ from longhaul.gui.solve_report import (
 )
 from longhaul.model import end_spec, route_facts, track_geometry
 from longhaul.probe import ProbeDecks, ProbeResult, probe_decks
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import SideRoutes
 from longhaul.solve import SolveResult
+from longhaul.tech import Tech
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -75,10 +76,10 @@ def _write_cycle_wave(run_dir: Path, period_ns: float, vdd: float) -> Path:
             l_a = _ramp(t, fall_start + 0.08 * period_s, fall_start + 0.14 * period_s, 0.0, vdd)
             l_b = _ramp(t, fall_start + 0.19 * period_s, fall_start + 0.27 * period_s, 0.0, vdd)
             lx_b = _ramp(t, fall_start + 0.24 * period_s, fall_start + 0.32 * period_s, vdd, 0.0)
-        # Right neighbor is a grounded shield -> 0 V.
-        r_a = 0.0
-        r_b = 0.0
-        rx_b = 0.0
+        # Both sides carry the same symmetric neighbor waveform.
+        r_a = l_a
+        r_b = l_b
+        rx_b = lx_b
         lines.append(
             f"{t:.9e} {v_a:.6f} {v_b:.6f} {l_a:.6f} {l_b:.6f} "
             f"{r_a:.6f} {r_b:.6f} {lx_b:.6f} {rx_b:.6f}"
@@ -96,14 +97,12 @@ def _rich_met_solve(
     n_stages: int = 4,
     max_tran_ns: float = 0.5,
     sigma: float = 3.0,
-) -> tuple[object, SolveResult, ProbeDecks]:
+) -> tuple[Tech, SolveResult, ProbeDecks]:
     """Build a realistic met SolveResult with wave data, facts, IR drop, variation, and decks."""
     tech = fake_tech(pdk, tmp_path / "cache")
     sides = SideRoutes(
-        left=Aggressor("opposite", phase_deg=15.0, stagger=0.5),
-        right=Aggressor("shield"),
-        timing="launched",
-        period_ns=20.0,
+        mode="opposite", phase_deg=15.0, stagger=0.5,
+        timing="launched", period_ns=20.0,
     )
     route = make_route(
         pdk,
@@ -254,8 +253,8 @@ def test_met_solve_report_sections_inputs_results_svgs_and_netlist(qapp, pdk, tm
         assert f'<th colspan="2">{group_title}</th>' in inputs_html, group_title
     assert result.route.layer in inputs_html
     assert "4000 µm" in inputs_html or "4 mm" in inputs_html
-    assert "opposite, phase 15°, stagger 0.5 (+500 µm)" in inputs_html
-    assert "shield" in inputs_html
+    assert inputs_html.count("opposite, phase 15°, stagger 0.5 (+500 µm)") == 2
+    assert "Signal pitch" in inputs_html and "µm/bit" in inputs_html
     assert "launched" in inputs_html
     assert "20 ns" in inputs_html
     assert "+5 %" in inputs_html
@@ -794,3 +793,27 @@ def test_export_schematic_dialog_open_after_and_clickable_status(
         assert open_check.isChecked() is False
     finally:
         dialog.deleteLater()
+
+
+def test_shielded_solve_report_shows_both_sides_the_same_and_signal_pitch(qapp, pdk, tmp_path):
+    tech, result, _built = _rich_met_solve(pdk, tmp_path)
+    route = replace(result.route, shielded=True)
+    result = replace(result, route=route, geometry=track_geometry(tech.stack, route))
+    doc = build_solve_report_html(
+        tech, result, selected_stage=2, theme_mode="dark", include_netlist=False,
+    )
+    inputs_html = _extract_section(doc, "inputs")
+    # Both neighbor rows carry the same shield text; no switching settings apply.
+    assert inputs_html.count(">Left neighbor</td>") == 1
+    assert inputs_html.count(">Right neighbor</td>") == 1
+    shield_rows = re.findall(r"<td class=\"k\">(Left|Right) neighbor</td><td[^>]*>(.*?)<",
+                             inputs_html)
+    assert len(shield_rows) == 2
+    assert shield_rows[0][1] == shield_rows[1][1]
+    # Shielded text includes shield mode and grounded-shield detail on both sides.
+    assert inputs_html.count("Grounded shield wire with periodic taps") == 2
+    assert "Signal pitch" in inputs_html and "µm/bit" in inputs_html
+    assert "20 ns" in inputs_html
+    # The schematic shows shield wires on both neighbor lanes.
+    schem_html = _extract_section(doc, "schematic")
+    assert schem_html.count("grounded shield") >= 2

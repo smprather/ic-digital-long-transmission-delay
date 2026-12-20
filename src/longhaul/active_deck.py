@@ -204,7 +204,7 @@ def _active_node_rows(cfg: Config, route: RouteInputs, wire: WireModel, end: End
     aligned = []
     if sides.timing == "aligned":
         for side in ("l", "r"):
-            aggressor = sides.left if side == "l" else sides.right
+            aggressor = sides.aggressor
             if aggressor.mode in ("same", "opposite"):
                 aligned.append(f"{side}a<k>")
     if aligned:
@@ -214,7 +214,7 @@ def _active_node_rows(cfg: Config, route: RouteInputs, wire: WireModel, end: End
                      "stage k cell power and ground pins, behind the supply resistors"))
     launched_pre = [f"{side}pre" for side in ("l", "r")
                     if predriver and side in driven and sides.timing != "aligned"
-                    and (sides.left if side == "l" else sides.right).mode in ("same", "opposite")]
+                    and sides.aggressor.mode in ("same", "opposite")]
     if launched_pre:
         rows.append((" ".join(launched_pre),
                      "launched side pre-driver inputs (ideal ramps)"))
@@ -277,19 +277,21 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
     sides = route.sides
-    if sides.timing == "aligned":
+    shielded = route.shielded
+    if not shielded and sides.timing == "aligned" and sides.mode in ("same", "opposite"):
         # Validation refuses these too; a direct call must not build a deck
         # whose copies read stage inputs its repeaters do not sit on.
-        for side, aggressor in (("left", sides.left), ("right", sides.right)):
-            if aggressor.mode in ("same", "opposite"):
-                if aggressor.phase_deg != 0.0:
-                    raise ValueError(
-                        f"sides.{side}.phase_deg: must be 0 when sides.timing "
-                        f"is aligned, got {aggressor.phase_deg!r}")
-                if aggressor.stagger != 0.0:
-                    raise ValueError(
-                        f"sides.{side}.stagger: must be 0 when sides.timing "
-                        f"is aligned, got {aggressor.stagger!r}")
+        if sides.phase_deg != 0.0:
+            raise ValueError(
+                f"sides.phase_deg: must be 0 when sides.timing "
+                f"is aligned, got {sides.phase_deg!r}")
+        if sides.stagger != 0.0:
+            raise ValueError(
+                f"sides.stagger: must be 0 when sides.timing "
+                f"is aligned, got {sides.stagger!r}")
+
+    def side_aggressor(side: str) -> Aggressor:
+        return Aggressor("shield") if shielded else sides.aggressor
     timing = CycleTiming(QUIET_S, sides.period_ns * 1e-9)
     cell = catalog.get(route.vth, route.family, route.drive)
     resolved_end = end if end is not None else end_spec(cfg, catalog, route)
@@ -330,12 +332,11 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
 
     length = route.length_um
     stage_um = length / n_stages
-    driven = {side: sides.left if side == "l" else sides.right
-              for side in ("l", "r")}
+    driven = {side: side_aggressor(side) for side in ("l", "r")}
     driven = {s: a for s, a in driven.items() if a.mode != "shield"}
     tap_um = cfg.shield_tap_um
     taps = ([i * tap_um for i in range(int(length // tap_um) + 1)] + [length]
-            if any(a.mode == "shield" for a in (sides.left, sides.right)) else [])
+            if shielded else [])
     mesh = mesh_rule(cfg, route, wire, n_stages, coarse_tran_s=coarse_tran_s)
     max_piece_um = mesh.max_piece_um
     positions = mesh_positions(length, stage_um,
@@ -359,8 +360,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     for side in outer_sides:
         repeater_at[f"{side}xw"] = set(victim_repeaters)
     tap_at: dict[str, set[int]] = {}
-    for side, aggressor in (("l", sides.left), ("r", sides.right)):
-        if aggressor.mode == "shield":
+    for side in ("l", "r"):
+        if side_aggressor(side).mode == "shield":
             tap_at[f"{side}w"] = {index_of[grid(t)] for t in taps}
 
     def start_node(prefix: str, j: int) -> str:
@@ -401,7 +402,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         elements.append("VIN in 0 " + _pwl_text(_square_wave_points(
             timing.t0_s, timing.period_s, 0.0, False, ramp_rise, ramp_fall, vdd)))
     for side in ("l", "r"):
-        aggressor = sides.left if side == "l" else sides.right
+        aggressor = side_aggressor(side)
         prefix = f"{side}w"
         side_name = "Left" if side == "l" else "Right"
         if aggressor.mode == "shield":
@@ -645,7 +646,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         outer_in = outer_end = "in"
         aligned_outer = sides.timing == "aligned"
         side_name = "Left" if side == "l" else "Right"
-        outer_aggressor = sides.left if side == "l" else sides.right
+        outer_aggressor = side_aggressor(side)
         if aligned_outer:
             text = (f"Outer route {side_name} ({outer_aggressor.mode}, aligned): a copy "
                     f"of the victim chain on vddn, each cell input {side}xa<k> an E "
@@ -813,8 +814,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         else "timing aligned (each neighbor repeater copies the victim stage input "
              "through an E source)")
     sides_texts = [
-        (f"left: {_side_header_text(cfg, sides.left)}; "
-         f"right: {_side_header_text(cfg, sides.right)}"),
+        (f"left: {_side_header_text(cfg, side_aggressor('l'))}; "
+         f"right: {_side_header_text(cfg, side_aggressor('r'))}"),
         timing_text,
     ]
     if mesh.kind == "auto":
@@ -872,8 +873,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         step_ps=step,
         tstop_s=timing.tstop_s, measures=tuple(measures),
         waveform=(Signal("v", "in"), Signal("v", target),
-                  source_signal("l", sides.left), far_signal("l", sides.left),
-                  source_signal("r", sides.right), far_signal("r", sides.right),
+                  source_signal("l", side_aggressor("l")),
+                  far_signal("l", side_aggressor("l")),
+                  source_signal("r", side_aggressor("r")),
+                  far_signal("r", side_aggressor("r")),
                   outer_far_signal("l"), outer_far_signal("r")),
         edge=CYCLE, n_stages=n_stages, names=names, derate=th.slew_derate,
         end=resolved_end, optional=tuple(optional_names),

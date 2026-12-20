@@ -229,7 +229,7 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
         parts: list[str] = []
         for side, column, colour in (("left", 4, style.series[1]),
                                      ("right", 6, style.series[2])):
-            if getattr(result.route.sides, side).mode == "shield":
+            if result.route.shielded or result.route.sides.mode == "shield":
                 continue
             t_far = crossing[column]
             if t_victim is None or t_far is None:
@@ -243,7 +243,7 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
                                      ("right", 8, style.series[2])):
             if len(columns) <= column:
                 continue
-            if getattr(result.route.sides, side).mode not in ("same", "opposite"):
+            if result.route.shielded or result.route.sides.mode not in ("same", "opposite"):
                 continue
             t_outer = crossing[column]
             if t_victim is None or t_outer is None:
@@ -329,7 +329,7 @@ def draw_solve_waveform(
     for side, source, far, colour in (
             ("left", columns[3], columns[4], style.series[1]),
             ("right", columns[5], columns[6], style.series[2])):
-        if getattr(result.route.sides, side).mode == "shield":
+        if result.route.shielded or result.route.sides.mode == "shield":
             continue
         side_ax.plot(times, source, color=colour, linestyle="--", linewidth=1.0,
                      label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
@@ -339,7 +339,7 @@ def draw_solve_waveform(
                                  ("right", 8, style.series[2])):
         if len(columns) <= column:
             continue
-        if getattr(result.route.sides, side).mode not in ("same", "opposite"):
+        if result.route.shielded or result.route.sides.mode not in ("same", "opposite"):
             continue
         letter = side[0]
         side_ax.plot(times, columns[column], color=colour, linestyle="-.",

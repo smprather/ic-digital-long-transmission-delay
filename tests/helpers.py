@@ -150,10 +150,12 @@ class FakeWireRCBackend(MagicWireRCBackend):
         pass
 
     def _cap_per_um(self, cfg, layer, width_um, spacing_um, below_layer, above_layer,
-                    below_density=1.0, above_density=1.0, stack=None, cancel=None):
+                    below_density=1.0, above_density=1.0, stack=None, cancel=None,
+                    neighbor_width_um=None):
         return self.cap_fn(CapGeometry(
             layer, width_um, spacing_um, below_layer, above_layer, cfg.rc_corner,
-            below_density=below_density, above_density=above_density))
+            below_density=below_density, above_density=above_density,
+            neighbor_width_um=neighbor_width_um))
 
 
 class SiteWireRCBackend(WireRCBackend):
@@ -174,7 +176,7 @@ class SiteWireRCBackend(WireRCBackend):
 
     def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer, above_layer,
                   below_density=1.0, above_density=1.0,
-                  rules=None, stack=None, cancel=None):
+                  rules=None, stack=None, cancel=None, neighbor_width_um=None):
         return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
 
 

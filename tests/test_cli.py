@@ -247,8 +247,9 @@ sigma = 2.5
 
 [sides]
 period_ns = 5.0
-left = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
-right = { mode = "shield", phase_deg = 0.0, stagger = 0.0 }
+mode = "same"
+phase_deg = 0.0
+stagger = 0.0
 '''
 
 
@@ -338,7 +339,7 @@ def test_summary_prints_the_geometry_for_met_and_cannot_meet(result, pdk, capsys
 
     geometry = track_geometry(pdk.stack, result.route)
     block = ("geometry:\n  Requested min space: 0.210 um\n  Actual space: 0.280 um\n"
-             "  Track pitch: 0.480 um\n")
+             "  Signal pitch: 0.480 um/bit\n  Track pitch: 0.480 um\n")
     _print_summary(replace(result, geometry=geometry))
     assert block in capsys.readouterr().out
     unmet = replace(result, geometry=geometry, status="cannot_meet", probe=None,
@@ -1184,3 +1185,65 @@ def test_check_reports_simulator_args_and_deck_lines(pdk, tmp_path, monkeypatch,
     assert "simulator args: +aps +mt=2" in out
     assert "deck lines: 2 line(s)" in out
     assert "deck timeout: 0 min (spice.deck_timeout_min; 0 = no limit)" in out
+
+
+def test_cancel_on_signals_prints_once_and_a_second_signal_quits_now(capsys):
+    import signal
+
+    from longhaul.cli import _QuitNow, cancel_on_signals
+    from longhaul.ngspice import CancelToken
+
+    token = CancelToken()
+    with pytest.raises(_QuitNow), cancel_on_signals(token, (signal.SIGINT,)):
+        signal.raise_signal(signal.SIGINT)
+        assert token.cancelled
+        assert "cancelling (Ctrl-C again to quit now)" in capsys.readouterr().err
+        signal.raise_signal(signal.SIGINT)
+
+
+def test_check_reports_and_updates_old_sides_in_study_files(pdk, tmp_path, monkeypatch, capsys):
+    from longhaul.optimize_spec import load_problem
+    from longhaul.solve_file import load_solve
+    from longhaul.sweep_spec import load_sweep
+
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr("longhaul.cli._load", lambda *a, **k: tech)
+    solve = tmp_path / "solve.toml"
+    solve.write_text("[solve]\nlength_um = 1000.0\n\n[sides]\nperiod_ns = 5.0\n"
+                     'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+                     'right = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n')
+    assert main(["check", "--config", str(CONFIG), "--solve", str(solve)]) == 0
+    assert "old [sides] left/right form" in capsys.readouterr().err
+    assert "left = " in solve.read_text()
+    assert main(["check", "--config", str(CONFIG), "--solve", str(solve), "--update"]) == 0
+    assert "rewrote old [sides]" in capsys.readouterr().err
+    text = solve.read_text()
+    assert "left = " not in text and 'mode = "same"' in text
+    assert load_solve(solve).sides.mode == "same"
+
+    opt = tmp_path / "opt.toml"
+    opt.write_text("[optimize]\nname = 'x'\n[objective]\ndelay = 1.0\n"
+                   "[lock]\nmax_tran_ns = 0.5\n\n[sides]\nperiod_ns = 5.0\n"
+                   'left = { mode = "shield" }\nright = { mode = "shield" }\n')
+    assert main(["check", "--config", str(CONFIG), "--opt", str(opt)]) == 0
+    assert "old [sides] left/right form" in capsys.readouterr().err
+    assert main(["check", "--config", str(CONFIG), "--opt", str(opt), "--update"]) == 0
+    capsys.readouterr()
+    problem = load_problem(opt)
+    assert problem.locked["shielded"] is True
+    assert "left = " not in opt.read_text()
+
+    sweep = tmp_path / "sweep.toml"
+    sweep.write_text("[sweep]\nx = { param = 'drive', values = [1, 2] }\n"
+                     "[sweep.fixed]\nshielded = false\n"
+                     "\n[sides]\nperiod_ns = 5.0\n"
+                     'left = { mode = "shield" }\nright = { mode = "shield" }\n')
+    assert main(["check", "--config", str(CONFIG), "--sweep", str(sweep), "--update"]) == 2
+    capsys.readouterr()
+    assert "left = " in sweep.read_text()  # conflicts, so it is not rewritten
+    sweep.write_text("[sweep]\nx = { param = 'drive', values = [1, 2] }\n"
+                     "\n[sides]\nperiod_ns = 5.0\n"
+                     'left = { mode = "shield" }\nright = { mode = "shield" }\n')
+    assert main(["check", "--config", str(CONFIG), "--sweep", str(sweep), "--update"]) == 0
+    capsys.readouterr()
+    assert load_sweep(sweep).fixed["shielded"] is True

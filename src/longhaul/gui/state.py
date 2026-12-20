@@ -25,7 +25,7 @@ from longhaul.model import RouteFacts, RouteInputs, TrackGeometry
 from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.probe import ProbeResult
 from longhaul.run_dir import resolve_umbrella
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import parse_sides
 from longhaul.solve import FastSeedEvaluation, SolveResult
 from longhaul.sweep import Point, PointResult
 
@@ -150,23 +150,13 @@ def _as_mapping(value: Any, name: str) -> Mapping[str, Any]:
 
 def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
     data = _as_mapping(data, "route")
-    sides_raw = _as_mapping(data.get("sides") or {}, "route.sides")
-    left_raw = _as_mapping(sides_raw.get("left") or {}, "route.sides.left")
-    right_raw = _as_mapping(sides_raw.get("right") or {}, "route.sides.right")
-    sides = SideRoutes(
-        period_ns=float(sides_raw.get("period_ns", 20.0)),
-        left=Aggressor(
-            mode=str(left_raw.get("mode", "opposite")),
-            phase_deg=float(left_raw.get("phase_deg", 0.0)),
-            stagger=float(left_raw.get("stagger", 0.0)),
-        ),
-        right=Aggressor(
-            mode=str(right_raw.get("mode", "opposite")),
-            phase_deg=float(right_raw.get("phase_deg", 0.0)),
-            stagger=float(right_raw.get("stagger", 0.0)),
-        ),
-        timing=str(sides_raw.get("timing", "launched")),
-    )
+    parsed = parse_sides(data.get("sides") or {}, "route.sides")
+    if parsed.legacy and parsed.shielded:
+        if data.get("shielded") is False:
+            raise ValueError("route.shielded = false conflicts with old sides shield")
+        shielded = True
+    else:
+        shielded = bool(data.get("shielded", False))
     return RouteInputs(
         vth=str(data["vth"]),
         family=str(data["family"]),
@@ -189,7 +179,8 @@ def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
         decap_count=int(data.get("decap_count", 0)),
         decap_pin_ohms=float(data.get("decap_pin_ohms", 0.0)),
         decap_neighbors=bool(data.get("decap_neighbors", False)),
-        sides=sides,
+        shielded=shielded,
+        sides=parsed.sides,
     )
 
 
@@ -428,6 +419,6 @@ def optimize_result_from_json(
         waves=int(data.get("waves", 0)),
         simulated=int(data.get("simulated", 0)),
         cached=int(data.get("cached", 0)),
-        stopped=str(data.get("stopped", "converged")),
+        stopped=str(data.get("stopped", "exhausted")),
         aborted_by=resolve(data.get("aborted_by")),
     )

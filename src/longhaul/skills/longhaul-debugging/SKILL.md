@@ -72,7 +72,15 @@ version: 0 success (solve also 0 for `cannot_meet`); 1 failed simulation
 or ConfigError; 2 bad input / RouteError / PlanError / OSError /
 argparse; 130 cancelled (says nothing about the route). `calibrate` exits
 1 when failures leave any layer with fewer than 1 measured case. A
-cancelled or timed-out harness kill is not a route verdict.
+cancelled or timed-out harness kill is not a route verdict. On solve,
+sweep and optimize the first Ctrl-C cancels and prints `cancelling
+(Ctrl-C again to quit now)`; a second Ctrl-C exits at once with 130
+(journal of finished rows kept). Optimize stop statuses: `exhausted`
+(whole domain evaluated), `time_limit` (label "time limit reached";
+`max_minutes` elapsed, in-flight points cancelled and excluded),
+`cancelled`, `aborted`, `no_feasible`, `infeasible`; `time_limit` is a
+normal stop (exit 0 with a winner, 1 without), only `cancelled`/Ctrl-C is
+130.
 
 ## 5. Config problems: check, then doctor
 
@@ -111,7 +119,11 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   the measured rule, never the estimate fallback; the doctor sample and
   accurate's same-N rerun still use the estimate-step/8-piece fallbacks.
   Check reports `path.pi_per_span` as obsolete and `check --update` migrates
-  it to `mesh = "auto"`.
+  it to `mesh = "auto"`. Old study-file `[sides] left/right` tables load
+  with one warning when symmetric (identical sides, or both `shield` ->
+  `shielded = true`); different or one-sided shields are refused with the
+  new symmetric form named. `check --solve/--sweep/--opt FILE` reports the
+  old form and `check --update` rewrites it.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
   period. The limit is part of the probe key (the stage-1 input is the

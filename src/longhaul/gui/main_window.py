@@ -1086,6 +1086,7 @@ class MainWindow(QMainWindow):
             above_density=self.above_density_slider.value(),
             below_scale=self.below_scale_slider.value(),
             above_scale=self.above_scale_slider.value(),
+            shielded=self.side_routes.shielded(),
             sides=self.side_settings())
 
     def max_tran_ns(self) -> float:
@@ -1367,7 +1368,7 @@ class MainWindow(QMainWindow):
                 float(route.decap_pin_ohms), preserve_exact=True)
             self.decap_neighbors_check.setChecked(route.decap_neighbors)
             self.end_load_check.setChecked(route.end_load)
-            self.side_routes.set_settings(route.sides)
+            self.side_routes.set_settings(route.sides, shielded=route.shielded)
             self._refresh_tran_bounds()
             self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
             if result is not None:

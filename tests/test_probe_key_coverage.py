@@ -10,7 +10,7 @@ from helpers import fake_tech, route
 from longhaul.cache import probe_key
 from longhaul.config import Config, LayerSetting, LsfSettings, Range
 from longhaul.model import end_spec
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import SideRoutes
 
 # How each Config field can reach a probe key:
 #   deck  - the deck text, its measures/waveform metadata, or the content of a
@@ -238,7 +238,7 @@ def _key(tech, r, field):
         wire = tech.wire(r, end_cell=end.cell)
         return probe_key(tech, r, 3, wire=wire, end=end, coarse_tran_s=_COARSE)
     if field == "shield_tap_um":
-        active = replace(r, sides=SideRoutes(left=Aggressor("shield")))
+        active = replace(r, shielded=True)
         return probe_key(tech, active, 3, coarse_tran_s=_COARSE)
     return probe_key(tech, r, 3, coarse_tran_s=_COARSE)
 
@@ -341,3 +341,37 @@ def test_a_run_field_keeps_the_key(pdk, tmp_path, field, value):
     changed = fake_tech(pdk, tmp_path)
     changed.cfg = replace(pdk.cfg, **{field: value})
     assert probe_key(changed, r, 3) == base
+
+
+def test_route_shielded_and_symmetric_sides_reach_the_probe_key(pdk):
+    from dataclasses import replace
+
+    from helpers import route as make_route
+
+    r = make_route(pdk)
+    base = probe_key(fake_tech(pdk, Path("/tmp/lh-probe-key-test")), r, 3)
+    tech = fake_tech(pdk, Path("/tmp/lh-probe-key-test"))
+    shielded = replace(r, shielded=True)
+    shielded_key = probe_key(tech, shielded, 3)
+    assert shielded_key != base
+    # All neighbor-switching settings are ignored on a shielded route...
+    switched = replace(shielded, sides=SideRoutes(
+        period_ns=r.sides.period_ns, mode="same", phase_deg=90.0, stagger=0.3))
+    assert probe_key(tech, switched, 3) == shielded_key
+    # ...but the period still shifts the cycle windows.
+    assert probe_key(tech, replace(shielded, sides=SideRoutes(period_ns=5.0)), 3) != shielded_key
+    # Symmetric unshielded settings each move the key; ignored fields do not.
+    for mode, phase, stagger in (("same", 0.0, 0.0), ("static0", 0.0, 0.0),
+                                 ("opposite", 45.0, 0.0),
+                                 ("opposite", 0.0, 0.25)):
+        variant = replace(r, sides=SideRoutes(period_ns=r.sides.period_ns, mode=mode,
+                                              phase_deg=phase, stagger=stagger))
+        key = probe_key(tech, variant, 3)
+        if (mode, phase, stagger) == ("opposite", 0.0, 0.0):
+            assert key == base
+            continue
+        assert key != base, (mode, phase, stagger)
+    assert probe_key(tech, replace(r, sides=SideRoutes(
+        period_ns=r.sides.period_ns, mode="static0", phase_deg=90.0)), 3) == \
+        probe_key(tech, replace(r, sides=SideRoutes(
+            period_ns=r.sides.period_ns, mode="static0")), 3)

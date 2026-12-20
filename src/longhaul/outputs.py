@@ -579,6 +579,8 @@ REGISTRY: tuple[Output, ...] = (
            _geometry_field("min_space_um"), display=("um", 1.0), plottable=False),
     Output("space_um", "Actual space", "um", "wire",
            _geometry_field("space_um"), display=("um", 1.0)),
+    Output("um_per_bit", "Signal pitch", "um/bit", "wire",
+           _geometry_field("um_per_bit"), display=("um/bit", 1.0)),
     Output("track_pitch_um", "Track pitch", "um", "wire",
            _geometry_field("pitch_um"), display=("um", 1.0), plottable=False),
     # Polarity
