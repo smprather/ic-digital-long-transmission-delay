@@ -708,10 +708,13 @@ it measured at every N it probed (`fast_seed.tran_worst_s`). A configured
 probe at N uses that N's value, or the nearest coarse N's value (ties to the
 larger N), to size its automatic transient step and automatic wire mesh;
 saved solve records keep the mapping so the GUI can rebuild the same decks.
-Probes outside a solve that have no coarse measurement (calibrate, the
-doctor sample probe, and the accurate solve's extra current-N re-simulation)
-use the documented fallbacks: the estimate step rule with its 1-10 ps clamps
-and 8 mesh pieces per stage.
+`longhaul calibrate` measures the coarse deck's worst transition explicitly
+at each case's N (reusing the solve's coarse measurement when it already
+probed that N), so its reference and candidate decks use the measured auto
+rules rather than the estimate fallback. Simulations outside a solve that
+have no coarse measurement (the doctor sample and the accurate solve's extra
+current-N re-simulation) use the documented fallbacks: the estimate step rule
+with its 1-10 ps clamps and 8 mesh pieces per stage.
 
 The configured solver starts at the coarse bracket's high end and uses the
 configured cells, accuracy, wire mesh and decaps. Its first round probes the
@@ -1122,11 +1125,11 @@ carries the same excerpt beside its log path.
 | `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds tracked missing optional options at their defaults (the only command that writes the config). |
 | `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
-| `longhaul calibrate` | Measure the π segments per span a route needs; the config line is an explicit `path.mesh` maximum piece length. |
+| `longhaul calibrate` | Find the coarsest per-layer `solve.tran_step_divisor` and `path.mesh_rc_fraction` within a tolerance of a fine reference; writes `calibration.md`/`calibration.json` in the run directory and prints a paste-ready TOML snippet (never edits the config). |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
 | `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. `--cache-from PATTERN [PATTERN ...]` (glob, quote it; repeatable) attaches earlier runs' probe caches read-only. |
-| `longhaul help [TOPIC]` | Topic help: `logs`, `results`, `config`, `studies`, `agents`. No topic lists them. Each subcommand's `--help` epilog states its stdout/stderr contract, exit codes and log location. |
+| `longhaul help [TOPIC]` | Topic help: `logs`, `results`, `config`, `studies`, `calibration`, `agents`. No topic lists them. Each subcommand's `--help` epilog states its stdout/stderr contract, exit codes and log location. |
 | `longhaul install-skills [PATH]` | Install the bundled `longhaul-debugging` agent skill (`SKILL.md`) into `PATH/.agents/skills/` and `PATH/.claude/skills/` (default: current directory; `--global` for the home directory). `--list` previews the bundled skills and `--dry-run` prints what would be written, both without writing; a modified existing copy is refused unless `--force`. |
 
 Agents (and humans diagnosing runs) should start from `longhaul help logs` —
@@ -1345,48 +1348,101 @@ it was removed in 0.10.0 because coupling is never scaled — use
 `active` key in `[sides]` is likewise refused, true or false, as removed
 in 0.10.0 — side routes are always simulated; delete the key.
 
-### Calibrating the mesh
+### Calibrating the tech node
 
-`path.mesh` sets how finely each wire span between repeaters is modelled
-(`"auto"` uses the measured-transition rule; a number is a maximum piece
-length in um). `longhaul calibrate` measures how many π segments per span a
-percent accuracy target needs on this technology, against a fine golden:
+`longhaul calibrate` finds the coarsest automatic transient step and wire
+mesh settings that keep results within a percent tolerance of a fine
+reference, **separately for each routing layer**, and reports the speedups
+they save. It never writes the config; it writes `calibration.md` and
+`calibration.json` into the run directory and prints a paste-ready TOML
+snippet (the fine reference itself is `solve.tran_step_divisor = 200` and
+`path.mesh_rc_fraction = 0.0001`):
 
 ```sh
-uv run longhaul calibrate --config X [--solve F] [--max-tran-ns X] \
-  [--target-pct 1.0] [--golden-um W] [--json]
+uv run longhaul calibrate --config X [--root R] [--tolerance PCT] \
+  [--max-tran-ns X] [--layers L ...] [--set KEY=VALUE ...] [--jobs N] \
+  [--max-cases-per-layer N] [--json]
 ```
 
-The route is the config default's, or the Solve file's with `--solve`. One
-stage over its full length is simulated at 1, 2, 4, ... pi segments,
-bisected to the fewest count whose delay and transition errors (both edges,
-worst stage) stay within `--target-pct` percent of the golden. The golden
-uses `ceil(length / golden_um)` pi segments; `--golden-um` defaults to the
-smallest cell width in the catalog, so it scales with the node. Both the
-route's drive and its family's strongest drive are measured (the strongest
-span is the most wire-dominated, hence the worst transition error), and the
-answer is the larger count. The golden runs at the route's own period;
-while it is infeasible (the one long stage cannot settle inside a
-half-period), the period doubles and the golden reruns, at most six
-doublings, after which calibration refuses naming the golden run
-infeasible. Once it is feasible, if ten times its slower delay exceeds
-the period, the period is set to that ten-times value and the golden
-reruns at it; that period is used for every later calibration run. The printed
-answer line is an explicit `path.mesh` maximum piece length for the calibrated
-route length (`length_um / answer` um), ready for the config's `[path]` table:
+Defaults: `--tolerance 0.2` percent, `--max-tran-ns` from the config,
+`--layers` every routing layer in the stack, and `--max-cases-per-layer 6`.
+`--set KEY=VALUE` pins a `RouteInputs` field the same way as `solve` (for
+example `--set drive=4 --set length_um=3000` or `--set layer=Metal2`);
+`--layers` selects a subset of layers and conflicts with `--set layer=...`
+when they differ. Neighbor settings (`sides`) cannot be set with `--set`.
+The config's default adjacent plane names are generalized to each calibrated
+layer's own neighbors unless `--set below_layer=...` or `above_layer=...`
+pins them. The command uses all local slots, or the farm when `[execution]
+lsf` is enabled, like a sweep; `--jobs N` caps concurrent work.
+
+For each selected layer it uses the default family's smallest, middle and
+largest catalog drives and the default route length. Each drive is solved at
+the limit using the current config rules to get N, producing cases at N and
+2N (faster edges, shorter stages), capped per layer by
+`--max-cases-per-layer`; skipped cap excess is listed in the report. A solve
+that returns `cannot_meet`, or a case whose coarse measurement or reference
+simulation is infeasible, is reported under skipped and does not fail the
+run; a failed simulation error exits 1. Every case measures the coarse deck's
+worst stage transition at
+its N (`t_worst`) — reusing the discovery solve's coarse measurement when it
+already probed that N — and supplies it to the auto step and mesh rules; the
+estimate fallback is never used as the reference.
+
+The sweeps vary one knob at a time with the other at the reference:
+`solve.tran_step_divisor` in `{5, 10, 20, 40, 80}` (at
+`mesh_rc_fraction = 0.0001`) and `path.mesh_rc_fraction` in
+`{0.1, 0.03, 0.01, 0.003, 0.001}` (at `tran_step_divisor = 200`). Each
+candidate is compared against the per-case reference on worst transition,
+rise delay and fall delay (`abs(candidate / reference - 1) * 100`); the
+smallest stage transition is reported but never part of the verdict. Per
+layer, the verdict is the smallest divisor and largest fraction whose worst
+deviation over all of that layer's cases and verdict metrics is at most
+`--tolerance`, then one confirmation run per case with both chosen values
+together. If that combined confirmation exceeds tolerance, both values step
+to the next finer level and repeat; if even the finest pair fails, that
+layer reports `within_tolerance: false` with the finest values. Each
+per-case report row carries layer, drive, N, stage length, r*c per um²,
+`t_worst`, chosen/reference/current wall times, deviations and smallest stage
+transition; each per-layer verdict row adds the chosen values, worst
+deviation and speedups versus the reference and versus the config's current
+values.
+
+When every calibrated layer gets the same values, the snippet is scalar:
 
 ```toml
+[solve]
+tran_step_divisor = 20
 [path]
-mesh = "auto"
 mesh_rc_fraction = 0.01
 ```
 
-`--json` prints the full record: target, golden length and count, route
-length, the
-golden delays and transitions and every step per drive, and the answer.
-Exit codes: 0 on success, 1 for a `ConfigError`, 2 for invalid flags
-(`--target-pct`, `--golden-um`, `--max-tran-ns`) or a `RouteError`/`PlanError`/
-`OSError`, and 130 on Ctrl-C/cancellation.
+Otherwise the snippet uses per-layer tables with the most conservative layer
+value as `default` (maximum divisor, minimum fraction) and lists only layers
+that differ from it, with the measured worst deviation as a comment:
+
+```toml
+# worst deviation: 0.18% (tolerance 0.2%)
+[solve.tran_step_divisor]
+default = 40
+Metal1 = 20
+[path.mesh_rc_fraction]
+default = 0.003
+Metal1 = 0.01
+```
+
+`--json` prints only the JSON document to stdout (progress lines, the `log:`
+line and report paths go to stderr); it carries `tolerance_pct`,
+`max_tran_ns`, `cases` (per-case metrics, sweeps, confirmation attempts),
+`layers` (per-layer verdicts, speedups, attempts), `skipped`, `verdict`
+(`same_values`, scalar/default values, `per_layer`, `within_tolerance`,
+`snippet`), `snippet`, counts and report paths. Progress lines name `case
+i/total ...` and never say "probe". Exit codes: 0 completed calibration
+(including skipped cases), 1 for `ConfigError` or a failed simulation, 2 for
+invalid flags/`RouteError`/`PlanError`/`OSError`/argparse, and 130 on
+Ctrl-C/cancellation. Removed flags: `--target-pct` (use `--tolerance`),
+`--golden-um` (the mesh fraction and step are calibrated automatically), and
+`--solve` (use `--set`); passing one is an argparse error naming its
+replacement.
 
 ### `longhaul sweep`
 
@@ -1465,7 +1521,7 @@ so `--resume` re-expands them and picks up runs finished since; an explicit
 `--cache-from` on resume replaces the stored patterns.
 
 The menu bar holds **File** (Load…, Save, Save as…, Reload config, Quit),
-**Tools** (Calibrate π segments…, below) and **Help** (About longhaul).
+**Tools** (Configure config.toml…) and **Help** (About longhaul).
 **Load…**, **Save** and **Save as…** act on the current tab and use the
 standard Open, Save and Save As shortcuts. Each tab's bottom bar has the same
 Save, Save as... and Load... buttons.
@@ -1750,26 +1806,6 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   and `index.html`.
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
-
-#### The calibrate dialog
-
-**Tools → Calibrate π segments…** opens a modeless dialog (re-opening it just
-brings it forward) that runs the same measurement as the
-`longhaul calibrate` command in the window: the Solve
-tab's current route is summarized read-only, the accuracy target defaults
-to 1%, and the golden π length is prefilled with the smallest cell width in
-the catalog (the cell is named beside the field). **Run calibration** runs the
-calibration as a background job — a solve can run alongside it, and the
-footer's shared compute budget still gives the solve priority. Each
-measured step fills the table (drive, **π count** as a measured per-span
-count with a tooltip naming that, delay and transition error, pass) as it
-lands; **Cancel** stops the run, and the dialog takes no answer
-from a cancelled run. When the run finishes, the answer line
-(`mesh = <length_um / answer> um`) is shown: **Apply to this session** adopts
-that `path.mesh` value for every tab's future solves and re-solves, without
-touching the config file, and **Write to config…** picks a TOML file (the
-current config pre-selected) and writes `[path].mesh` into it, keeping its
-comments.
 
 #### Side routes
 
@@ -2719,7 +2755,7 @@ src/longhaul/
   outputs.py        one vocabulary for every number
   sweep.py          sweep planner/runner; sweep_spec.py schema; sweep_io.py exports
   optimize.py       optimizer search; optimize_spec.py schema; optimize_io.py exports
-  calibrate.py      π-per-span calibration
+  calibrate.py      per-layer tech-node step/mesh calibration
   doctor.py         config/load/probe/farm diagnostics
   variation.py      LVF sigma and variation summaries
   gui/              PyQt6 interface, Solve, Sweep and Optimize tabs, report assets

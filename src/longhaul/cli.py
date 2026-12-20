@@ -10,6 +10,7 @@ import shlex
 import signal
 import sys
 import threading
+from typing import NoReturn
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
@@ -19,7 +20,7 @@ from pathlib import Path
 from longhaul import config_update, outputs
 from longhaul.accurate import AccurateComparison, accurate_solve
 from longhaul.config import ACCURATE_MESH_PIECES
-from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
+from longhaul.calibrate import calibrate
 from longhaul.doctor import JOB_NAME_PLACEHOLDER, Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.help_text import COMMAND_EPILOGS, TOPICS
@@ -400,46 +401,42 @@ def _print_accurate(args, comparison: AccurateComparison | None, interrupted: bo
 
 def _calibrate(args) -> int:
     # Validate before load_tech so a typo needs no tools, as in _solve.
-    if not (math.isfinite(args.target_pct) and args.target_pct > 0):
-        return _fail(f"--target-pct must be a finite number above 0, got {args.target_pct}")
-    if args.golden_um is not None \
-            and not (math.isfinite(args.golden_um) and args.golden_um > 0):
-        return _fail(f"--golden-um must be a finite number above 0, got {args.golden_um}")
-    if args.max_tran_ns is not None and not (math.isfinite(args.max_tran_ns)
-                                             and args.max_tran_ns > 0):
+    if not (math.isfinite(args.tolerance) and args.tolerance > 0):
+        return _fail(f"--tolerance must be a finite number above 0, got {args.tolerance}")
+    if args.max_tran_ns is not None and not (
+            math.isfinite(args.max_tran_ns) and args.max_tran_ns > 0):
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
-    solve_file = load_solve(args.solve) if args.solve is not None else None
+    if not isinstance(args.max_cases_per_layer, int) or args.max_cases_per_layer < 1:
+        return _fail("--max-cases-per-layer must be an integer of at least 1, "
+                     f"got {args.max_cases_per_layer}")
+    if (code := _check_overrides(args)):
+        return code
+    overrides = _parse_sets(args.set)
     tech = _load(args.config, run=getattr(args, "_run", None))
     _begin_run(tech)
-    route = default_route(tech.cfg, tech.catalog, tech.stack)
-    max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
-    if solve_file is not None:
-        route = solve_file.route(route)
-        if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
-            max_tran_ns = solve_file.values["max_tran_ns"]
-        route = resolve_config_planes(route, tech.cfg, tech.stack, set(solve_file.values))
-    golden_um = args.golden_um if args.golden_um is not None \
-        else smallest_cell_width_um(tech.catalog)
-    result = calibrate_pi(tech, route, max_tran_ns,
-                          target_pct=args.target_pct, golden_um=golden_um)
+    # JSON mode keeps stdout to one document; progress and paths go to stderr.
+    human = sys.stderr if args.json else sys.stdout
+
+    def say(message: str) -> None:
+        print(message, file=human, flush=True)
+
     if (log_path := _active_log(args)) is not None:
-        print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
+        say(f"log: {log_path}")
+    run_paths = getattr(args, "_run", None)
+    report_dir = Path(run_paths.run_dir) if run_paths is not None else None
+    cancel = CancelToken()
+    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)):
+        result = calibrate(
+            tech, tolerance_pct=args.tolerance, max_tran_ns=args.max_tran_ns,
+            layers=args.layers, overrides=overrides,
+            max_cases_per_layer=args.max_cases_per_layer, jobs=args.jobs,
+            cancel=cancel, progress=say, report_dir=report_dir)
     if args.json:
         print(json.dumps(result.to_json(), indent=2))
     else:
-        smallest = min(tech.catalog.cells.values(), key=lambda c: c.width_um)
-        golden_of = f" ({smallest.name})" if golden_um == smallest.width_um else ""
-        print(f"route: {route.length_um:g} um, {route.layer}, "
-              f"{route.family}_{route.drive}, max tran {max_tran_ns:g} ns")
-        print(f"target {args.target_pct:g}%, golden pi {golden_um:g} um{golden_of}, "
-              f"golden count {result.golden_count}")
-        for drive in result.drives:
-            print(f"drive {drive.drive} (golden pieces/route = {result.golden_count}):")
-            print(f"  {'m':>4}  {'delay err %':>12}  {'tran err %':>12}  pass")
-            for s in drive.steps:
-                verdict = "yes" if s.passed else "no"
-                print(f"  {s.m:>4}  {s.delay_err_pct:>12.3f}  {s.tran_err_pct:>12.3f}  {verdict}")
-        print(f"answer: {result.config_line()}")
+        print(result.markdown(), end="")
+    if report_dir is not None:
+        say(f"wrote {report_dir / 'calibration.md'} and {report_dir / 'calibration.json'}")
     return 0
 
 
@@ -876,15 +873,38 @@ def _install_skills_cmd(args) -> int:
     return 0
 
 
+REMOVED_CALIBRATE_FLAGS = {
+    "--target-pct": "--target-pct was removed; use --tolerance PCT instead",
+    "--golden-um": ("--golden-um was removed; path.mesh_rc_fraction and "
+                    "solve.tran_step_divisor are calibrated automatically"),
+    "--solve": "--solve was removed; use --set KEY=VALUE instead",
+}
+
+
+class _Parser(argparse.ArgumentParser):
+    """Argument parser that names replacements for removed calibrate flags."""
+
+    removed_flags: dict[str, str] | None = None
+
+    def error(self, message: str) -> NoReturn:
+        notes = [text for flag, text in (self.removed_flags or {}).items()
+                 if flag in message]
+        if notes:
+            message = message + "\n" + "\n".join(notes)
+        super().error(message)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="longhaul", formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Topic help: 'longhaul help <topic>' — logs, results, config,\nstudies, agents (see 'longhaul help').")
-    sub = parser.add_subparsers(dest="command", required=True)
+        epilog="Topic help: 'longhaul help <topic>' — logs, results, config,\nstudies, agents, calibration (see 'longhaul help').")
+    parser.removed_flags = REMOVED_CALIBRATE_FLAGS
+    sub = parser.add_subparsers(dest="command", required=True,
+                                 parser_class=_Parser)
     for name, handler, help_text in (
         ("check", _check, "validate the config and list the catalog"),
         ("solve", _solve, "find the repeater count for a route"),
-        ("calibrate", _calibrate, "measure the pi segments per span for a target accuracy"),
+        ("calibrate", _calibrate, "calibrate per-layer auto transient step and mesh settings"),
         ("doctor", _doctor, "diagnose a config: paths, a local sample probe, and the farm"),
         ("sweep", _sweep, "sweep route parameters and plot the results"),
         ("optimize", _optimize, "search route designs by simulation"),
@@ -917,14 +937,19 @@ def _parser() -> argparse.ArgumentParser:
                                 f"{ACCURATE_MESH_PIECES} mesh pieces per stage, and compare "
                                 "every metric")
         if name == "calibrate":
-            p.add_argument("--solve", type=Path, default=None,
-                           help="start from this Solve TOML file (see README)")
+            p.removed_flags = REMOVED_CALIBRATE_FLAGS
+            p.add_argument("--tolerance", type=float, default=0.2, metavar="PCT",
+                           help="allowed worst deviation in percent (default: 0.2)")
             p.add_argument("--max-tran-ns", type=float, default=None,
                            help="maximum stage transition in ns (default: from config)")
-            p.add_argument("--target-pct", type=float, default=1.0,
-                           help="delay and transition accuracy target in percent (default 1.0)")
-            p.add_argument("--golden-um", type=float, default=None,
-                           help="golden pi segment length in um (default: smallest cell width)")
+            p.add_argument("--layers", nargs="+", default=None, metavar="LAYER",
+                           help="routing layers to calibrate (default: every stack layer)")
+            p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                           help="override a RouteInputs field (repeatable)")
+            p.add_argument("--jobs", type=int, default=None, metavar="N",
+                           help="simulations/solves in flight (default: all local slots or farm cap)")
+            p.add_argument("--max-cases-per-layer", type=int, default=6, metavar="N",
+                           help="case cap per layer (default: 6)")
             p.add_argument("--json", action="store_true", help="print the full result as JSON")
         if name == "doctor":
             p.add_argument("--local", action="store_true",

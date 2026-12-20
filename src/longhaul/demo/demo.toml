@@ -70,7 +70,7 @@ length_step_um = 100.0
 # Wire mesh: "auto" sizes each stage's mesh pieces from the coarse measured
 # worst transition so each piece's RC is <= mesh_rc_fraction of it (fallback
 # 8 pieces per stage). A number is a maximum piece length in um (at least 2
-# pieces per stage). `longhaul calibrate` measures a per-span piece count.
+# pieces per stage). `longhaul calibrate` sweeps this fraction per layer.
 mesh = "auto"
 
 # Auto mesh RC fraction: L_max = sqrt(fraction * t_worst / (r * c)) in um;

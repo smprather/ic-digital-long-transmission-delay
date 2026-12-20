@@ -57,12 +57,41 @@ without `very_low` runs the same W-ary search at configured accuracy with
 one INFO line naming why; decks without a coarse measurement use the
 estimate-step and 8-piece fallbacks.""",
     "calibrate": f"""\
-Prints the measured pi segments-per-span answer and a ready-to-paste
-[path] config line (an explicit path.mesh maximum piece length for the
-calibrated route) per drive. With --json, stdout is only the JSON
-document.
+Calibrates solve.tran_step_divisor and path.mesh_rc_fraction for each
+routing layer against a fine reference (divisor 200, mesh_rc_fraction
+1e-4). Cases per layer: the default family at its smallest, middle and
+largest drive, the default route length, and both N (from a solve at
+--max-tran-ns using the current rules) and 2N. --set KEY=VALUE pins a
+RouteInputs field (for example layer, drive, length_um); --layers L ...
+selects layers; --max-cases-per-layer N caps cases per layer (default 6,
+and skipped cases are reported). Infeasible/cannot_meet cases are
+reported and skipped. The candidate values are swept one at a time:
+tran_step_divisor {{5, 10, 20, 40, 80}} and mesh_rc_fraction
+{{0.1, 0.03, 0.01, 0.003, 0.001}}. Each layer gets the smallest divisor
+and largest fraction whose worst deviation over its cases and the worst
+transition, rise delay and fall delay is at most --tolerance PCT (default
+0.2), confirmed with both values together; a failed confirmation steps
+both to the next finer values. Smallest stage transition is reported,
+never part of the verdict.
+Prints progress lines (stderr with --json; stdout otherwise), then the
+per-case and per-layer tables, verdict, speedups vs the reference and
+current config, and a paste-ready TOML snippet. Every layer equal prints
+scalar [solve] tran_step_divisor and [path] mesh_rc_fraction; otherwise
+[solve.tran_step_divisor] / [path.mesh_rc_fraction] tables use the most
+conservative layer as default and list only differing layers. Never
+writes the config. Writes calibration.md and calibration.json into the
+run directory <run>/; --json prints only the JSON document to stdout
+(progress, log: and report paths go to stderr). Formulas: deviation is
+abs(candidate / reference - 1) * 100 per metric. Report and JSON include
+per-case wall s, t_worst, stage geometry, r*c per um^2, deviations, and
+per-layer speedups. Uses every local slot (or the farm when enabled)
+unless --jobs N caps concurrency.
 {_LOG_LINE}
-{_EXIT_LINE}""",
+{_EXIT_LINE}
+Removed flags: --target-pct (use --tolerance PCT), --golden-um (removed;
+path.mesh_rc_fraction and solve.tran_step_divisor are now calibrated),
+--solve (use --set KEY=VALUE). Passing a removed flag is an argparse
+error naming its replacement.""",
     "doctor": f"""\
 Prints four sections (config, local simulation, staged inputs, farm) as
 ok / warn / FAIL finding lines, each FAIL with a one-line hint. Exit 0
@@ -200,7 +229,8 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
   <run>/cache/drive/<key>.json  one measured cell drive resistance record
   sweep run dir              points.csv (one row per point, as finished)
   optimize run dir           candidates.csv, best.json, pareto.csv
-  calibrate --json           the full calibration record
+  calibrate --json           per-case/layer calibration record, verdict,
+                             snippet and report paths
   solve --accurate --json    current vs unreduced/fine-mesh results:
                              current, accurate, accurate_at_current_n,
                              settings, rows[].deltas[] (delta_abs SI,
@@ -274,6 +304,52 @@ Traps that cost agents the most time:
   * check --update is the only command that writes the config (.bak kept).
 
 The complete key-by-key schema is docs/config-guide.md in the repo.""",
+    "calibration": """\
+Tech-node calibration: per-layer auto step and mesh settings
+============================================================
+
+`longhaul calibrate --config X [--root R] [--tolerance PCT]
+[--max-tran-ns X] [--layers L ...] [--set KEY=VALUE ...] [--jobs N]
+[--max-cases-per-layer N] [--json]`
+
+It finds the coarsest automatic transient step (`solve.tran_step_divisor`)
+and wire mesh (`path.mesh_rc_fraction`) keeping results within `PCT` of a
+fine reference (`divisor=200`, `mesh_rc_fraction=1e-4`) separately for each
+routing layer. Never writes the config; it writes `calibration.md` and
+`calibration.json` in the run directory and prints a paste-ready TOML
+snippet (scalar if all layers agree, otherwise `[solve.tran_step_divisor]`
+and `[path.mesh_rc_fraction]` tables with the most conservative layer as
+`default` and only differing layers listed).
+
+Cases: every routing layer (or `--layers`), the default family's smallest,
+middle and largest drives, and the default route length; each solved at
+`--max-tran-ns` (default config) with the current rules to get N, then
+measured at N and 2N (up to `--max-cases-per-layer`, default 6). `--set`
+pins route fields such as `layer`, `drive` or `length_um`; neighbor rules
+cannot be set. Cases that solve to cannot_meet, or whose coarse/reference
+simulation is infeasible, are listed under skipped and do not fail the run.
+The coarse deck's measured worst transition at N sizes the auto rules; the
+estimate fallback is never used as the reference.
+
+For each case the coarse worst transition is measured, then the sweeps run
+one knob at a time against the reference: divisor in {5, 10, 20, 40, 80}
+and mesh_rc_fraction in {0.1, 0.03, 0.01, 0.003, 0.001}. Verdict metrics are
+worst transition, rise delay and fall delay; the smallest stage transition
+is reported only. Per layer, the smallest passing divisor and largest
+passing fraction are tried together once per case; while the combined
+worst deviation exceeds the tolerance the next finer values are tried.
+Speedups compare chosen wall time with the reference and with the config's
+current values. `--json` prints one JSON document to stdout (progress, log
+line and report paths on stderr); the document carries tolerance, max
+tran, cases, layers, skipped, verdict (per_layer, same_values, defaults),
+snippet and report paths.
+
+Removed flags: `--target-pct` -> `--tolerance`, `--golden-um` (no
+replacement: the mesh fraction and step are calibrated automatically),
+`--solve` -> `--set`. Exit 0 on a completed calibration (skipped cases
+included), 1 ConfigError/failed simulation, 2 bad input/RouteError/
+PlanError/OSError/argparse, 130 cancelled.
+""",
     "studies": """\
 Solve, sweep and optimize study files
 =====================================
@@ -316,6 +392,7 @@ that matches the task:
   longhaul help results   JSON/JSONL/CSV outputs instead of prose
   longhaul help config    config.toml / PDK bring-up essentials
   longhaul help studies   solve/sweep/optimize study-file shapes
+  longhaul help calibration  per-layer transient-step / mesh calibration
 
 Environment: $LONGHAUL_ROOT (workspace umbrella, else ./longhaul),
 $LONGHAUL_LOG=INFO|DEBUG|VERBOSE (console verbosity; the log file is

@@ -343,16 +343,6 @@ def test_side_editor_says_period_and_keeps_right_edge(qtbot):
     assert editor.period_spin.geometry().right() == right
 
 
-def test_calibration_dialog_runs_and_names_the_pi_count(qtbot, pdk, tmp_path):
-    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=5000)
-    qtbot.addWidget(keep_alive(w))
-    dialog = w.open_calibrate_dialog()
-    assert dialog.start_button.text() == "Run calibration"
-    header = dialog.table.horizontalHeaderItem(1)
-    assert header is not None and header.text() != "m" and "π" in header.text()
-    assert "π segments" in header.toolTip() and "span" in header.toolTip()
-
-
 # --- item 14: Sweep's Enlarge combo ------------------------------------------
 
 

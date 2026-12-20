@@ -49,6 +49,8 @@ watch the INFO lines or the log file instead.
 - `longhaul solve --json` / `calibrate --json` / `optimize --json`:
   stdout is one JSON document; parse it, never the text summary
   (auto-scaled ps/ns/fJ units). Key meanings: `longhaul help results`.
+  `calibrate --json` also reports per-layer verdicts and its
+  `calibration.md`/`calibration.json` paths; progress goes to stderr.
 - `<run>/cache/probes.jsonl` (per newly simulated probe) and
   `cache/solves.jsonl` (per returned solve, with probe keys and
   simulated/cached marks).
@@ -100,11 +102,12 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
 - Auto transient step (`solve.tran_step = "auto"`, divided by
   `solve.tran_step_divisor`) and auto mesh (`path.mesh = "auto"`, RC <=
   `path.mesh_rc_fraction` of the worst transition) use the coarse pass's
-  measured worst transition per N (or nearest coarse N). Probes with no
-  coarse measurement (calibrate, doctor sample, accurate's same-N rerun)
-  use the estimate-step/8-piece fallbacks; check reports
-  `path.pi_per_span` as obsolete and `check --update` migrates it to
-  `mesh = "auto"`.
+  measured worst transition per N (or nearest coarse N). `longhaul
+  calibrate` measures the coarse deck explicitly at each case's N and uses
+  the measured rule, never the estimate fallback; the doctor sample and
+  accurate's same-N rerun still use the estimate-step/8-piece fallbacks.
+  Check reports `path.pi_per_span` as obsolete and `check --update` migrates
+  it to `mesh = "auto"`.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
   period. The limit is part of the probe key (the stage-1 input is the

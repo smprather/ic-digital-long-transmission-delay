@@ -688,9 +688,11 @@ def test_losing_publish_race_appends_nothing(pdk, tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_probe_runs_the_cycle_deck_and_caches(tech):
-    # mesh=1e6: asserts are bounds/cache behavior, not wire accuracy.
-    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6))
+def test_probe_runs_the_cycle_deck_and_caches(tech, tmp_path):
+    # mesh=1e6: asserts are bounds/cache behavior, not wire accuracy. Its own
+    # cache: other tests on the session tech solve this same 2 mm route and
+    # could have cached N=2 already.
+    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6), cache_dir=tmp_path / "cache")
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=2000.0)
     p = simulate(tech, r, 2)
     assert not p.cached and p.ngspice_runs >= 1 and len(p.tran_rise_s) == len(p.tran_fall_s) == 2

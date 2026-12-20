@@ -127,19 +127,15 @@ def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
 def test_gui_log_links_open_in_log_viewer(qtbot, pdk, tmp_path):
     from types import SimpleNamespace
     from helpers import FakeWireRCBackend, fake_solve, keep_alive
-    from test_gui_calibrate import instant_calibrate
 
     sample_log = tmp_path / "study.log"
     sample_log.write_text("10:00:00 INFO longhaul.solve: status=met\n", encoding="utf-8")
-    cal_log = tmp_path / "cal.log"
-    cal_log.write_text("10:00:01 WARNING longhaul.cal: golden took 12s\n", encoding="utf-8")
 
     tech = SimpleNamespace(
         cfg=pdk.cfg, catalog=pdk.catalog, stack=pdk.stack,
         pvt=pdk.pvt, th=pdk.th, workers=2, cache_dir=tmp_path / "cache",
         wire_rc_backend=FakeWireRCBackend())
-    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0,
-                   calibrate_fn=instant_calibrate)
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
     qtbot.addWidget(keep_alive(w))
 
     assert not w.study_log_label.openExternalLinks()
@@ -148,13 +144,6 @@ def test_gui_log_links_open_in_log_viewer(qtbot, pdk, tmp_path):
     assert viewer is not None and viewer.isVisible()
     assert viewer.tabs.count() == 1
     assert "status=met" in viewer.tabs.widget(0).editor.toPlainText()
-
-    # Clicking a log link inside CalibrateDialog opens into the same viewer as a new tab.
-    dlg = w.open_calibrate_dialog()
-    assert not dlg.log_label.openExternalLinks()
-    dlg.log_label.linkActivated.emit(cal_log.resolve().as_uri())
-    assert viewer.tabs.count() == 2
-    assert "golden took 12s" in viewer.tabs.currentWidget().editor.toPlainText()
 
 
 def test_verbose_lines_with_status_met_stay_in_verbose_bucket(qtbot, tmp_path):

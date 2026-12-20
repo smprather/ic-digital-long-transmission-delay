@@ -7,7 +7,6 @@ from pathlib import Path
 
 from helpers import FakeWireRCBackend, canned_result, fake_solve, fake_tech, keep_alive
 
-from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.main_window import MainWindow
 from longhaul.gui.session import GuiSession
 from longhaul.logging_setup import logger, study_log_context
@@ -73,28 +72,15 @@ def test_gui_sweep_log_link_and_failure_tail(qtbot, pdk, tmp_path):
     assert "sweep boom" in text
 
 
-def test_gui_optimize_and_calibrate_write_study_logs(qtbot, pdk, tmp_path):
-    from longhaul.calibrate import DriveCalibration, PiCalibration, PiStep
-
+def test_gui_optimize_writes_study_log(qtbot, pdk, tmp_path):
     tech = _gui_tech(pdk, tmp_path / "cache")
 
     def fake_opt(schedule, problem, cancel=None, on_row=None, progress=None, refs=None, **kw):
         logger("gui.opt.test").verbose("opt trace candidate")
         raise RuntimeError("opt boom")
 
-    def fake_cal(t, route, limit, *, target_pct, golden_um, cancel=None, progress=None):
-        logger("gui.cal.test").verbose("cal trace target=%g", target_pct)
-        return PiCalibration(
-            target_pct=target_pct, golden_um=golden_um, golden_count=10,
-            drives=(DriveCalibration(
-                drive=route.drive, golden_delay_rise_s=1e-9, golden_delay_fall_s=1e-9,
-                golden_tran_rise_s=(1e-10,), golden_tran_fall_s=(1e-10,),
-                steps=(PiStep(1, 0.2, 0.2, True),), answer=1),),
-            answer=1, length_um=1000.0,
-        )
-
     win = MainWindow(tech, solve_fn=lambda *a, **k: canned_result(a[1], a[2]),
-                     optimize_search_fn=fake_opt, calibrate_fn=fake_cal, debounce_ms=0)
+                     optimize_search_fn=fake_opt, debounce_ms=0)
     qtbot.addWidget(keep_alive(win))
     win.show()
     win.main_tabs.setCurrentIndex(2)
@@ -109,18 +95,6 @@ def test_gui_optimize_and_calibrate_write_study_logs(qtbot, pdk, tmp_path):
     opt_logs = list((tech.cache_dir / "logs").glob("optimize-*.log"))
     assert len(opt_logs) == 1
     assert "opt trace candidate" in opt_logs[0].read_text()
-
-    dlg = CalibrateDialog(win, tech=tech, jobs=win.jobs, calibrate_fn=fake_cal,
-                          route_supplier=win.route, max_tran_supplier=win.max_tran_ns)
-    qtbot.addWidget(dlg)
-    dlg.show()
-    dlg.start_button.click()
-    qtbot.waitUntil(lambda: dlg._worker is None, timeout=5000)
-    assert dlg.log_label.isVisible()
-    assert "file://" in dlg.log_label.text()
-    cal_logs = list((tech.cache_dir / "logs").glob("calibrate-*.log"))
-    assert len(cal_logs) == 1
-    assert "cal trace target=" in cal_logs[0].read_text()
 
 
 def test_concurrent_studies_isolate_thread_pool_logs(tmp_path):

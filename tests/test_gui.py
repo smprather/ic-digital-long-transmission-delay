@@ -3205,7 +3205,7 @@ def test_sigint_handler_ignores_other_signals_and_restores_handler(qtbot, qapp):
 
 
 @pytest.mark.usefixtures("fake_tool_identities")
-def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_path, monkeypatch):
+def test_gui_decap_auto_resolution_and_solve_report(qtbot, pdk, tmp_path, monkeypatch):
     from conftest import CONFIG
     from longhaul.gui.solve_report import build_solve_report_html
     from longhaul.tech import load_tech
@@ -3213,7 +3213,6 @@ def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_pat
     tech = load_tech(CONFIG, cache_dir=tmp_path / "cache")
     tech.wire_rc_backend = FakeWireRCBackend()
     tech.drive_ohms = lambda cell, cancel=None: 1000.0
-    rev_before = tech.revision
     w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
     qtbot.addWidget(keep_alive(w))
 
@@ -3222,11 +3221,6 @@ def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_pat
     route_auto = dataclasses.replace(w.route(), decap_cell="auto", decap_count=2, decap_pin_ohms=50.0)
     w.show_route(route_auto, w.max_tran_ns())
     assert w.decap_combo.currentText() == "sg13cmos5l_decap_4"
-
-    # apply_mesh updates tech.revision in sync with Tech.
-    w.apply_mesh(4.0)
-    assert tech.cfg.mesh == 4.0
-    assert tech.revision != rev_before
 
     # solve_report: hidden detailed decap rows when N=0; accurate per-stage + total area when N>0.
     r_zero = diagram_result(dataclasses.replace(w.route(), decap_count=0), 3)

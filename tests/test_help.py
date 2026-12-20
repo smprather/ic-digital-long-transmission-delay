@@ -16,7 +16,8 @@ def test_help_logs_topic_and_no_run_dir(tmp_path, monkeypatch, capsys):
 def test_help_without_topic_lists_topics(capsys):
     assert main(["help"]) == 0
     out = capsys.readouterr().out
-    for topic in ("logs", "results", "config", "studies", "agents"):
+    for topic in ("logs", "results", "config", "studies", "agents",
+                  "calibration"):
         assert topic in out
 
 

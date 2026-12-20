@@ -59,14 +59,12 @@ from PyQt6.QtWidgets import (
 
 from longhaul import config_update, outputs
 from longhaul.accurate import accurate_solve, is_already_accurate
-from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
 from longhaul.config import ACCURATE_MESH_PIECES, Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
 from longhaul.gui.accurate_window import AccurateWindow
-from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.config_dialog import ConfigDialog
 from longhaul.gui.log_viewer import LogViewerWindow, bind_log_links
 from longhaul.gui.desktop import open_in_desktop_browser, open_with_desktop_handler
@@ -320,8 +318,7 @@ def _title(tech) -> str:
 class MainWindow(QMainWindow):
     def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
                  sweep_solve_fn=None, optimize_search_fn=None,
-                 calibrate_fn=calibrate_pi, session=None,
-                 accurate_fn=accurate_solve) -> None:
+                 session=None, accurate_fn=accurate_solve) -> None:
         super().__init__()
         self.tech = tech
         # The launch session, when this window was built by one: File >
@@ -341,7 +338,6 @@ class MainWindow(QMainWindow):
         tech.compute = window_budget(tech.workers, farm_max_jobs(tech),
                                      local_max_jobs=tech.cfg.local_max_jobs)
         self._solve_fn = solve_fn
-        self._calibrate_fn = calibrate_fn
         self._accurate_fn = accurate_fn
         self._accurate_window: AccurateWindow | None = None
         self._debounce_ms = debounce_ms
@@ -363,7 +359,6 @@ class MainWindow(QMainWindow):
         self._wave_dirty = False  # a waveform paint was skipped while hidden/un-sized
         self._wave_flush_scheduled = False
         self._tail_cache: tuple[Path, int, int, str] | None = None
-        self._calibrate_dialog: CalibrateDialog | None = None
         self._config_dialog: ConfigDialog | None = None
         self._log_viewer: LogViewerWindow | None = None
         self._open_schematic_after_save = True
@@ -1143,7 +1138,6 @@ class MainWindow(QMainWindow):
         tools_menu = menu_bar.addMenu("Tools")
         assert tools_menu is not None
         tools_menu.addAction("Configure config.toml…", self.open_config_dialog)
-        tools_menu.addAction("Calibrate π segments…", self.open_calibrate_dialog)
         tools_menu.addAction("Log viewer…", self.open_log_viewer)
         help_menu = menu_bar.addMenu("Help")
         assert help_menu is not None
@@ -1154,19 +1148,6 @@ class MainWindow(QMainWindow):
             self, "About longhaul",
             "longhaul - long-route delay, transition and energy estimation "
             "with repeaters, side routes, sweeps and optimization.")
-
-    def open_calibrate_dialog(self) -> CalibrateDialog:
-        """Show the one modeless calibration dialog, creating it on first use."""
-        if self._calibrate_dialog is None:
-            self._calibrate_dialog = CalibrateDialog(
-                self, tech=self.tech, jobs=self.jobs,
-                calibrate_fn=self._calibrate_fn,
-                route_supplier=self.route, max_tran_supplier=self.max_tran_ns)
-            self._calibrate_dialog.apply_requested.connect(self.apply_mesh)
-        self._calibrate_dialog.refresh_route()
-        self._calibrate_dialog.show()
-        self._calibrate_dialog.raise_()
-        return self._calibrate_dialog
 
     def open_accurate_window(self) -> AccurateWindow:
         """Show the one modeless Accurate solve window, creating it on first use."""
@@ -1299,32 +1280,6 @@ class MainWindow(QMainWindow):
             self._refresh_tran_bounds()
         if reducer_changed or adopted.probe_window != previous.probe_window:
             self._schedule()
-
-    def apply_mesh(self, mesh: float | str) -> None:
-        """Use a calibrated mesh setting for every tab's future solves, and re-solve."""
-        from longhaul.cache import technology_revision
-
-        apply_mesh = getattr(self.tech, "apply_mesh", None)
-        if callable(apply_mesh):
-            apply_mesh(mesh)
-            adopted = self.tech.cfg
-        else:
-            adopted = replace(self.tech.cfg, mesh=mesh)
-            self.tech.cfg = adopted
-            if all(hasattr(self.tech, attr) for attr in ("revision", "ngspice_id", "magic_id", "file_hashes")):
-                self.tech.revision = technology_revision(self.tech)
-        for tab in (self.sweep_tab, self.optimize_tab):
-            if tab.tech is not self.tech:
-                tab_apply = getattr(tab.tech, "apply_mesh", None)
-                if callable(tab_apply):
-                    tab_apply(mesh)
-                else:
-                    tab.tech.cfg = adopted
-                    if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
-                        tab.tech.revision = self.tech.revision
-        if self._calibrate_dialog is not None:
-            self._calibrate_dialog.refresh_route()
-        self._schedule()
 
     def _on_side_settings_changed(self) -> None:
         self._schedule()
@@ -2849,8 +2804,7 @@ class MainWindow(QMainWindow):
             return
         for window in list(self.netlist_windows):
             window.close()
-        for aux in (self._log_viewer, self._config_dialog, self._calibrate_dialog,
-                    self._accurate_window):
+        for aux in (self._log_viewer, self._config_dialog, self._accurate_window):
             if aux is not None:
                 aux.close()
         self.save_session_state()
