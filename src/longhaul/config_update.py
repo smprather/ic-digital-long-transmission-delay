@@ -111,9 +111,11 @@ OPTIONS: tuple[Option, ...] = (
         "Multiplies the automatic transient step (convergence tests change it)."),
     Option(
         "solve.tran_step_divisor", 20.0,
-        "Auto transient step: coarse worst transition / divisor, in ps; fallback\n"
-        "estimate / divisor clamped to 1-10 ps. Scalar or a [solve.\n"
-        "tran_step_divisor] table with default and per-layer overrides."),
+        "Auto transient step: min(coarse worst transition, stage-1 input\n"
+        "transition) / divisor, in ps; the stage-1 input is the limit ramp\n"
+        "or solve.stimulus_ramp_ns on a no-limit deck. Fallback estimate /\n"
+        "divisor clamped to 1-10 ps. Scalar or a [solve.tran_step_divisor]\n"
+        "table with default and per-layer overrides."),
     Option(
         "spice.simulator", "ngspice",
         'The transient simulator: "ngspice" or "spectre".'),

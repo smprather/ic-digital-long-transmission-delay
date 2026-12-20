@@ -168,7 +168,10 @@ batched and rare (only unconnected submitted pilots, at most once per
 - Auto transient step (`solve.tran_step = "auto"`, divided by
   `solve.tran_step_divisor`) and auto mesh (`path.mesh = "auto"`, RC <=
   `path.mesh_rc_fraction` of the worst transition) use the coarse pass's
-  measured worst transition per N (or nearest coarse N). `longhaul
+  measured worst transition per N (or nearest coarse N), capped by the
+  stage-1 input transition (the limit ramp, or `solve.stimulus_ramp_ns` on
+  the no-limit pre-driver deck) so a slow deck never steps coarser than the
+  forced input edge and aborts the transient. `longhaul
   calibrate` measures the coarse deck explicitly at each case's N and uses
   the measured rule, never the estimate fallback; the doctor sample and
   accurate's same-N rerun still use the estimate-step/8-piece fallbacks.

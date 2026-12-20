@@ -111,6 +111,23 @@ def test_odd_inverter_count_restores_in_active_mode(tech):
     assert result.probe.infeasible is None
 
 
+def test_slow_shielded_metal2_route_is_infeasible_not_failed(tech):
+    # Without the step cap this N=64 probe's 987 ps step aborted the ngspice
+    # transient ("Timestep too small") and failed the probe; capping at the
+    # 0.4 ns stage-1 input ramp gives 20 ps and the normal slow-deck result.
+    route = _route(
+        tech, SideRoutes(), length_um=5000.0, family="buf", drive=1,
+        layer="Metal2", below_layer="Metal1", above_layer="Metal3",
+        width_factor=1.0, spacing_factor=1.0, shielded=True)
+    result = simulate(tech, route, 64, max_tran_ns=0.4,
+                      coarse_tran_s={64: 19.7428e-9})
+    assert result.infeasible is not None
+    assert "does not reach the slew band by 30.1 ns" in result.infeasible
+    assert result.tran_step_ps == pytest.approx(20.0)
+    assert result.stage_ir_out_rise_v == ()
+    assert result.stage_ir_out_fall_v == ()
+
+
 def _deck_caps(tech, route, prefix):
     wire = tech.wire(route)
     end = end_spec(tech.cfg, tech.catalog, route)

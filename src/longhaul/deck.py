@@ -394,14 +394,20 @@ def _nodeset_note() -> tuple[str, ...]:
 
 def _tran_note(cfg: Config, step_ps: float, tstop_s: float,
                period_ns: float | None = None, *, measured_s: float | None = None,
-               divisor: float | None = None) -> tuple[str, ...]:
+               divisor: float | None = None,
+               input_s: float | None = None) -> tuple[str, ...]:
     if cfg.tran_step_auto:
         scale = ("" if cfg.tran_step_scale == 1
                  else f", x {_fmt_g(cfg.tran_step_scale)}")
         div = _fmt_g(DEFAULT_TRAN_STEP_DIVISOR if divisor is None else divisor)
         if measured_s is not None:
-            first = (f"Transient: {_fmt_g(step_ps)} ps step (auto: coarse worst "
-                     f"transition {_fmt_time(measured_s)} / {div}{scale})")
+            if input_s is not None and measured_s > input_s:
+                first = (f"Transient: {_fmt_g(step_ps)} ps step (auto: min(coarse "
+                         f"worst transition {_fmt_time(measured_s)}, stage-1 input "
+                         f"{_fmt_time(input_s)}) / {div}{scale})")
+            else:
+                first = (f"Transient: {_fmt_g(step_ps)} ps step (auto: coarse worst "
+                         f"transition {_fmt_time(measured_s)} / {div}{scale})")
         else:
             first = (f"Transient: {_fmt_g(step_ps)} ps step (auto fallback: fastest "
                      f"stage estimate / {div}, clamped to 1-10 ps{scale})")
@@ -430,7 +436,8 @@ def _end_section_comment(end: EndSpec) -> list[str]:
 
 
 # The fallback auto step's floor and cap, in ps. They apply only when no
-# coarse measurement exists; the measured auto rule is t_worst / divisor.
+# coarse measurement exists; the measured auto rule is
+# min(t_worst, stage-1 input transition) / divisor.
 MIN_STEP_PS = 1.0
 MAX_STEP_PS = 10.0
 # The mesh RC fraction default is MESH_RC_FRACTION, a config key now;
@@ -509,20 +516,42 @@ class StepRule:
     step_ps: float
     measured_s: float | None  # coarse worst transition, None on the estimate fallback
     divisor: float
+    input_s: float | None = None  # stage-1 input transition cap, measured rule only
+
+
+def stage1_input_transition_s(cfg: Config, slew_derate: float,
+                              max_tran_ns: float | None) -> float:
+    """The stage-1 input's transition between the slew thresholds, in seconds.
+
+    With a limit the direct ideal ramp crosses that band in
+    `max_tran_ns * slew_derate` ns. Without one the deck drives stage 1 from a
+    pre-driver cell fed by `solve.stimulus_ramp_ns`; that configured ramp is the
+    deck's transition estimate for the pre-driver output.
+    """
+    if max_tran_ns is not None:
+        return max_tran_ns * 1e-9 * slew_derate
+    return cfg.stimulus_ramp_ns * 1e-9
 
 
 def tran_step_rule(cfg: Config, wire: WireModel | None = None,
                    route: RouteInputs | None = None, n_stages: int | None = None,
                    cell: Cell | None = None, end_cap_f: float = 0.0,
                    drive_ohms: float = 0.0, *,
-                   coarse_tran_s: Mapping[int, float] | None = None) -> StepRule:
+                   coarse_tran_s: Mapping[int, float] | None = None,
+                   max_tran_ns: float | None = None,
+                   slew_derate: float = 1.0) -> StepRule:
     """Resolve the transient step in ps and its source.
 
     A fixed number ignores scaling. Auto uses the coarse deck's worst measured
-    transition for this N (or the nearest coarse N) divided by the layer's
-    solve.tran_step_divisor, with no clamp. Only when no coarse measurement
-    exists does it use the estimate rule and its 1-10 ps clamps. Both auto
-    paths multiply by solve.tran_step_scale.
+    transition for this N (or the nearest coarse N), capped by the stage-1
+    input's transition `t_in`, divided by the layer's solve.tran_step_divisor:
+    `min(t_worst, t_in) / divisor`. `t_in` is the limit ramp
+    (`max_tran_ns * 1e-9 * slew_derate`) when a limit is set, else the no-limit
+    deck's pre-driver stimulus ramp (`solve.stimulus_ramp_ns`). The cap keeps
+    the step fine enough to resolve the forced input edge; without it a slow
+    deck's measured step can exceed the input edge and abort the transient.
+    Only when no coarse measurement exists does it use the estimate rule and
+    its 1-10 ps clamps. Both auto paths multiply by solve.tran_step_scale.
     """
     if not cfg.tran_step_auto:
         if cfg.tran_step_ps is None:
@@ -534,21 +563,25 @@ def tran_step_rule(cfg: Config, wire: WireModel | None = None,
     divisor = cfg.tran_step_divisor.for_layer(route.layer)
     measured = nearest_coarse_tran(coarse_tran_s, n_stages)
     if measured is not None:
-        step_ps = measured * 1e12 / divisor * cfg.tran_step_scale
-    else:
-        step_ps = (auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f,
-                                     drive_ohms, divisor=divisor)
-                   * cfg.tran_step_scale)
-    return StepRule(step_ps, measured, divisor)
+        input_s = stage1_input_transition_s(cfg, slew_derate, max_tran_ns)
+        step_ps = min(measured, input_s) * 1e12 / divisor * cfg.tran_step_scale
+        return StepRule(step_ps, measured, divisor, input_s)
+    step_ps = (auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f,
+                                 drive_ohms, divisor=divisor)
+               * cfg.tran_step_scale)
+    return StepRule(step_ps, None, divisor)
 
 
 def tran_step_ps(cfg: Config, wire: WireModel | None = None, route: RouteInputs | None = None,
                  n_stages: int | None = None, cell: Cell | None = None,
                  end_cap_f: float = 0.0, drive_ohms: float = 0.0, *,
-                 coarse_tran_s: Mapping[int, float] | None = None) -> float:
+                 coarse_tran_s: Mapping[int, float] | None = None,
+                 max_tran_ns: float | None = None,
+                 slew_derate: float = 1.0) -> float:
     """The transient step in ps: a fixed number or the auto/Scaled rule."""
     return tran_step_rule(cfg, wire, route, n_stages, cell, end_cap_f, drive_ohms,
-                          coarse_tran_s=coarse_tran_s).step_ps
+                          coarse_tran_s=coarse_tran_s, max_tran_ns=max_tran_ns,
+                          slew_derate=slew_derate).step_ps
 
 
 @dataclass(frozen=True)

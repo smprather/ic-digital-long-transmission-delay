@@ -1030,8 +1030,17 @@ waveform recorded".
 
 `[solve] tran_step` is either `"auto"` or a fixed step in ps. `"auto"` uses
 the coarse pass's worst measured stage transition `t_worst` at this N (or at
-the nearest coarse N, ties to the larger N):
-`step = t_worst / solve.tran_step_divisor` ps, with no floor or cap.
+the nearest coarse N, ties to the larger N), capped by the stage-1 input's
+transition between the slew thresholds `t_in`:
+`step = min(t_worst, t_in) / solve.tran_step_divisor` ps. There is no floor.
+With a transition limit, `t_in = max_tran_ns * slew_derate` ns — the time the
+direct ideal input ramp takes across the slew thresholds. Without a limit the
+deck has no limit ramp: its stage-1 input is the pre-driver output, and the
+deck's transition estimate for it is the configured pre-driver stimulus ramp
+`solve.stimulus_ramp_ns`. The cap keeps the maximum step fine enough to
+resolve the forced input edge; a slow deck whose `t_worst` exceeds `t_in`
+would otherwise step coarser than the input ramp and can abort the transient
+(`Timestep too small`) instead of reporting infeasible.
 `solve.tran_step_divisor` defaults to `20` and must be finite and above 1.
 `solve.tran_step_scale` multiplies both automatic rules; only the convergence
 tests change it. When no coarse measurement exists, the fallback is

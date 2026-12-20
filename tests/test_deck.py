@@ -435,24 +435,74 @@ def test_measured_auto_step_uses_the_coarse_worst_transition(ctx):
     r = ctx.route(length_um=5000.0)
     cell = cell_of(ctx, "buf", 4)
     coarse = {20: 363.4e-12}
+    limit = 0.5
     rule = tran_step_rule(ctx.cfg, ctx.wire(r), r, 20, cell, cell.input_cap_f,
-                          1000.0, coarse_tran_s=coarse)
+                          1000.0, coarse_tran_s=coarse,
+                          max_tran_ns=limit, slew_derate=ctx.th.slew_derate)
     assert rule.measured_s == pytest.approx(363.4e-12)
     assert rule.divisor == 20.0
     assert rule.step_ps == pytest.approx(363.4e-12 * 1e12 / 20.0)
-    d = ctx.deck(r, 20, coarse_tran_s=coarse)
+    d = ctx.deck(r, 20, coarse_tran_s=coarse, max_tran_ns=limit)
     assert d.tran_step_ps == pytest.approx(rule.step_ps)
     assert "coarse worst transition 363.4 ps / 20" in d.text
     assert re.search(rf"^\.tran {d.tran_step_ps:g}p ", d.text, re.MULTILINE)
-    # No floor or cap for the measured rule: tiny and huge transitions scale
-    # linearly, and tran_step_scale multiplies the measured rule.
-    tiny = ctx.deck(r, 20, coarse_tran_s={20: 10e-12})
-    huge = ctx.deck(r, 20, coarse_tran_s={20: 10e-9})
+    # No floor for the measured rule: tiny transitions are not clamped; huge
+    # transitions are capped by the stage-1 input transition, and
+    # tran_step_scale multiplies the measured rule.
+    tiny = ctx.deck(r, 20, coarse_tran_s={20: 10e-12}, max_tran_ns=limit)
+    huge = ctx.deck(r, 20, coarse_tran_s={20: 10e-9}, max_tran_ns=limit)
     assert tiny.tran_step_ps == pytest.approx(0.5)
-    assert huge.tran_step_ps == pytest.approx(500.0)
+    assert huge.tran_step_ps == pytest.approx(
+        limit * 1e-9 * ctx.th.slew_derate * 1e12 / 20.0)
     scaled = ctx.deck(r, 20, cfg=replace(ctx.cfg, tran_step_scale=0.5),
-                      coarse_tran_s={20: 400e-12})
+                      coarse_tran_s={20: 400e-12}, max_tran_ns=limit)
     assert scaled.tran_step_ps == pytest.approx(10.0)
+
+
+def test_measured_step_caps_only_above_the_stage1_input_transition(ctx):
+    r = ctx.route(length_um=5000.0)
+    cell = cell_of(ctx, "buf", 4)
+    wire = ctx.wire(r)
+    coarse_huge = {20: 19.7428e-9}
+    limit = 0.4
+    t_in = limit * 1e-9 * ctx.th.slew_derate
+    capped = tran_step_rule(ctx.cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0,
+                            coarse_tran_s=coarse_huge, max_tran_ns=limit,
+                            slew_derate=ctx.th.slew_derate)
+    assert capped.input_s == pytest.approx(t_in)
+    assert capped.step_ps == pytest.approx(t_in * 1e12 / 20.0)
+    d = ctx.deck(r, 20, coarse_tran_s=coarse_huge, max_tran_ns=limit)
+    assert d.tran_step_ps == pytest.approx(capped.step_ps)
+    assert "stage-1 input" in d.text
+    # Below the cap the measured rule is unchanged (t_worst / divisor).
+    below_s = t_in * 0.9
+    below = tran_step_rule(ctx.cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0,
+                           coarse_tran_s={20: below_s}, max_tran_ns=limit,
+                           slew_derate=ctx.th.slew_derate)
+    assert below.step_ps == pytest.approx(below_s * 1e12 / 20.0)
+    # A derated library enlarges the limit ramp's crossing time.
+    derated = tran_step_rule(ctx.cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0,
+                             coarse_tran_s=coarse_huge, max_tran_ns=limit,
+                             slew_derate=2.0)
+    assert derated.input_s == pytest.approx(2.0 * t_in)
+    assert derated.step_ps == pytest.approx(2.0 * t_in * 1e12 / 20.0)
+    # Without a limit the deck's pre-driver stimulus ramp is the estimate.
+    nl_ramp = ctx.cfg.stimulus_ramp_ns * 1e-9
+    no_limit = tran_step_rule(ctx.cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0,
+                              coarse_tran_s={20: 1e-9})
+    assert no_limit.input_s == pytest.approx(nl_ramp)
+    assert no_limit.step_ps == pytest.approx(nl_ramp * 1e12 / 20.0)
+    nl_deck = ctx.deck(r, 20, coarse_tran_s={20: 1e-9})
+    assert nl_deck.tran_step_ps == pytest.approx(no_limit.step_ps)
+    # Below the no-limit estimate it is uncapped; a slower estimate raises it.
+    below_nl = tran_step_rule(ctx.cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0,
+                              coarse_tran_s={20: nl_ramp * 0.5})
+    assert below_nl.step_ps == pytest.approx(nl_ramp * 0.5 * 1e12 / 20.0)
+    slow_cfg = replace(ctx.cfg, stimulus_ramp_ns=0.05)
+    slow_nl = tran_step_rule(slow_cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0,
+                             coarse_tran_s={20: 1e-9})
+    assert slow_nl.input_s == pytest.approx(0.05e-9)
+    assert slow_nl.step_ps == pytest.approx(0.05e-9 * 1e12 / 20.0)
 
 
 def test_nearest_coarse_transition_and_ties(ctx):
@@ -470,7 +520,8 @@ def test_nearest_coarse_transition_and_ties(ctx):
     cell = cell_of(ctx, "buf", 4)
     # Configured deck uses the nearest coarse count, ties to the larger N.
     rule = tran_step_rule(ctx.cfg, ctx.wire(r), r, 5, cell, cell.input_cap_f,
-                          1000.0, coarse_tran_s={4: 100e-12, 6: 300e-12})
+                          1000.0, coarse_tran_s={4: 100e-12, 6: 300e-12},
+                          max_tran_ns=0.5, slew_derate=ctx.th.slew_derate)
     assert rule.measured_s == 300e-12
     assert rule.step_ps == pytest.approx(15.0)
 
@@ -508,21 +559,30 @@ def test_tran_step_divisor_per_layer_and_fixed(ctx):
     wire = ctx.wire(r)
     cfg = replace(ctx.cfg, tran_step_divisor=LayerSetting(
         20.0, {"Metal4": 40.0, "Metal1": 10.0}), tran_step_scale=2.0)
-    coarse = {5: 400e-12}
+    # 800 ps coarse worst is capped by the 400 ps limit ramp, then divided.
+    coarse = {5: 800e-12}
+    limit = 0.4
+    t_in_ps = limit * 1e-9 * ctx.th.slew_derate * 1e12
     # Default route layer Metal4 -> 400 ps / 40 * 2 = 20 ps.
     assert tran_step_rule(cfg, wire, r, 5, cell, cell.input_cap_f, 1000.0,
-                          coarse_tran_s=coarse).step_ps == pytest.approx(20.0)
+                          coarse_tran_s=coarse, max_tran_ns=limit,
+                          slew_derate=ctx.th.slew_derate).step_ps == pytest.approx(
+                              t_in_ps / 40.0 * 2.0)
     # Metal1 override -> 400 / 10 * 2 = 80 ps.
     m1 = replace(r, layer="Metal1")
     assert tran_step_rule(cfg, wire, m1, 5, cell, cell.input_cap_f, 1000.0,
-                          coarse_tran_s=coarse).step_ps == pytest.approx(80.0)
+                          coarse_tran_s=coarse, max_tran_ns=limit,
+                          slew_derate=ctx.th.slew_derate).step_ps == pytest.approx(
+                              t_in_ps / 10.0 * 2.0)
     # Other layers take the default divisor.
     m2 = replace(r, layer="Metal2")
     assert tran_step_rule(cfg, wire, m2, 5, cell, cell.input_cap_f, 1000.0,
-                          coarse_tran_s=coarse).step_ps == pytest.approx(40.0)
+                          coarse_tran_s=coarse, max_tran_ns=limit,
+                          slew_derate=ctx.th.slew_derate).step_ps == pytest.approx(
+                              t_in_ps / 20.0 * 2.0)
     # A fixed number is used as-is even with coarse data and scale.
     fixed = replace(cfg, tran_step_auto=False, tran_step_ps=7.5)
-    d = ctx.deck(r, 5, cfg=fixed, coarse_tran_s=coarse)
+    d = ctx.deck(r, 5, cfg=fixed, coarse_tran_s=coarse, max_tran_ns=limit)
     assert d.tran_step_ps == pytest.approx(7.5)
     assert ".tran 7.5p" in d.text
 

@@ -59,9 +59,12 @@ slots)` for a single solve; shared across study points/candidates);
 window around the coarse high end in one round, extends with the full slot
 width on a miss, and cancels still-running probes once a passing count and
 its failing predecessor decide the answer. The measured coarse worst
-transition per N also sizes the auto transient step (divided by
-solve.tran_step_divisor) and auto wire mesh (path.mesh and
-path.mesh_rc_fraction), using the nearest coarse N when needed. A backend
+transition per N, capped by the stage-1 input transition (the limit ramp, or
+solve.stimulus_ramp_ns on the no-limit pre-driver deck), also sizes the auto
+transient step (divided by solve.tran_step_divisor) and auto wire mesh
+(path.mesh and path.mesh_rc_fraction), using the nearest coarse N when
+needed. The cap keeps the step able to resolve the forced input edge and
+avoids transient aborts on slow decks. A backend
 without `very_low` runs the same W-ary search at configured accuracy with
 one INFO line naming why; decks without a coarse measurement use the
 estimate-step and 8-piece fallbacks.""",
@@ -375,8 +378,12 @@ Traps that cost agents the most time:
   * path.mesh is "auto" (auto mesh pieces from the coarse worst transition
     at N, L <= sqrt(fraction * t_worst / (r * c)), fallback 8 pieces per
     stage) or a max piece length in um. solve.tran_step = "auto" uses
-    t_worst / solve.tran_step_divisor ps (fallback clamp(estimate /
-    divisor, 1-10 ps)). Both keys accept scalar or per-layer tables
+    min(t_worst, t_in) / solve.tran_step_divisor ps, where t_in is the
+    stage-1 input transition (limit ramp max_tran_ns * slew_derate, or
+    solve.stimulus_ramp_ns on the no-limit pre-driver deck); capping at t_in
+    keeps the step able to resolve the input edge and avoids transient
+    aborts. Fallback without a coarse measurement: clamp(estimate /
+    divisor, 1-10 ps). Both keys accept scalar or per-layer tables
     ([path.mesh_rc_fraction], [solve.tran_step_divisor]: default plus
     layer names; unknown layers error and suggest check).
   * [gui] optimize_column_order / optimize_hidden_columns are stable

@@ -276,15 +276,18 @@ max_stages = 64
 probe_window = 2
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
-# "auto" uses the coarse deck's worst measured stage transition for this N
-# (or the nearest coarse N) divided by tran_step_divisor, with no floor or
-# cap. Without a coarse measurement it falls back to the fastest stage's
-# estimate / divisor, clamped to 1-10 ps. A number is a fixed step in ps.
-# The pre-driver's stimulus ramp is not part of the formula.
+# "auto" uses min(coarse measured worst stage transition, stage-1 input
+# transition) / tran_step_divisor, for this N or the nearest coarse N.
+# The stage-1 input is the limit ramp (max_tran_ns * slew_derate) or
+# stimulus_ramp_ns on the no-limit pre-driver deck; capping at it keeps the
+# step able to resolve the input edge and avoids transient aborts. Without a
+# coarse measurement it falls back to the fastest stage's estimate / divisor,
+# clamped to 1-10 ps. A number is a fixed step in ps.
 tran_step = "auto"
 
-# Auto step divisor (> 1): t_worst / divisor ps. Scalar or a
-# [solve.tran_step_divisor] table with default and per-layer overrides.
+# Auto step divisor (> 1): min(coarse transition, stage-1 input) / divisor
+# ps. Scalar or a [solve.tran_step_divisor] table with default and per-layer
+# overrides.
 tran_step_divisor = 20.0
 
 # Multiplies the auto step (both measured and fallback rules). Only the

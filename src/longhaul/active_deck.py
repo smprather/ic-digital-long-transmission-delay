@@ -797,7 +797,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
 
     title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um cycle input"
     step_rule = tran_step_rule(cfg, wire, route, n_stages, cell, last_cap, drive_ohms,
-                               coarse_tran_s=coarse_tran_s)
+                               coarse_tran_s=coarse_tran_s, max_tran_ns=max_tran_ns,
+                               slew_derate=th.slew_derate)
     step = step_rule.step_ps
     rise_window = timing.window("rise")
     fall_window = timing.window("fall")
@@ -884,7 +885,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         nodeset_note=_nodeset_note(),
         tran_note=_tran_note(cfg, step, timing.tstop_s, period_ns=sides.period_ns,
                              measured_s=step_rule.measured_s,
-                             divisor=step_rule.divisor),
+                             divisor=step_rule.divisor, input_s=step_rule.input_s),
         measure_notes=_active_measure_notes(cfg, th, route.supply_pin_ohms > 0),
         deck_lines=cfg.deck_lines)
 
