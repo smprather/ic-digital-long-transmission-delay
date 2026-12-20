@@ -778,7 +778,7 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     # Cancel is its own outcome, and the rows that finished stay on screen.
     assert tab.status_label.text().startswith("cancelled:")
-    assert "2 candidates kept" in tab.status_label.text()
+    assert "2 points kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
 
 
@@ -2312,7 +2312,7 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
     assert tab.status_label.text().startswith("cancelled:")
-    assert "2 candidates kept" in tab.status_label.text()
+    assert "2 points kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
 
 
@@ -2335,14 +2335,120 @@ def test_a_progress_only_tick_does_not_schedule_a_rebuild(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     worker = tab.worker
     assert worker is not None
+    before = tab.status_label.text()
     worker.on_progress("queueing on the farm")
-    qtbot.waitUntil(
-        lambda: tab.status_label.text() == "running: queueing on the farm",
-        timeout=5000)
-    # No new rows: the label changed, but no table rebuild was scheduled.
+    qtbot.wait(100)
+    # Forwarded wave/progress strings stay in the log; the running summary
+    # does not change to that text and no table rebuild is scheduled.
+    assert tab.status_label.text() == before
+    assert "queueing on the farm" not in tab.status_label.text()
     assert not tab._refresh_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+
+def test_running_status_footer_and_finished_summary_report_points_rates_and_slots(
+        qtbot, pdk, tmp_path):
+    clock = [0.0]
+    stage1, resume_finish, stage2 = (threading.Event(), threading.Event(),
+                                     threading.Event())
+    finish = threading.Event()
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None, on_flight=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        cached = replace(a_row(base, max_tran_ns=problem.max_tran_ns),
+                         simulated=0, cached=3)
+        fresh1 = replace(a_row(base, delay=1.9e-9, max_tran_ns=problem.max_tran_ns),
+                         simulated=2, cached=0)
+        fresh2 = replace(a_row(base, delay=1.5e-9, max_tran_ns=problem.max_tran_ns),
+                         simulated=1, cached=0)
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_flight is not None:
+            on_flight(4)
+        if on_row is not None:
+            on_row(cached)
+            on_row(fresh1)
+        stage1.set()
+        assert resume_finish.wait(5)
+        if on_flight is not None:
+            on_flight(2)
+        if on_row is not None:
+            on_row(fresh2)
+        if on_flight is not None:
+            on_flight(0)
+        stage2.set()
+        assert finish.wait(5)
+        return OptimizeResult(
+            rows=[cached, fresh1, fresh2], best=fresh2, refs={"delay": 2e-9},
+            waves=3, simulated=3, cached=3, stopped="exhausted",
+            elapsed_s=0.0, slot_seconds=64.0, capacity_seconds=100.0)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search, optimize_clock=lambda: clock[0])
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.jobs.setText("16")
+    tab.run_button.click()
+    assert stage1.wait(5)
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
+    qtbot.waitUntil(
+        lambda: tab.status_label.text() == (
+            "running: 2 points solved (1 cached) · 4/16 in flight · 0.0 s/point"),
+        timeout=5000)
+    job = w.jobs.job("optimize")
+    assert job is not None and job.progress == "2 points · 4/16 in flight"
+
+    clock[0] = 30.0
+    resume_finish.set()
+    assert stage2.wait(5)
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 3, timeout=5000)
+    qtbot.waitUntil(
+        lambda: tab.status_label.text() == (
+            "running: 3 points solved (1 cached) · 0/16 in flight · 15.0 s/point"),
+        timeout=5000)
+    assert job.progress == "3 points · 0/16 in flight"
+
+    # A 1 s tick with no new completion makes the stalled rate climb.
+    clock[0] = 40.0
+    tab._tick_timer.timeout.emit()
+    qtbot.waitUntil(
+        lambda: tab.status_label.text() == (
+            "running: 3 points solved (1 cached) · 0/16 in flight · 20.0 s/point"),
+        timeout=5000)
+
+    finish.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.status_label.text() == (
+        "exhausted · 3 points solved (1 cached) · 20.0 s/point · 3 waves · "
+        "slots 64% used")
+
+
+def test_finished_summary_omits_rate_without_fresh_points(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, on_row=None, refs=None, **kwargs):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = replace(a_row(base, max_tran_ns=problem.max_tran_ns),
+                      simulated=0, cached=2)
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_row is not None:
+            on_row(row)
+        return OptimizeResult(rows=[row], best=row, refs={"delay": 2e-9}, waves=1,
+                              simulated=0, cached=2, stopped="exhausted",
+                              elapsed_s=10.0)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search, optimize_clock=lambda: 1.0)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
+    assert w.optimize_tab.status_label.text() == (
+        "exhausted · 1 point solved (1 cached) · 1 wave")
 
 
 # -- Phase 3: cell reuse and the live sorting policy ----------------------------

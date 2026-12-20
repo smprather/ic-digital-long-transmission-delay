@@ -390,6 +390,9 @@ def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) ->
         "simulated": result.simulated,
         "cached": result.cached,
         "stopped": result.stopped,
+        "elapsed_s": result.elapsed_s,
+        "slot_seconds": result.slot_seconds,
+        "capacity_seconds": result.capacity_seconds,
         "best": ref_row(result.best),
         "aborted_by": ref_row(result.aborted_by),
     }
@@ -421,4 +424,7 @@ def optimize_result_from_json(
         cached=int(data.get("cached", 0)),
         stopped=str(data.get("stopped", "exhausted")),
         aborted_by=resolve(data.get("aborted_by")),
+        elapsed_s=float(data.get("elapsed_s", 0.0) or 0.0),
+        slot_seconds=float(data.get("slot_seconds", 0.0) or 0.0),
+        capacity_seconds=float(data.get("capacity_seconds", 0.0) or 0.0),
     )

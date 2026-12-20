@@ -41,6 +41,7 @@ from longhaul.optimize import (
     display,
     display_text,
     find_view,
+    point_counts,
     score_text,
     scored_view,
     search,
@@ -746,8 +747,17 @@ def _optimize(args) -> int:
             f"objective {score_text(best.score)}")
     else:
         say("no feasible design")
-    say(f"rows: {len(result.rows)}, new probes: {result.simulated}, "
-        f"cached: {result.cached}, waves: {result.waves}, stopped: {result.stopped}")
+    points, cached_points, fresh_points = point_counts(result.rows)
+    cached_part = f" ({cached_points:,} cached)" if cached_points else ""
+    summary = [f"{points:,} point{'s' if points != 1 else ''} solved{cached_part}"]
+    if fresh_points > 0:
+        summary.append(f"{max(0.0, result.elapsed_s) / fresh_points:.1f} s/point")
+    summary.append(f"{result.waves:,} wave{'s' if result.waves != 1 else ''}")
+    slot_pct = result.slot_use_pct
+    if slot_pct is not None:
+        summary.append(f"slots {slot_pct:.0f}% used")
+    summary.append(f"stopped: {result.stopped}")
+    say(" · ".join(summary))
     say(f"stop reason: {STOP_REASONS.get(result.stopped, result.stopped)}")
     if result.aborted_by is not None:
         say(f"aborted by: {_summary_row(result.aborted_by)}")

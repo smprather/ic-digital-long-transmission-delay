@@ -1,7 +1,6 @@
 """Remote-display and X11-friendly pacing for the Optimize tab."""
 
 import threading
-import time
 from dataclasses import replace
 
 from longhaul.gui.desktop import is_remote_display
@@ -34,41 +33,22 @@ def test_optimize_remote_pacing_and_progress_throttling(
     assert worker is not None
     try:
         assert tab._next_refresh_delay() >= REMOTE_REFRESH_MS
+        before = tab.status_label.text()
+        assert before.startswith("running:")
 
-        # The first progress message repaints immediately because the status
-        # label has not been touched for longer than PROGRESS_MS.
-        tab._last_status_at = 0.0
-        updates = []
-        original_set_status = tab._set_status_text
-
-        def record_status(text):
-            updates.append(text)
-            original_set_status(text)
-
-        monkeypatch.setattr(tab, "_set_status_text", record_status)
+        # Forwarded wave/progress strings stay in the log only now: neither a
+        # first message nor a rapid burst overwrites the points/rate/flight
+        # summary or schedules a table rebuild.
         worker.on_progress("LSF job 1")
-        qtbot.waitUntil(
-            lambda: tab.status_label.text() == "running: LSF job 1",
-            timeout=5000)
+        qtbot.waitUntil(lambda: not worker.has_pending(), timeout=5000)
+        assert tab.status_label.text() == before
+        assert "LSF job 1" not in tab.status_label.text()
 
-        # A rapid burst inside PROGRESS_MS is coalesced into one pending
-        # message; the label does not repaint for each worker notification.
-        updates.clear()
-        tab._last_status_at = time.monotonic()
         for index in range(2, 21):
             worker.on_progress(f"LSF job {index}")
-        qtbot.waitUntil(
-            lambda: tab._pending_progress == "LSF job 20", timeout=5000)
-        assert tab.status_label.text() == "running: LSF job 1"
-        assert tab._progress_timer.isActive()
-        assert updates == []
-
-        # When the throttle timer fires, only the latest message is flushed.
-        qtbot.waitUntil(
-            lambda: tab.status_label.text() == "running: LSF job 20",
-            timeout=5000)
-        assert updates == ["running: LSF job 20"]
-        assert tab._pending_progress is None
+        qtbot.waitUntil(lambda: not worker.has_pending(), timeout=5000)
+        assert tab.status_label.text() == before
+        assert "LSF job" not in tab.status_label.text()
         assert not tab._progress_timer.isActive()
         assert PROGRESS_MS > 0
     finally:

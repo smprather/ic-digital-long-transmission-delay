@@ -266,6 +266,26 @@ def test_the_final_csv_is_scored_with_the_final_references(
     assert float(rows[0]["objective"]) == 1.5
 
 
+def test_cli_text_output_reports_points_and_overall_slot_use(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    def fake(schedule, problem, **kwargs):
+        row = a_candidate(pdk, simulated=2, cached=0)
+        return OptimizeResult(rows=[row], best=row, refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="exhausted",
+                              elapsed_s=10.0, slot_seconds=64.0,
+                              capacity_seconds=100.0)
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "1 point solved" in out
+    assert "10.0 s/point" in out and "1 wave" in out
+    assert "slots 64% used" in out
+    assert "probe" not in out
+
+
 def test_an_interrupted_run_still_publishes_the_rows_it_finished(
         pdk, tmp_path, run_under, monkeypatch, capsys):
     def fake(schedule, problem, **kwargs):

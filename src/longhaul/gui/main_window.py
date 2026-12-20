@@ -318,7 +318,8 @@ def _title(tech) -> str:
 class MainWindow(QMainWindow):
     def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
                  sweep_solve_fn=None, optimize_search_fn=None,
-                 session=None, accurate_fn=accurate_solve) -> None:
+                 session=None, accurate_fn=accurate_solve,
+                 optimize_clock=None) -> None:
         super().__init__()
         self.tech = tech
         # The launch session, when this window was built by one: File >
@@ -732,7 +733,8 @@ class MainWindow(QMainWindow):
         self.main_tabs.addTab(central, "Solve")
         self.sweep_tab = SweepTab(tech, self, sweep_solve_fn or solve_fn)
         self.main_tabs.addTab(self.sweep_tab, "Sweep")
-        self.optimize_tab = OptimizeTab(tech, self, optimize_search_fn or search)
+        self.optimize_tab = OptimizeTab(tech, self, optimize_search_fn or search,
+                                        clock=optimize_clock)
         self.main_tabs.addTab(self.optimize_tab, "Optimize")
         self._sweep_opened = False
         self._optimize_opened = False

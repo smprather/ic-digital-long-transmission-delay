@@ -1109,6 +1109,35 @@ def test_the_log_ends_with_why_the_search_stopped_and_what_it_rejected(pdk, tmp_
         f" {found.simulated} new probes, {found.cached} cached")
 
 
+def test_each_wave_logs_points_slot_use_and_wall_seconds(pdk, tmp_path):
+    import logging
+    import re
+
+    tech = fake_tech(pdk, tmp_path)
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    log = logging.getLogger("longhaul.optimize")
+    level = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        with Schedule(tech, jobs=2) as schedule:
+            found = search(schedule, problem(), solve_fn=landscape(tech))
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level)
+    wave_lines = [m for m in messages if m.startswith("wave ")]
+    assert wave_lines
+    for line in wave_lines:
+        assert re.fullmatch(
+            r"wave \d+ \([^)]+\): \d+ points?, slot use \d+% of \d+, \d+\.\d s",
+            line), line
+    assert found.slot_use_pct is not None
+    assert found.capacity_seconds > 0
+    assert found.elapsed_s >= 0.0
+
+
 # --- abort on failure ---------------------------------------------------------
 
 

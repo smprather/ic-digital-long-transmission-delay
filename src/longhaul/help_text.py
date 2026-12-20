@@ -139,7 +139,10 @@ points are reported, not failures. Default solves include the coarse search.
 See 'longhaul help studies'.""",
     "optimize": f"""\
 Searches the problem file's design space by simulation, printing each
-wave and the winning design. The search restarts from new unevaluated
+wave (points, average slot use of the candidate pool, wall seconds) and
+the winning design; the final line reports points solved (and cached),
+wall seconds per freshly simulated point, waves and overall slot use.
+The search restarts from new unevaluated
 starts until the whole domain is evaluated (`exhausted`), cancelled
 (`cancelled`), aborted (`aborted`), or `optimize.max_minutes` /
 --max-minutes elapses (`time_limit`, label "time limit reached";

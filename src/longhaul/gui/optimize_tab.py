@@ -1,6 +1,7 @@
 """The Optimize tab: knobs, objective, a batched simulation search, best design."""
 
 import html
+import inspect
 import math
 import threading
 import time
@@ -75,6 +76,7 @@ from longhaul.gui.labels import (
     error_text as gui_error_text,
 )
 from longhaul.gui.log_viewer import bind_log_links
+from longhaul.gui.rate import PointRate
 from longhaul.gui.scatter import (
     DOT_PX,
     CategoryKey,
@@ -139,6 +141,7 @@ from longhaul.optimize import (
     display_text,
     find_view,
     limits_vary,
+    point_counts,
     score_text,
     scored_view,
     search,
@@ -181,6 +184,17 @@ _PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor",
                        "spacing_factor", "shielded")
 _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
 STOP_LABELS = {"time_limit": "time limit reached"}
+TICK_MS = 1000  # rate repaint interval while a run is in progress
+
+
+def _accepts_keyword(fn, name: str) -> bool:
+    """Whether a search function accepts `name` as a keyword (or **kwargs)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params)
 
 
 def _delay_per_mm(view: ScoredCandidate) -> float | None:
@@ -815,7 +829,8 @@ class OptimizeWorker(QThread):
     progress = pyqtSignal(str)
 
     def __init__(self, search_fn, tech, problem: Problem, job: Job,
-                 sigma: float | None = None, log_path: Path | None = None):
+                 sigma: float | None = None, log_path: Path | None = None,
+                 clock: Callable[[], float] | None = None):
         super().__init__()
         self.search_fn = search_fn
         self.tech = tech
@@ -823,6 +838,7 @@ class OptimizeWorker(QThread):
         self.job = job
         self.token = job.token
         self.sigma = sigma
+        self._clock = time.monotonic if clock is None else clock
         self.log_path: Path = log_path or (
             study_log_dir(tech) / f"optimize-{job.id}-{uuid.uuid4().hex[:6]}.log"
         )
@@ -831,13 +847,17 @@ class OptimizeWorker(QThread):
         self.error: str | None = None
         self._lock = threading.Lock()
         self._mailbox: deque = deque()
+        self._row_times: deque[float] = deque()
         self._latest_progress: str | None = None
+        self._latest_flight: int | None = None
         self._dirty = False  # an `updated` emission is pending its drain
 
     def on_row(self, row: CandidateRow) -> None:
         """Buffer one finished candidate; wake the GUI only when going dirty."""
+        stamp = self._clock()
         with self._lock:
             self._mailbox.append(row)
+            self._row_times.append(stamp)
             notify = not self._dirty
             self._dirty = True
         if notify:
@@ -847,6 +867,15 @@ class OptimizeWorker(QThread):
         """Keep only the latest progress string; wake the GUI when going dirty."""
         with self._lock:
             self._latest_progress = message
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
+    def on_flight(self, count: int) -> None:
+        """Keep only the latest in-flight point count (latest value wins)."""
+        with self._lock:
+            self._latest_flight = int(count)
             notify = not self._dirty
             self._dirty = True
         if notify:
@@ -862,19 +891,29 @@ class OptimizeWorker(QThread):
     def _emit_updated(self) -> None:
         self.updated.emit()
 
-    def drain(self) -> tuple[list, str | None]:
-        """Take every buffered row and the latest progress, clearing the mailbox."""
+    def drain_all(self) -> tuple[list, str | None, int | None, list[float]]:
+        """Take buffered rows, the latest progress, flight and row timestamps."""
         with self._lock:
             rows = list(self._mailbox)
             self._mailbox.clear()
+            times = list(self._row_times)
+            self._row_times.clear()
             progress = self._latest_progress
             self._latest_progress = None
+            flight = self._latest_flight
+            self._latest_flight = None
             self._dirty = False
+        return rows, progress, flight, times
+
+    def drain(self) -> tuple[list, str | None]:
+        """Take every buffered row and the latest progress, clearing the mailbox."""
+        rows, progress, _flight, _times = self.drain_all()
         return rows, progress
 
     def has_pending(self) -> bool:
         with self._lock:
-            return bool(self._mailbox) or self._latest_progress is not None
+            return (bool(self._mailbox) or self._latest_progress is not None
+                    or self._latest_flight is not None)
 
     def run(self) -> None:
         with study_log_context(self.log_path):
@@ -885,7 +924,10 @@ class OptimizeWorker(QThread):
                 if tech is not self.tech:
                     check_problem(self.problem, tech)
                 with Schedule(tech, self.problem.jobs) as schedule:
-                    extra = {"sigma": self.sigma} if self.sigma is not None else {}
+                    extra: dict[str, object] = (
+                        {"sigma": self.sigma} if self.sigma is not None else {})
+                    if _accepts_keyword(self.search_fn, "on_flight"):
+                        extra["on_flight"] = self.on_flight
                     self.result = self.search_fn(
                         schedule, self.problem, cancel=self.token,
                         on_row=self.on_row, progress=self.on_progress, refs=self.refs,
@@ -903,11 +945,13 @@ class OptimizeWorker(QThread):
 
 
 class OptimizeTab(QWidget):
-    def __init__(self, tech, main, search_fn=search):
+    def __init__(self, tech, main, search_fn=search, *,
+                 clock: Callable[[], float] | None = None):
         super().__init__()
         self.tech = tech
         self.main = main
         self.search_fn = search_fn
+        self._clock = clock
         self.current_path: Path | None = None
         self.rows: list[CandidateRow] = []
         self.all_views: list[ScoredCandidate] = []  # every row, before column filters
@@ -925,6 +969,13 @@ class OptimizeTab(QWidget):
         # tick never rescans every row seen so far.
         self._max_wave = 0
         self._simulated_total = 0
+        self._capacity = 0
+        self._in_flight = 0
+        self._fresh_count = 0
+        self._cached_points = 0
+        self._rate: PointRate | None = None
+        self._run_started_at: float | None = None
+        self._finished_at: float | None = None
         self._last_refresh_ms = 0.0  # wall time of the last table+plot rebuild
         self._refresh_pending = False  # deferred live refresh while tab is hidden
         self._last_status_at = 0.0
@@ -1405,6 +1456,9 @@ class OptimizeTab(QWidget):
         self._progress_timer.setSingleShot(True)
         self._progress_timer.setInterval(PROGRESS_MS)
         self._progress_timer.timeout.connect(self._flush_progress)
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(TICK_MS)
+        self._tick_timer.timeout.connect(self._on_rate_tick)
         self.main.jobs.changed.connect(self._on_jobs_changed)
         self._refresh_density_enabled()
         self._sync_side_routes_enabled()
@@ -2230,6 +2284,7 @@ class OptimizeTab(QWidget):
             return
         self._refresh_timer.stop()
         self._progress_timer.stop()
+        self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
         self._last_status_at = 0.0
@@ -2239,6 +2294,15 @@ class OptimizeTab(QWidget):
         self._refs = {}
         self._max_wave = 0
         self._simulated_total = 0
+        self._capacity = max(
+            1, problem.jobs if problem.jobs is not None
+            else default_candidate_jobs(self.tech))
+        self._in_flight = 0
+        self._fresh_count = 0
+        self._cached_points = 0
+        self._run_started_at = self._now()
+        self._finished_at = None
+        self._rate = PointRate(clock=self._now, start=self._run_started_at)
         self._last_refresh_ms = 0.0
         self._columns_fitted = False
         self._problem = problem
@@ -2256,7 +2320,7 @@ class OptimizeTab(QWidget):
         self.summary_label.setText("")
         self._set_run_label(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
-                                sigma=self.sigma_override())
+                                sigma=self.sigma_override(), clock=self._now)
         job.worker = worker
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
@@ -2266,7 +2330,8 @@ class OptimizeTab(QWidget):
         self.log_label.setText(format_log_link(worker.log_path))
         self.log_label.setVisible(True)
         self.run_button.setEnabled(False)
-        self.status_label.setText("running: wave 0")
+        self._update_running_status()
+        self._tick_timer.start()
         worker.start()
 
     def cancel(self) -> None:
@@ -2281,6 +2346,7 @@ class OptimizeTab(QWidget):
         overwrite the cancelling state."""
         self._refresh_timer.stop()
         self._progress_timer.stop()
+        self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
         self._set_status_text(
@@ -2306,17 +2372,29 @@ class OptimizeTab(QWidget):
             self._refresh_pending = False
             self._refresh()
 
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
     def _set_status_text(self, text: str) -> None:
         if self.status_label.text() != text:
             self.status_label.setText(text)
         self._last_status_at = time.monotonic()
 
     def _flush_progress(self) -> None:
-        message, self._pending_progress = self._pending_progress, None
+        # Forwarded wave/progress strings are log-only now; an event still
+        # recomputes the running summary (e.g. the rate) instead of painting
+        # that string into the status line.
+        self._pending_progress = None
         worker = self._worker
-        if message is None or worker is None or worker.token.cancelled:
+        if worker is None or worker.token.cancelled:
             return
-        self._set_status_text(f"running: {message}")
+        self._update_running_status()
+
+    def _on_rate_tick(self) -> None:
+        worker = self._worker
+        if worker is None or worker.token.cancelled:
+            return
+        self._update_running_status()
 
     def _next_refresh_delay(self) -> int:
         """Adaptive pace: a rebuild that took T ms earns 4T ms of calm after it,
@@ -2340,31 +2418,35 @@ class OptimizeTab(QWidget):
         worker = self._worker if worker is None else worker
         if worker is None:
             return []
-        new_rows, progress = worker.drain()
+        new_rows, progress, flight, times = worker.drain_all()
+        if len(times) < len(new_rows):
+            times = times + [self._now()] * (len(new_rows) - len(times))
+        now = self._now()
+        if flight is not None:
+            self._in_flight = int(flight)
         if new_rows:
             self.rows.extend(new_rows)
-            for row in new_rows:
+            for row, stamp in zip(new_rows, times):
                 if row.wave > self._max_wave:
                     self._max_wave = row.wave
                 self._simulated_total += row.simulated
+                if row.simulated > 0:
+                    self._fresh_count += 1
+                    if self._rate is not None:
+                        self._rate.add(stamp)
+                elif row.cached > 0:
+                    self._cached_points += 1
             self._refs = worker.refs
         if worker.token.cancelled:
             return new_rows
-        if new_rows:
+        if new_rows or flight is not None:
             self._pending_progress = None
             self._progress_timer.stop()
-            self._update_running_status()
+            self._update_running_status(now)
         elif progress is not None:
-            now = time.monotonic()
-            elapsed_ms = (now - self._last_status_at) * 1000.0
-            if elapsed_ms >= PROGRESS_MS:
-                self._pending_progress = None
-                self._progress_timer.stop()
-                self._set_status_text(f"running: {progress}")
-            else:
-                self._pending_progress = progress
-                if not self._progress_timer.isActive():
-                    self._progress_timer.start(max(1, int(PROGRESS_MS - elapsed_ms)))
+            # The forwarded wave/progress string stays in the log only; the
+            # event still refreshes the running summary (rate/time).
+            self._update_running_status(now)
         if arm and new_rows and not self._refresh_timer.isActive():
             # A burst rebuilds the table and plot once per paced interval,
             # not once per row; the finish flushes the last one. Skip hidden
@@ -2389,16 +2471,55 @@ class OptimizeTab(QWidget):
             worker.on_progress(message)
             self.drain()
 
-    def _update_running_status(self) -> None:
+    def _running_rate_text(self, now: float | None = None) -> str:
+        current = self._now() if now is None else now
+        rate = None if self._rate is None else self._rate.seconds_per_point(current)
+        if rate is None:
+            return f"{gui_format.EM_DASH} s/point"
+        return f"{rate:.1f} s/point"
+
+    def _update_running_status(self, now: float | None = None) -> None:
+        points = len(self.rows)
+        cached = self._cached_points
+        cached_part = f" ({cached:,} cached)" if cached else ""
         self._set_status_text(
-            f"running: wave {self._max_wave} · "
-            f"{gui_format.count_noun(len(self.rows), 'candidate')} · "
-            f"{gui_format.count_noun(self._simulated_total, 'new probe')}")
+            f"running: {gui_format.count_noun(points, 'point')} solved{cached_part} · "
+            f"{self._in_flight}/{self._capacity} in flight · "
+            f"{self._running_rate_text(now)}")
         if self._worker is not None:
             self.main.jobs.report(
                 self._worker.job.id,
-                f"wave {self._max_wave} · "
-                f"{gui_format.count_noun(len(self.rows), 'candidate')}")
+                f"{gui_format.count_noun(points, 'point')} · "
+                f"{self._in_flight}/{self._capacity} in flight")
+
+    def _cancelled_summary(self, points: int, fresh: int, elapsed: float,
+                           slot_part: str | None = None) -> str:
+        parts = [f"cancelled: {gui_format.count_noun(points, 'point')} kept"]
+        if fresh > 0:
+            parts.append(f"{elapsed / fresh:.1f} s/point")
+        if slot_part is not None:
+            parts.append(slot_part)
+        return " · ".join(parts)
+
+    def _finished_summary_text(self, result: OptimizeResult, elapsed: float) -> str:
+        points, cached, fresh = point_counts(result.rows)
+        slot_pct = result.slot_use_pct
+        slot_part = None if slot_pct is None else f"slots {slot_pct:.0f}% used"
+        if result.stopped == "cancelled":
+            return self._cancelled_summary(points, fresh, elapsed, slot_part)
+        stopped_label = STOP_LABELS.get(result.stopped, result.stopped)
+        cached_part = f" ({cached:,} cached)" if cached else ""
+        parts = [stopped_label,
+                 f"{gui_format.count_noun(points, 'point')} solved{cached_part}"]
+        if fresh > 0:
+            parts.append(f"{elapsed / fresh:.1f} s/point")
+        parts.append(gui_format.count_noun(result.waves, "wave"))
+        if slot_part is not None:
+            parts.append(slot_part)
+        if (result.stopped == "aborted" and result.aborted_by is not None
+                and result.aborted_by.reason):
+            parts.append(result.aborted_by.reason)
+        return " · ".join(parts)
 
     def _on_finished(self) -> None:
         worker = cast(OptimizeWorker, self.sender())
@@ -2406,8 +2527,10 @@ class OptimizeTab(QWidget):
         worker.job.finish()  # every finished worker closes its client, owner or not
         if worker is not self._worker:
             return  # a late finish from a run this tab has already left behind
+        self._finished_at = self._now()
         self._refresh_timer.stop()
         self._progress_timer.stop()
+        self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
         # Flush anything still buffered: the last coalesced `updated` may
@@ -2428,9 +2551,13 @@ class OptimizeTab(QWidget):
                 )
             self._refresh()
         elif worker.token.cancelled and worker.result is None:
-            self.status_label.setText(
-                f"cancelled: {gui_format.count_noun(len(self.rows), 'candidate')} kept"
-                if self.rows else "cancelled before the first wave")
+            if self.rows:
+                elapsed = max(0.0, (self._finished_at or self._now())
+                              - (self._run_started_at or 0.0))
+                self.status_label.setText(
+                    self._cancelled_summary(len(self.rows), self._fresh_count, elapsed))
+            else:
+                self.status_label.setText("cancelled before the first wave")
             self.summary_label.setText("")
             self._set_run_label(f"run {name!r}: cancelled")
             self._refresh()
@@ -2456,22 +2583,11 @@ class OptimizeTab(QWidget):
         result = self.result
         if result is None:
             return
-        if result.stopped == "cancelled":
-            self.status_label.setText(
-                f"cancelled: {gui_format.count_noun(len(result.rows), 'candidate')} kept · "
-                f"{gui_format.count_noun(result.simulated, 'new probe')} · "
-                f"{result.cached} cached")
+        if self._finished_at is not None and self._run_started_at is not None:
+            elapsed = max(0.0, self._finished_at - self._run_started_at)
         else:
-            stopped_label = STOP_LABELS.get(result.stopped, result.stopped)
-            text = (f"{stopped_label} · "
-                    f"{gui_format.count_noun(len(result.rows), 'candidate')} · "
-                    f"{gui_format.count_noun(result.simulated, 'new probe')} · "
-                    f"{result.cached} cached · "
-                    f"{gui_format.count_noun(result.waves, 'wave')}")
-            if result.stopped == "aborted" and result.aborted_by is not None \
-                    and result.aborted_by.reason:
-                text += f" · {result.aborted_by.reason}"
-            self.status_label.setText(text)
+            elapsed = max(0.0, result.elapsed_s)
+        self.status_label.setText(self._finished_summary_text(result, elapsed))
         name = self._problem.name if self._problem is not None else "run"
         stopped_label = STOP_LABELS.get(result.stopped, result.stopped)
         self._set_run_label(

@@ -522,3 +522,144 @@ def test_local_wave_never_oversubscribes_when_jobs_exceed_slots():
     # probe each, so total concurrent simulations never exceed 3.
     assert state["peak"] <= 3
     assert batches and all(batch == 1 for batch in batches)
+
+
+class _StepClock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def test_a_wave_reports_in_flight_points_as_they_change():
+    tech = synthetic_tech(workers=4)
+    routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(3)]
+    started = [threading.Event() for _ in routes]
+    release = [threading.Event() for _ in routes]
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        index = round(route.length_um / 100.0) - 1
+        started[index].set()
+        assert release[index].wait(5)
+        return canned_result(route, limit)
+
+    flights = []
+    holder = {}
+
+    def run():
+        with Schedule(tech, jobs=2) as schedule:
+            holder["wave"] = run_wave(
+                schedule, [(r, 0.5) for r in routes], solve_fn=fake,
+                on_flight=flights.append)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert started[0].wait(5) and started[1].wait(5)
+        deadline = time.monotonic() + 5
+        while flights != [2] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert flights == [2]
+        release[0].set()
+        assert started[2].wait(5)
+        deadline = time.monotonic() + 5
+        while flights != [2, 1, 2] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert flights == [2, 1, 2]
+        release[1].set()
+        deadline = time.monotonic() + 5
+        while flights != [2, 1, 2, 1] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert flights == [2, 1, 2, 1]
+        release[2].set()
+    finally:
+        for event in release:
+            event.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert [row.status for row in holder["wave"].rows] == ["met"] * 3
+    assert flights == [2, 1, 2, 1, 0]
+
+
+def test_a_cancelled_wave_does_not_report_flight_changes_after_cancel():
+    tech = synthetic_tech(workers=2)
+    routes = [synthetic_route()]
+    token = CancelToken()
+    flights = []
+    started, proceed = threading.Event(), threading.Event()
+    holder = {}
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        started.set()
+        assert proceed.wait(5)
+        if cancel is not None:
+            cancel.cancel()
+        return canned_result(route, limit)
+
+    def run():
+        with Schedule(tech, jobs=1) as schedule:
+            holder["wave"] = run_wave(
+                schedule, [(r, 0.5) for r in routes], solve_fn=fake,
+                cancel=token, on_flight=flights.append)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(5)
+    deadline = time.monotonic() + 5
+    while flights != [1] and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert flights == [1]
+    proceed.set()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert len(holder["wave"].rows) == 1
+    assert flights == [1]
+
+
+def test_a_wave_slot_use_integrates_points_in_flight_against_capacity():
+    tech = synthetic_tech(workers=8)
+    routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(2)]
+    clock = _StepClock()
+    started = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    one_left = threading.Event()
+    waves = {}
+
+    def on_flight(count):
+        if count == 1:
+            one_left.set()
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        index = round(route.length_um / 100.0) - 1
+        started[index].set()
+        assert release[index].wait(5)
+        return canned_result(route, limit)
+
+    def run():
+        with Schedule(tech, jobs=4) as schedule:
+            waves["wave"] = run_wave(
+                schedule, [(r, 0.5) for r in routes], solve_fn=fake,
+                clock=clock, on_flight=on_flight)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert started[0].wait(5) and started[1].wait(5)
+        clock.now = 10.0
+        release[0].set()
+        assert one_left.wait(5)
+        clock.now = 15.0
+        release[1].set()
+    finally:
+        for event in release:
+            event.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    wave = waves["wave"]
+    assert wave.capacity == 4
+    assert wave.seconds == pytest.approx(15.0)
+    # Both points were in flight 0..10 s (20 point-s), then one 10..15 s (5).
+    assert wave.slot_seconds == pytest.approx(25.0)
+    assert wave.capacity_seconds == pytest.approx(4 * 15.0)
+    assert wave.slot_use_pct == pytest.approx(100.0 * 25.0 / 60.0)

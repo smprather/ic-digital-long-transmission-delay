@@ -119,6 +119,16 @@ class WaveResult:
     simulated: int
     cached: int
     seconds: float
+    slot_seconds: float = 0.0
+    capacity_seconds: float = 0.0
+    capacity: int = 0
+
+    @property
+    def slot_use_pct(self) -> float | None:
+        """Average in-flight points as a percentage of the candidate pool width."""
+        if self.capacity_seconds <= 0:
+            return None
+        return 100.0 * self.slot_seconds / self.capacity_seconds
 
 
 @dataclass(frozen=True)
@@ -132,6 +142,33 @@ class OptimizeResult:
     # "exhausted", "time_limit", "cancelled", "aborted", "no_feasible" or "infeasible"
     stopped: str
     aborted_by: CandidateRow | None = None  # the failing row that ended an aborting run
+    elapsed_s: float = 0.0  # run wall seconds
+    slot_seconds: float = 0.0  # integral of points in flight over the run
+    capacity_seconds: float = 0.0  # integral of the candidate pool width over the run
+
+    @property
+    def slot_use_pct(self) -> float | None:
+        """Average in-flight points as a percentage of the candidate pool width."""
+        if self.capacity_seconds <= 0:
+            return None
+        return 100.0 * self.slot_seconds / self.capacity_seconds
+
+
+def fresh_point(row: CandidateRow) -> bool:
+    """Whether a candidate point launched at least one fresh simulation."""
+    return row.simulated > 0
+
+
+def cached_point(row: CandidateRow) -> bool:
+    """Whether a point was served wholly from cached probes (not fresh or skipped)."""
+    return row.simulated == 0 and row.cached > 0
+
+
+def point_counts(rows: Sequence[CandidateRow]) -> tuple[int, int, int]:
+    """(solved, cached, fresh) point counts for a run's candidate rows."""
+    cached = sum(1 for row in rows if cached_point(row))
+    fresh = sum(1 for row in rows if fresh_point(row))
+    return len(rows), cached, fresh
 
 
 def default_candidate_jobs(tech) -> int:
@@ -234,7 +271,9 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              on_progress: Callable[[str], None] | None = None,
              executor: ProbeExecutor | None = None,
              sigma: float | None = None,
-             stop_on_failure: bool = False) -> WaveResult:
+             stop_on_failure: bool = False,
+             on_flight: Callable[[int], None] | None = None,
+             clock: Callable[[], float] | None = None) -> WaveResult:
     """Evaluate a wave of candidates with a full pool of `schedule.jobs`.
 
     A finished candidate frees its slot for the next one, and `on_row` receives
@@ -243,13 +282,15 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     polled after every completion (a wave-level cutoff), and no further
     candidates start once it is true."""
     tech = schedule.tech
-    start = time.monotonic()
+    clock_fn = time.monotonic if clock is None else clock
+    start = clock_fn()
     scope = ledger.scope() if ledger is not None else None
     by_index: dict[int, CandidateRow] = {}
     pending: dict[Future[SolveResult], tuple[int, RouteInputs, float]] = {}
     stream = iter(candidates)
     slots = _wave_slots(tech, executor)
-    concurrency = max(1, min(schedule.jobs, slots))
+    capacity = max(1, int(schedule.jobs))
+    concurrency = max(1, min(capacity, slots))
     # Inspect at most the candidates that can run together so the batch share
     # is known before any solve starts; a lazy generator still streams normally.
     prefix = tuple(itertools.islice(stream, concurrency))
@@ -258,6 +299,38 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     index = 0
     ended = False
     simulated = cached = 0
+    # Slot use is the time integral of the points in flight over this wave; the
+    # denominator is the same integral of the candidate pool width.
+    slot_seconds = 0.0
+    capacity_seconds = 0.0
+    last_time = start
+    last_flight = 0
+    last_notified = 0
+
+    def advance_time(now: float | None = None) -> float:
+        nonlocal last_time, slot_seconds, capacity_seconds
+        current = clock_fn() if now is None else now
+        dt = max(0.0, current - last_time)
+        slot_seconds += last_flight * dt
+        capacity_seconds += capacity * dt
+        last_time = current
+        return current
+
+    def sample_pending() -> None:
+        """Close the interval since the last pending change, then update it."""
+        nonlocal last_flight
+        advance_time()
+        last_flight = len(pending)
+
+    def report_flight() -> None:
+        """Tell the observer when the pending point count changed."""
+        nonlocal last_notified
+        count = len(pending)
+        if count == last_notified:
+            return
+        last_notified = count
+        if on_flight is not None and not (cancel is not None and cancel.cancelled):
+            on_flight(count)
 
     def should_stop() -> bool:
         if cancel is not None and cancel.cancelled:
@@ -278,7 +351,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         guarded_progress(f"wave {wave}: {len(by_index)} done, {len(pending)} running")
 
     def fill() -> None:
-        nonlocal index, ended
+        nonlocal index, ended, last_flight
         while len(pending) < concurrency and not ended:
             if should_stop():
                 return
@@ -315,11 +388,17 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                 extra["sigma"] = sigma
             if stop_on_failure:
                 extra["stop_on_failure"] = True
+            change_time = clock_fn()
             future = schedule.submit(solve_fn, tech, route, limit,
                                      cancel=cancel, batch=batch, ledger=scope, **extra)
             pending[future] = (i, route, limit)
+            # The submission timestamp is taken before submit() so a worker that
+            # starts immediately cannot move an injected clock past it.
+            advance_time(change_time)
+            last_flight = len(pending)
 
     fill()
+    report_flight()
     while pending:
         done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED, timeout=0.05)
         if not done:
@@ -327,6 +406,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             continue
         for future in done:
             i, route, limit = pending.pop(future)
+            sample_pending()
             try:
                 result = future.result()
             except Cancelled:
@@ -341,7 +421,9 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                 simulated += result.simulated
                 cached += result.cached
             store(i, row)
+            report_flight()
         fill()
+        report_flight()
     rows = [by_index[i] for i in sorted(by_index)]
     if scope is not None:
         # What the wave started, counted at admission: a probe that failed still
@@ -349,7 +431,10 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         # that never touches the ledger can only report what it started itself.
         simulated = max(scope.launched, simulated)
         cached = max(scope.hits, cached)
-    return WaveResult(rows, simulated, cached, time.monotonic() - start)
+    end = advance_time()
+    return WaveResult(rows, simulated, cached, max(0.0, end - start),
+                      slot_seconds=slot_seconds, capacity_seconds=capacity_seconds,
+                      capacity=capacity)
 
 
 # -- scoring ---------------------------------------------------------------------
@@ -993,6 +1078,10 @@ class _Run:
     deadline: float | None = None
     clock: Callable[[], float] = time.monotonic
     run_token: CancelToken | None = None
+    on_flight: Callable[[int], None] | None = None
+    started_at: float = 0.0
+    slot_seconds: float = 0.0
+    capacity_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         # With abort_on_failure every solve runs under a child of the user's
@@ -1082,7 +1171,8 @@ class _Run:
             on_row=stream_row, stop=stop,
             on_progress=self.progress if self.progress is not None else None,
             executor=self.executor, sigma=self.sigma,
-            stop_on_failure=self.abort_on_failure)
+            stop_on_failure=self.abort_on_failure,
+            on_flight=self.on_flight, clock=self.clock)
         rows = [row for row in result.rows if row.status != "cancelled"]
         # Restore submission order for the barrier; the streamed prefix is replaced.
         self.rows[base_rows:] = rows
@@ -1090,22 +1180,19 @@ class _Run:
             self.evaluated[row.identity] = row
         self.simulated = base_simulated + result.simulated
         self.cached = base_cached + result.cached
+        self.slot_seconds += result.slot_seconds
+        self.capacity_seconds += result.capacity_seconds
         if not rows:
             return []
         self.fill_refs(rows)
+        slot_pct = result.slot_use_pct
+        slot_pct = 0.0 if slot_pct is None else slot_pct
+        points_word = "point" if len(rows) == 1 else "points"
+        message = (f"wave {self.wave} ({label}): {len(rows)} {points_word}, "
+                   f"slot use {slot_pct:.0f}% of {result.capacity}, "
+                   f"{result.seconds:.1f} s")
+        logger("optimize").info("%s", message)
         if self.progress is not None:
-            best = best_row(self.problem, rows, self.refs)
-            suffix = ""
-            if best is not None:
-                delay = best.metric("delay")
-                delay_text = "" if delay is None else f"{delay * 1e12:.1f} ps "
-                suffix = (f", best {delay_text}"
-                          f"N={best.n_stages} {best.route.layer} "
-                          f"{best.route.family}_{best.route.drive} "
-                          f"w={best.route.width_factor:g}")
-            message = (f"wave {self.wave} ({label}): {len(rows)} candidates, "
-                       f"{result.simulated} new probes, {result.cached} cached{suffix}")
-            logger("optimize").info("%s", message)
             self.progress(message)
         if self.on_wave is not None:
             self.on_wave(rows)
@@ -1228,7 +1315,8 @@ def search(schedule: Schedule, problem: Problem, *,
            ledger: ProbeLedger | None = None,
            executor: ProbeExecutor | None = None,
            sigma: float | None = None,
-           clock: Callable[[], float] | None = None) -> OptimizeResult:
+           clock: Callable[[], float] | None = None,
+           on_flight: Callable[[int], None] | None = None) -> OptimizeResult:
     """Run the search, selecting the study's executor and closing what it created.
 
     Only Optimize calls this, so an LSF executor configured for the study never
@@ -1239,7 +1327,8 @@ def search(schedule: Schedule, problem: Problem, *,
     try:
         return _search(schedule, problem, cancel=cancel, progress=progress,
                        solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs,
-                       ledger=ledger, executor=selected, sigma=sigma, clock=clock)
+                       ledger=ledger, executor=selected, sigma=sigma, clock=clock,
+                       on_flight=on_flight)
     finally:
         if owned and selected is not None:
             selected.close()
@@ -1255,10 +1344,12 @@ def _search(schedule: Schedule, problem: Problem, *,
             ledger: ProbeLedger | None = None,
             executor: ProbeExecutor | None = None,
             sigma: float | None = None,
-            clock: Callable[[], float] | None = None) -> OptimizeResult:
+            clock: Callable[[], float] | None = None,
+            on_flight: Callable[[int], None] | None = None) -> OptimizeResult:
     tech = schedule.tech
     clock_fn = time.monotonic if clock is None else clock
-    deadline = (clock_fn() + problem.max_minutes * 60.0
+    started_at = clock_fn()
+    deadline = (started_at + problem.max_minutes * 60.0
                 if problem.max_minutes is not None else None)
     grids = {knob: problem.grid(tech, knob) for knob in problem.free_knobs}
     # One run-scoped ledger shares a launch between concurrent requests for the
@@ -1269,7 +1360,8 @@ def _search(schedule: Schedule, problem: Problem, *,
                on_row, refs if refs is not None else {}, rules, executor=executor,
                sigma=sigma,
                abort_on_failure=bool(getattr(tech.cfg, "abort_on_failure", False)),
-               deadline=deadline, clock=clock_fn)
+               deadline=deadline, clock=clock_fn, on_flight=on_flight,
+               started_at=started_at)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
@@ -1334,5 +1426,8 @@ def _search(schedule: Schedule, problem: Problem, *,
         "search done: %s after %d waves, %d candidates (%d met, %d rejected), "
         "%d new probes, %d cached", stopped, run.wave, len(run.rows), met,
         len(run.rows) - met, run.simulated, run.cached)
+    elapsed = max(0.0, clock_fn() - run.started_at)
     return OptimizeResult(run.rows, best, run.refs, run.wave, run.simulated, run.cached,
-                          stopped, aborted_by=run.aborted_by)
+                          stopped, aborted_by=run.aborted_by, elapsed_s=elapsed,
+                          slot_seconds=run.slot_seconds,
+                          capacity_seconds=run.capacity_seconds)

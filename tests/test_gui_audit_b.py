@@ -208,8 +208,8 @@ def test_optimize_header_states_the_run_once_and_bottom_bar_keeps_progress(
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.run_label.text() == f"run {name!r}: 1 candidate · converged"
-    assert tab.status_label.text().startswith(
-        "converged · 1 candidate · 1 new probe ·")
+    assert tab.status_label.text().startswith("converged · 1 point solved")
+    assert "probe" not in tab.status_label.text()
     assert tab.filter_status.text().startswith("1 candidate · bold = Pareto front")
 
 

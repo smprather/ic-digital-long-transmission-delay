@@ -2205,14 +2205,17 @@ the best-design document to stdout.
 
 It prints each wave as it finishes and the winning design (illustrative
 numbers; the current output also includes `log:`, `stop reason:` and `wrote`
-lines):
+lines). Each wave reports its points, average in-flight slot use against the
+candidate pool width (`schedule.jobs`) and wall seconds; the final line reports
+points solved (cached points), wall seconds per freshly simulated point, waves
+and the run's overall slot use:
 
 ```
 log: /path/to/longhaul/runs/<run-id>/logs/optimize.log
-wave 1 (seed): 25 candidates, 87 new probes, 440 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
+wave 1 (seed): 25 points, slot use 62% of 12, 7.6 s
 reference: N=15 Metal4 buf_4 w=1 s=1 late variation delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
 best: N=3 TopMetal1 buf_16 w=1 s=1 | late variation delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
-rows: 25, new probes: 87, cached: 440, waves: 1, stopped: exhausted
+25 points solved (8 cached) · 0.4 s/point · 1 wave · slots 62% used · stopped: exhausted
 stop reason: the whole domain was evaluated
 pareto: 2 designs
 wrote /path/to/longhaul/runs/<run-id>/optimizations/<timestamp>-delay-example
@@ -2377,7 +2380,21 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   **Max minutes** (optional; empty means no wall-clock limit), always shown.
 - The summary above the table carries the best design with units and says how
   many candidates were rejected; the run name and state appear once in the
-  header, and the bottom bar carries live progress.
+  header, and the bottom bar carries the live status line: while running it
+  reads `running: 37 points solved (12 cached) · 4/16 in flight · 18.2 s/point`
+  (cached omitted when 0; `— s/point` until the first freshly simulated point).
+  A point is one candidate solve; the 16 is the candidate pool width
+  (`optimize.jobs`: by default `local_max_jobs`, or half the local workers, and
+  `execution.lsf.max_jobs` on the farm). The footer job report reads
+  `37 points · 4/16 in flight`. A 1 s tick recomputes the recent rate over the
+  last 10 freshly simulated points (cached and skipped points are instant and
+  excluded), so a stall raises the reported seconds per point. The finished
+  summary reads `exhausted · 52 points solved (12 cached) · 21.0 s/point ·
+  3 waves · slots 64% used` (`s/point` is run wall seconds divided by fresh
+  points, omitted when there are 0 fresh; `slots` is average points in flight
+  over the pool width and is omitted when there is no timing data); cancelled
+  reads `cancelled: 52 points kept · 21.0 s/point`; aborted keeps its reason
+  suffix.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
   late variation delay, window and both whole-route sigmas alongside stages,
   energy and area. **Show** filters **Feasible**, **Failed** or
