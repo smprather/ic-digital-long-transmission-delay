@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" viewBox="0 0 760 344" role="img" aria-labelledby="longhaul-title longhaul-description">
+    <title id="longhaul-title">Longhaul</title>
+    <desc id="longhaul-description">The word Longhaul in blue italic lettering with a red outline above a speeding eighteen-wheeler with a logic inverter on its blue trailer and orange and red flames trailing off the back.</desc>
+
+    <defs>
+        <g id="wheel">
+            <ellipse rx="23" ry="24" fill="#172342"/>
+            <circle r="10" fill="#eef3ff"/>
+            <circle r="3.5" fill="#172342"/>
+        </g>
+    </defs>
+
+    <g id="wordmark-layer" inkscape:groupmode="layer" inkscape:label="Wordmark">
+        <g id="wordmark-width" transform="translate(389.44 115) skewX(-6) translate(-389.44 -115) translate(389.44 0) scale(1.2 1) translate(-389.44 0)">
+            <text id="wordmark" x="389.44" y="115" text-anchor="middle" font-family="Kanit" font-weight="800" font-style="italic" font-size="70.72" letter-spacing="-1.77" fill="#244de8" stroke="#e02b20" stroke-width="3.25" stroke-linejoin="round" paint-order="stroke fill"><tspan id="initial-l" font-size="84.86">L</tspan>ONG<tspan id="large-h" font-size="84.86">H</tspan>AUL</text>
+        </g>
+    </g>
+
+    <g id="truck-layer" inkscape:groupmode="layer" inkscape:label="Truck and flames" transform="translate(0 120)">
+        <g id="artwork" transform="translate(86 0) skewX(-18)">
+            <g id="flames">
+                <path fill="#e02b20" d="M126 20C110 14 94 8 78 8C62 8 48 14 34 10C20 6 14 0 2 2C14 10 20 18 16 25C12 33 -2 35 -18 32C-6 42 14 43 32 39C48 35 62 31 74 37C85 42 84 50 72 55C54 63 30 59 12 65C-4 70 -16 80 -34 80C-20 88 -2 85 12 82C30 78 48 79 54 87C61 96 45 102 28 104C8 107 -8 116 -22 126C-2 122 16 119 30 122C45 125 45 133 32 140C20 147 4 150 -10 158C12 157 31 153 48 154C66 155 78 161 94 155C108 150 118 145 126 142Z"/>
+                <path fill="#e02b20" d="M-4 4C-14 2 -22 4 -30 10C-20 8 -12 10 -5 13C0 12 1 7 -4 4Z"/>
+                <path fill="#ff6a13" d="M-24 62C-34 58 -43 60 -51 67C-41 64 -33 67 -26 72C-20 71 -19 65 -24 62Z"/>
+                <path fill="#e02b20" d="M-12 137C-22 139 -28 145 -30 152C-22 147 -14 147 -6 150C-1 145 -4 139 -12 137Z"/>
+                <path fill="#ff6a13" d="M126 32C109 26 94 18 77 18C61 18 49 24 36 20C28 18 22 14 16 14C25 24 28 31 20 36C14 41 4 44 -4 43C12 49 29 47 43 43C57 39 69 39 77 45C86 52 79 60 65 64C49 69 30 67 16 72C6 76 -2 81 -12 83C3 86 18 81 31 82C47 82 63 86 63 94C63 103 47 108 32 110C20 112 10 117 0 124C17 120 34 119 44 125C54 131 48 139 36 144C28 148 20 150 12 152C30 149 47 146 62 149C83 153 103 143 126 134Z"/>
+                <path fill="#ffa41b" d="M126 48C110 43 96 33 82 33C69 33 59 40 48 38C59 45 75 46 77 54C80 64 64 70 50 73C38 76 29 79 21 85C35 82 50 84 54 91C60 101 43 108 31 113C43 111 58 113 61 121C64 129 51 135 39 139C55 136 71 138 84 136C100 133 114 126 126 120Z"/>
+            </g>
+
+            <g id="trailer">
+                <path fill="#172342" d="M131 129H272L261 174H253C249 161 238 152 224 152S199 161 195 174H193C189 161 178 152 164 152S139 161 135 174H120Z"/>
+                <path fill="#172342" d="M414 133H448L443 153H402Z"/>
+                <path fill="#244de8" d="M133 25H479Q488.6 25 488 34L482 131Q481.4 140 472 140H133Q119 140 119 126V39Q119 25 133 25Z"/>
+                <path fill="#a8bdff" d="M128 121H182L179 126H126ZM388 121H439L437 126H386Z"/>
+                <g id="inverter" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M216 82H255M255 54V110L322 82Z M340 82H379"/>
+                    <circle cx="331" cy="82" r="9"/>
+                </g>
+            </g>
+
+            <g id="tractor">
+                <path fill="#172342" d="M370 150H487L493 53C494 40 502 31 515 31H552C573 31 586 40 597 56L619 94L681 104C690 106 695 112 696 121L699 158C700 168 695 174 685 174H671C667 161 656 152 642 152S617 161 613 174H488C484 161 473 152 459 152S434 161 430 174H428C424 161 413 152 399 152S374 161 370 174H362Z"/>
+                <path fill="#3e5278" d="M509 61H524L521 99H506Z"/>
+                <path fill="#eef3ff" d="M551 59H574C581 59 586 63 590 70L606 97L552 106C548 107 545 104 545 100L547 64C547 61 548 59 551 59Z"/>
+                <path fill="#244de8" d="M504 120H573L561 131H503Z"/>
+                <path fill="#a8bdff" d="M511 151H581L574 158H550L544 165H505Z"/>
+                <path fill="none" stroke="#3e5278" stroke-width="4" stroke-linecap="round" d="M611 150C618 141 629 136 642 136C655 136 665 141 672 149"/>
+                <path fill="#eef3ff" d="M671 120L687 123L688 132H677Z"/>
+                <path fill="#a8bdff" d="M678 157H699V158C699 160 699 163 698 165H675Z"/>
+            </g>
+
+            <g id="wheels">
+                <use href="#wheel" x="164" y="181"/>
+                <use href="#wheel" x="224" y="181"/>
+                <use href="#wheel" x="399" y="181"/>
+                <use href="#wheel" x="459" y="181"/>
+                <use href="#wheel" x="642" y="181"/>
+            </g>
+        </g>
+    </g>
+</svg>
