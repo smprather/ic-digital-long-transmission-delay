@@ -17,20 +17,46 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-# What each shot shows and how it was driven, for docs/images/screenshots.json.
+# What each shot shows, its theme, and how it was driven, for docs/images/screenshots.json.
 SHOTS = {
-    "solve-results.png": "Solve tab, Results view: the demo's default 5 mm route, Auto update solve",
-    "waveform.png": "Solve tab, End-of-line waveform view of the same 5 mm route",
-    "accurate-solve.png": "Accurate solve window on the default route at 2 mm: current vs "
-                          "unreduced netlists at >= 10 mesh pieces/stage, with the abs/rel deltas",
-    "sweep-tab.png": "Sweep tab: buf_4 at 2 mm, 0.5 ns, layers Metal1..TopMetal1, outputs "
-                     "delay_base_s, worst_tran_s, n_stages, energy_cycle_j",
-    "optimize-tab.png": "Optimize tab: buf, 2 mm, 0.5 ns, drive and width_factor free, "
-                        "delay 1.0 + energy 0.5, batch search over 25 candidates",
-    "optimize-scatter.png": "Optimize tab: 1.5 mm, 0.5 ns, family/drive/width/layer free, "
-                            "delay 1.0 + energy 0.5 + area 0.25, batch search over 24 candidates",
-    "waveform-sides.png": "Solve tab waveform: 2 mm route between two opposite-polarity "
-                          "neighbors",
+    "solve-results.png": {
+        "theme": "longhaul",
+        "shows": "Solve tab, Results view: the demo's default 5 mm route, Auto update solve",
+    },
+    "waveform.png": {
+        "theme": "longhaul",
+        "shows": "Solve tab, End-of-line waveform view of the same 5 mm route",
+    },
+    "accurate-solve.png": {
+        "theme": "longhaul",
+        "shows": "Accurate solve window on the default route at 2 mm: current vs "
+                 "unreduced netlists at >= 10 mesh pieces/stage, with the abs/rel deltas",
+    },
+    "sweep-tab.png": {
+        "theme": "longhaul",
+        "shows": "Sweep tab: buf_4 at 2 mm, 0.5 ns, layers Metal1..TopMetal1, outputs "
+                 "delay_base_s, worst_tran_s, n_stages, energy_cycle_j",
+    },
+    "optimize-tab.png": {
+        "theme": "longhaul",
+        "shows": "Optimize tab: buf, 2 mm, 0.5 ns, drive and width_factor free, "
+                 "delay 1.0 + energy 0.5, batch search over 25 candidates",
+    },
+    "optimize-scatter.png": {
+        "theme": "longhaul",
+        "shows": "Optimize tab: 1.5 mm, 0.5 ns, family/drive/width/layer free, "
+                 "delay 1.0 + energy 0.5 + area 0.25, batch search over 24 candidates",
+    },
+    "waveform-sides.png": {
+        "theme": "longhaul",
+        "shows": "Solve tab waveform: 2 mm route between two opposite-polarity "
+                 "neighbors",
+    },
+    "solve-racing.png": {
+        "theme": "racing",
+        "shows": "Solve tab, Results view in the Racing theme: the demo's default "
+                 "5 mm route, Auto update solve",
+    },
 }
 REPO = Path(__file__).resolve().parents[1]
 
@@ -48,12 +74,13 @@ def write_manifest(folder: Path) -> None:
 
     dirty = bool(git("status", "--porcelain", "--untracked-files=no", "--", "src"))
     images = {}
-    for name, what in SHOTS.items():
+    for name, shot in SHOTS.items():
         path = folder / name
         if not path.is_file():
             continue
         image = QImage(str(path))
-        images[name] = {"shows": what, "width": image.width(), "height": image.height(),
+        images[name] = {"shows": shot["shows"], "theme": shot["theme"],
+                        "width": image.width(), "height": image.height(),
                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     doc = {"longhaul_version": longhaul.__version__,
            "commit": git("rev-parse", "--short=10", "HEAD"),
@@ -73,9 +100,10 @@ def write_manifest(folder: Path) -> None:
              "```", "",
              "`tests/test_readme_images.py` fails when a PNG no longer matches "
              "`screenshots.json`, so a hand-edited image is caught.", "",
-             "| Image | Size | Shows |", "|---|---|---|"]
+             "| Image | Size | Theme | Shows |", "|---|---|---|---|"]
     for name, meta in images.items():
-        lines.append(f"| `{name}` | {meta['width']}x{meta['height']} | {meta['shows']} |")
+        lines.append(f"| `{name}` | {meta['width']}x{meta['height']} | `{meta['theme']}` | "
+                     f"{meta['shows']} |")
     (folder / "README.md").write_text("\n".join(lines) + "\n")
     print("wrote", folder / "screenshots.json", flush=True)
 
@@ -94,7 +122,7 @@ from PyQt6.QtWidgets import QApplication
 
 from longhaul.cli import DEMO_CONFIG
 from longhaul.gui.main_window import MainWindow
-from longhaul.gui.theme import install_theme
+from longhaul.gui.theme import current_theme, install_theme
 from longhaul.optimize_spec import load_problem
 from longhaul.sweep_spec import load_sweep
 from longhaul.tech import load_tech
@@ -164,6 +192,10 @@ def wait(pred, what: str, timeout: float = 600.0) -> None:
 
 
 def save(name: str) -> None:
+    expected = SHOTS[name]["theme"]
+    active = current_theme().name
+    if active != expected:
+        raise SystemExit(f"{name}: expected the {expected} theme, active is {active}")
     w.grab().save(str(out / name))
     print("saved", name, flush=True)
 
@@ -291,5 +323,22 @@ print("sides solve:", w.status_text(), flush=True)
 w.tabs.setCurrentIndex(1)
 pump(1.0)
 save("waveform-sides.png")
+
+# Solve tab in the Racing theme: the same default 5 mm route as solve-results.png.
+install_theme(app, "racing")
+pump(0.2)
+previous = w
+previous.hide()
+w = MainWindow(tech)
+w.resize(1440, 900)
+w.show()
+pump(0.5)
+w.main_tabs.setCurrentIndex(0)
+w.run_button.click() if hasattr(w, "run_button") else None
+wait(lambda: w.status_text().startswith("done"), "the Racing solve")
+print("racing solve:", w.status_text(), flush=True)
+w.tabs.setCurrentIndex(0)
+pump()
+save("solve-racing.png")
 write_manifest(out)
 os._exit(0)
