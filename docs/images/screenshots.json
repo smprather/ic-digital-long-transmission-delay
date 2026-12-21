@@ -1,6 +1,6 @@
 {
-  "longhaul_version": "2026.12.10",
-  "commit": "0edb700890",
+  "longhaul_version": "2026.12.11",
+  "commit": "70200e123d",
   "source_dirty": false,
   "taken": "2026-12-21",
   "config": "src/longhaul/demo/demo.toml (packaged demo, real ngspice solves)",
@@ -11,14 +11,14 @@
       "theme": "longhaul",
       "width": 1440,
       "height": 900,
-      "sha256": "356359f53a62973eaac4ab4fb45bd71614c02d97749481bbb9f505e97d98e727"
+      "sha256": "fd094be500abba40024f73fafa8ebb6dfc16a3d12bf5a9cbb5bf06aa74555d93"
     },
     "waveform.png": {
       "shows": "Solve tab, End-of-line waveform view of the same 5 mm route",
       "theme": "longhaul",
       "width": 1440,
       "height": 900,
-      "sha256": "a5a0d24e425bcae5a8d50ab028c6fbd481961672e054f60c9370da6070a2aabc"
+      "sha256": "d211ea3209f0cada8f8ae5f5d85d08d0e8bc9396e28971c846250ed17417032b"
     },
     "accurate-solve.png": {
       "shows": "Accurate solve window on the default route at 2 mm: current vs unreduced netlists at >= 10 mesh pieces/stage, with the abs/rel deltas",
@@ -32,35 +32,35 @@
       "theme": "longhaul",
       "width": 1600,
       "height": 1000,
-      "sha256": "d8e793bb57574476af9a7ad75aa30cb72aec6a1ad051f0eb754e119fb8921e7b"
+      "sha256": "46d0d9255aa08c5912a4df97c9988bf4a860e8909bb34fd6131b667704a0aecb"
     },
     "optimize-tab.png": {
       "shows": "Optimize tab: buf, 2 mm, 0.5 ns, drive and width_factor free, delay 1.0 + energy 0.5, batch search over 25 candidates",
       "theme": "longhaul",
       "width": 1440,
       "height": 900,
-      "sha256": "e63708e9c5e9506b6232e655c6bd65ac2d56664c3e5255ef082abdf36951e1e1"
+      "sha256": "c5e588da25f54dd674fb851820fe9d5df2341c1ca22570d6219c71d3d159f82d"
     },
     "optimize-scatter.png": {
       "shows": "Optimize tab: 1.5 mm, 0.5 ns, family/drive/width/layer free, delay 1.0 + energy 0.5 + area 0.25, batch search over 24 candidates",
       "theme": "longhaul",
       "width": 1440,
       "height": 900,
-      "sha256": "96c3390fecb94c89bd1b79d30abad4e728041edf93add981d75e6b7e7416ea7e"
+      "sha256": "39815e10d3369f49ca7d5713fef33b2ecf9276c042bdfa55bcedf0a1d7233318"
     },
     "waveform-sides.png": {
       "shows": "Solve tab waveform: 2 mm route between two opposite-polarity neighbors",
       "theme": "longhaul",
       "width": 1440,
       "height": 900,
-      "sha256": "0f20899d3de7b3aa3c54ffd34c9457f7ba47a397b04ac03a1d451a462d931e01"
+      "sha256": "6c74e2bdf8e8c653ea524479796cda049bf465ec92594a699868ea3047e95d21"
     },
     "solve-racing.png": {
       "shows": "Solve tab, Results view in the Racing theme: the demo's default 5 mm route, Auto update solve",
       "theme": "racing",
       "width": 1440,
       "height": 900,
-      "sha256": "d0bc2fd2fb0315893d1609b6e7f2849431bb48f3c3811824767bc838098299ab"
+      "sha256": "71d606c1d98ff6b002c3183c0662335bd9c287e47fea777db3746abeee536d3c"
     }
   }
 }

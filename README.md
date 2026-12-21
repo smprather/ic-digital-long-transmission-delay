@@ -1622,7 +1622,7 @@ config for one session without saving it.
 
 The Racing theme:
 
-![The Solve tab in the Racing theme: the same 5 mm route and met result, on a dark navy window with yellow accents and silver text](docs/images/solve-racing.png)
+![The Solve tab in the Racing theme: the same 5 mm route and met result, on a dark navy window with red headings, tab, slider fills and schematic panels, yellow buttons and results, and silver text](docs/images/solve-racing.png)
 
 **Load…**, **Save** and **Save as…** act on the current tab and use the
 standard Open, Save and Save As shortcuts. Each tab's bottom bar has the same
