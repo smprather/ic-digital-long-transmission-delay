@@ -10,7 +10,7 @@
   <title
      id="longhaul-title">Longhaul</title>
   <desc
-     id="longhaul-description">The word Longhaul in blue italic lettering with a red outline above a speeding eighteen-wheeler with a logic inverter on its blue trailer and orange and red flames trailing off the back.</desc>
+     id="longhaul-description">The word Longhaul in yellow-orange italic lettering with a red outline above a speeding eighteen-wheeler with a logic inverter on its blue trailer and orange and red flames trailing off the back.</desc>
   <defs
      id="defs2">
     <g
@@ -37,7 +37,7 @@
        transform="translate(389.44 115) skewX(-6) translate(-389.44 -115) translate(389.44 0) scale(1.2 1) translate(-389.44 0)">
       <g
          id="wordmark"
-         style="font-style:italic;font-weight:800;font-size:70.72px;font-family:Kanit;letter-spacing:-1.77;text-anchor:middle;fill:#244de8;stroke:#e02b20;stroke-width:3.25;stroke-linejoin:round;paint-order:stroke fill"
+         style="font-style:italic;font-weight:800;font-size:70.72px;font-family:Kanit;letter-spacing:-1.77;text-anchor:middle;fill:#ffa41b;stroke:#e02b20;stroke-width:4.25;stroke-linejoin:round;paint-order:stroke fill"
          aria-label="LONGHAUL">
         <path
            style="font-size:84.86px"

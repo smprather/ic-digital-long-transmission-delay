@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" viewBox="0 0 760 344" role="img" aria-labelledby="longhaul-title longhaul-description">
     <title id="longhaul-title">Longhaul</title>
-    <desc id="longhaul-description">The word Longhaul in blue italic lettering with a red outline above a speeding eighteen-wheeler with a logic inverter on its blue trailer and orange and red flames trailing off the back.</desc>
+    <desc id="longhaul-description">The word Longhaul in yellow-orange italic lettering with a red outline above a speeding eighteen-wheeler with a logic inverter on its blue trailer and orange and red flames trailing off the back.</desc>
 
     <defs>
         <g id="wheel">
@@ -12,7 +12,7 @@
 
     <g id="wordmark-layer" inkscape:groupmode="layer" inkscape:label="Wordmark">
         <g id="wordmark-width" transform="translate(389.44 115) skewX(-6) translate(-389.44 -115) translate(389.44 0) scale(1.2 1) translate(-389.44 0)">
-            <text id="wordmark" x="389.44" y="115" text-anchor="middle" font-family="Kanit" font-weight="800" font-style="italic" font-size="70.72" letter-spacing="-1.77" fill="#244de8" stroke="#e02b20" stroke-width="3.25" stroke-linejoin="round" paint-order="stroke fill"><tspan id="initial-l" font-size="84.86">L</tspan>ONG<tspan id="large-h" font-size="84.86">H</tspan>AUL</text>
+            <text id="wordmark" x="389.44" y="115" text-anchor="middle" font-family="Kanit" font-weight="800" font-style="italic" font-size="70.72" letter-spacing="-1.77" fill="#ffa41b" stroke="#e02b20" stroke-width="4.25" stroke-linejoin="round" paint-order="stroke fill"><tspan id="initial-l" font-size="84.86">L</tspan>ONG<tspan id="large-h" font-size="84.86">H</tspan>AUL</text>
         </g>
     </g>
 
