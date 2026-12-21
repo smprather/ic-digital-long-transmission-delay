@@ -613,6 +613,16 @@ def test_no_snapshot_when_no_retry_follows(tmp_path, monkeypatch):
     assert not (tmp_path / "rise.attempt0.log").exists()
 
 
+def test_ngspice_identity_for_args_folds_in_replacement_options():
+    from longhaul.transient import NgspiceTransientBackend
+
+    configured = NgspiceTransientBackend("ng-1", simulator_args=("-n",))
+    coarse = NgspiceTransientBackend("ng-1", simulator_args=("-n", "-D", "x=1"))
+    assert configured.identity_for_args(configured.simulator_args) == configured.identity
+    assert configured.identity_for_args(coarse.simulator_args) == coarse.identity
+    assert configured.identity_for_args(()) == NgspiceTransientBackend("ng-1").identity
+
+
 def test_ngspice_backend_passes_simulator_args_and_keys_identity(tmp_path, monkeypatch):
     from longhaul.ngspice import ToolOutput
     from longhaul.transient import NgspiceTransientBackend

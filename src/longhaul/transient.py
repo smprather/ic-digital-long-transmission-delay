@@ -117,6 +117,16 @@ class TransientSimBackend(ABC):
         results.
         """
 
+    def identity_for_args(self, simulator_args: Sequence[str]) -> str:
+        """The backend identity for a job run with `simulator_args`.
+
+        Equal to `identity` for the configured options. A backend whose
+        `identity` folds its simulator options in overrides this so a job
+        that replaces them (a coarser search preset) reports the options it
+        actually runs with.
+        """
+        return self.identity
+
     @abstractmethod
     def build_deck(
         self,
@@ -230,6 +240,15 @@ class NgspiceTransientBackend(TransientSimBackend):
         base = f"ngspice:{self.ngspice_id}"
         if self.simulator_args:
             return f"{base}:args={json.dumps(list(self.simulator_args))}"
+        return base
+
+    def identity_for_args(self, simulator_args: Sequence[str]) -> str:
+        args = tuple(simulator_args)
+        if args == self.simulator_args:
+            return self.identity
+        base = f"ngspice:{self.ngspice_id}"
+        if args:
+            return f"{base}:args={json.dumps(list(args))}"
         return base
 
     @property

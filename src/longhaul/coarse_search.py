@@ -319,7 +319,8 @@ class FastStageSeed:
         work_dir = self.directory / f"n{n}-{key[:12]}"
         work_dir.mkdir(parents=True, exist_ok=True)
         job = ProbeJob(key=f"seed-{key}", make_deck=lambda _edge, _tstop: deck, retries=0,
-                       decks=(deck.edge,), backend_identity=backend.identity,
+                       decks=(deck.edge,),
+                       backend_identity=backend.identity_for_args(args),
                        simulator_identity=getattr(backend, "simulator_identity", ""),
                        simulator_args=tuple(args),
                        deck_timeout_min=float(getattr(

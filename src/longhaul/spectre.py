@@ -232,6 +232,15 @@ class SpectreTransientBackend(TransientSimBackend):
             return f"{base}:args={json.dumps(list(self.simulator_args))}"
         return base
 
+    def identity_for_args(self, simulator_args: Sequence[str]) -> str:
+        args = tuple(simulator_args)
+        if args == self.simulator_args:
+            return self.identity
+        base = f"spectre:{self.spectre_id}"
+        if args:
+            return f"{base}:args={json.dumps(list(args))}"
+        return base
+
     @property
     def simulator_identity(self) -> str:
         return self.spectre_id

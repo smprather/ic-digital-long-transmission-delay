@@ -1007,7 +1007,7 @@ def measure_coarse_tran(tech: Any, route: RouteInputs, n_stages: int,
             make_deck=lambda _edge, _tstop: deck,
             retries=0,
             decks=(deck.edge,),
-            backend_identity=backend.identity,
+            backend_identity=backend.identity_for_args(args),
             simulator_identity=getattr(backend, "simulator_identity", "") or "",
             simulator_args=tuple(args),
             deck_timeout_min=float(getattr(

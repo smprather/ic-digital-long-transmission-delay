@@ -3,15 +3,17 @@
 import dataclasses
 import math
 import threading
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from longhaul.coarse_search import FastStageSeed, seed_key, slew_deck
 from longhaul.config import LsfSettings
 from longhaul.execution import LocalExecutor
-from longhaul.lsf import LsfExecutor
+from longhaul.lsf import LsfExecutor, Scheduler
 from longhaul.model import default_route, end_spec
+from longhaul.ngspice import RunOutput
 from longhaul.probe import ProbeLedger
 
 _ANY: Any = None
@@ -111,6 +113,91 @@ def test_a_failed_coarse_probe_keeps_its_logs_and_falls_back(tech, tmp_path):
     assert seed(cell, tech.wire(route), route, 0.5, 12) is None
     assert "coarse deck failed" in (seed.fallback or "")
     assert list(directory.rglob("n.log"))  # kept for the report
+
+
+def test_a_coarse_spectre_job_round_trips_through_the_farm_as_its_coarse_backend(
+        pdk, tmp_path):
+    import json
+
+    from helpers import fake_tech
+    from helpers import route as make_route
+
+    from longhaul.config import LsfSettings
+    from longhaul.farm_worker import run_request
+    from longhaul.model import end_spec
+    from longhaul.spectre import SpectreTransientBackend
+
+    configured = ("+aps=moderate", "-mt")
+    coarse = ("-mt", "+aps=liberal")
+    tech = fake_tech(pdk, tmp_path / "cache")
+    tech.cfg = dataclasses.replace(pdk.cfg, simulator="spectre", osdi=(),
+                                   simulator_args=configured)
+    backend = SpectreTransientBackend("sp-1", simulator_args=configured)
+    tech.transient_backend = backend
+    route = make_route(pdk, length_um=2000.0)
+    reduced = dataclasses.replace(route, decap_count=0, decap_neighbors=False)
+    end = end_spec(tech.cfg, tech.catalog, reduced)
+    netlists = {cell.name: pdk.cfg.netlists[0]
+                for cell in tech.cells_for(reduced, end)}
+    deck = slew_deck(tech, reduced, tech.wire(reduced), end, netlists, 3, 0.5,
+                     mesh_pieces=2)
+    args = backend.args_for_deck(deck)
+    assert args == coarse
+    expected = SpectreTransientBackend("sp-1", simulator_args=coarse).identity
+    assert expected != backend.identity
+
+    def spectre_run(deck, workdir, cancel, simulator_args=(), deck_timeout_min=None):
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        return RunOutput({name: 1.0 for name in deck.names}, "ok", 0.01, 1)
+
+    class SpectreScheduler:
+        """Submit by running the real farm worker; report done at once."""
+
+        def __init__(self):
+            self.next_id = 1
+            self.names = {}
+            self.requests = []
+
+        def submit(self, spec):
+            job_id = str(self.next_id)
+            self.next_id += 1
+            self.names[job_id] = spec.name
+            job_dir = Path(spec.cwd)
+            request = json.loads((job_dir / "request.json").read_text())
+            self.requests.append(request)
+            assert run_request(
+                job_dir / "request.json", job_dir / "response.json",
+                backends={"spectre": (spectre_run, lambda: "sp-1")}) == 0
+            return job_id
+
+        def status(self, job_id):
+            return "done", self.names[job_id]
+
+        def cancel(self, job_id):
+            pass
+
+        def find(self, name):
+            return None
+
+    settings = LsfSettings(enabled=True, queue="q", project=None, max_jobs=1,
+                           memory_mb=512, timeout_s=1.0, poll_interval_s=0.01)
+    scheduler = SpectreScheduler()
+    farm = LsfExecutor(settings, simulator_id="sp-1",
+                       backend_identity=backend.identity,
+                       simulator_args=configured, scheduler=cast(Scheduler, scheduler),
+                       study_id="seed", work_dir=tmp_path / "farm")
+    try:
+        seed = FastStageSeed(tech, tmp_path / "seed", executor=farm)
+        values = seed._run(deck, "seedkey", args, 3, None, None)
+    finally:
+        farm.close()
+    assert set(values) == set(deck.names)
+    assert len(scheduler.requests) == 1
+    request = scheduler.requests[0]
+    assert request["backend"] == expected
+    assert request["simulator_args"] == list(coarse)
+    assert request["simulator"] == "sp-1"
 
 
 def test_attached_caches_are_read_for_coarse_seeds_without_writing(

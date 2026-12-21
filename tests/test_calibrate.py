@@ -141,6 +141,43 @@ def _run(pdk, tmp_path, *, layers=("Metal1", "Metal2", "Metal3"), **kwargs):
     return calibrate(_tech(pdk, tmp_path), layers=layers, **kwargs)
 
 
+def test_calibration_coarse_spectre_job_carries_its_coarse_backend(pdk, tmp_path):
+    from helpers import cycle_values
+    from helpers import route as make_route
+
+    from longhaul.calibrate import measure_coarse_tran
+    from longhaul.spectre import SpectreTransientBackend
+
+    configured = ("+aps=moderate", "-mt")
+    coarse = ("-mt", "+aps=liberal")
+    tech = _tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, simulator="spectre", osdi=(),
+                       simulator_args=configured)
+    backend = SpectreTransientBackend("sp-1", simulator_args=configured)
+    tech.transient_backend = backend
+    jobs = []
+
+    class Capture:
+        def run_probe(self, job, work_dir, **kwargs):
+            jobs.append(job)
+            deck = job.make_deck(job.decks[0], None)
+            values = cycle_values(deck, 0.05e-9)
+            return SimpleNamespace(edges={deck.edge: SimpleNamespace(
+                output=SimpleNamespace(values=values))})
+
+        def close(self):
+            pass
+
+    route = make_route(pdk, length_um=1000.0)
+    transition = measure_coarse_tran(tech, route, 3, 0.5, executor=Capture())
+    assert transition > 0
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.simulator_args == coarse
+    assert job.backend_identity == SpectreTransientBackend("sp-1", coarse).identity
+    assert job.backend_identity != backend.identity
+
+
 def test_layer_verdicts_sweeps_and_confirmation_escalation(pdk, tmp_path):
     calls = []
     result = _run(pdk, tmp_path, tolerance_pct=1.0,

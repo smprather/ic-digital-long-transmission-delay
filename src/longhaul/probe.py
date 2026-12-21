@@ -680,7 +680,7 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
         getattr(tech.cfg, "simulator_args", ()))
     return ProbeJob(
         key=key, make_deck=make_deck, retries=0, decks=("cycle",),
-        backend_identity=tech.transient_backend.identity,
+        backend_identity=tech.transient_backend.identity_for_args(sim_args),
         simulator_identity=tech.transient_backend.simulator_identity,
         simulator_args=sim_args,
         deck_timeout_min=float(getattr(
@@ -840,7 +840,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))
     job = ProbeJob(key=key, make_deck=make_deck, retries=0, decks=(CYCLE,),
-                   backend_identity=tech.transient_backend.identity,
+                   backend_identity=tech.transient_backend.identity_for_args(sim_args),
                    simulator_identity=tech.transient_backend.simulator_identity,
                    simulator_args=sim_args,
                    deck_timeout_min=float(getattr(

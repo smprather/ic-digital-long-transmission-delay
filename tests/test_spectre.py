@@ -638,6 +638,31 @@ def test_spectre_deck_inserts_user_deck_lines_and_restores_spice_lang(pdk):
     ]
 
 
+def test_a_spectre_probe_job_reports_the_backend_it_runs(pdk, tmp_path):
+    from longhaul.probe import probe_job
+
+    configured = ("+aps=moderate", "-mt")
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, simulator="spectre", osdi=(),
+                       simulator_args=configured)
+    backend = SpectreTransientBackend("sp-1", simulator_args=configured)
+    tech.transient_backend = backend
+    job = probe_job(tech, route(pdk, family="buf", drive=4), 2)
+    assert job.simulator_args == configured
+    assert job.backend_identity == backend.identity
+    assert job.simulator_identity == "sp-1"
+
+
+def test_spectre_identity_for_args_folds_in_replacement_options():
+    configured = SpectreTransientBackend("sp-1", simulator_args=("+aps=moderate", "-mt"))
+    coarse_args = ("-mt", "+aps=liberal")
+    coarse = SpectreTransientBackend("sp-1", simulator_args=coarse_args)
+    assert configured.identity_for_args(configured.simulator_args) == configured.identity
+    assert configured.identity_for_args(coarse_args) == coarse.identity
+    assert configured.identity_for_args(coarse_args) != configured.identity
+    assert configured.identity_for_args(()) == SpectreTransientBackend("sp-1").identity
+
+
 def test_spectre_backend_passes_simulator_args_and_keys_identity(tmp_path, monkeypatch):
     from pathlib import Path
 
