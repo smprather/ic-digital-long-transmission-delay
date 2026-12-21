@@ -1106,7 +1106,9 @@ def test_doctor_select_unsatisfiable(tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_doctor_hidden_farm_dir(tmp_path, monkeypatch):
+def test_doctor_hidden_farm_dir_still_runs_over_tcp_pilots(tmp_path, monkeypatch):
+    # TCP pilots bootstrap inline (#85): an execution host that cannot see the
+    # run root still connects and runs the sample; doctor only warns.
     from longhaul.run_dir import current_run_paths
 
     farm_dir = current_run_paths().farm_dir
@@ -1114,10 +1116,11 @@ def test_doctor_hidden_farm_dir(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch, hidden=(farm_dir,))
     try:
         code, lines, rendered = _run(_emulated_cfg(tmp_path))
-        assert code == 1
-        failed = next(c for c in _checks(lines, "FAIL")
-                      if "farm sample job failed" in c.text)
-        assert "farm directory" in failed.hint
+        assert code == 0, [c.text for c in _checks(lines, "FAIL")]
+        assert any("pilot connect: TCP connected" in c.text
+                   for c in _checks(lines, "ok"))
+        assert not any("farm sample job failed" in c.text
+                       for c in _checks(lines, "FAIL"))
         assert not any("Traceback" in r for r in rendered)
         _assert_no_pending_jobs(bindir)
     finally:

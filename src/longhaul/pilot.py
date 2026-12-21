@@ -321,7 +321,6 @@ class PilotPool:
         self._release_since: float | None = None
         self._released_job_ids: set[str] = set()
         self._last_bjobs_check: float | None = None
-        self._ever_connected = False
         self._started_at: float | None = None
         self._last_logged_snapshot: tuple | None = None
         self._submit_failures = 0
@@ -1044,7 +1043,6 @@ class PilotPool:
                 conn.record = record
             conn.ready = True
             self._connections.add(conn)
-            self._ever_connected = True
             logger("lsf").info(
                 "LSF pilots: pilot %s connected from %s (%d cpus, job %s)",
                 conn.pilot_id, conn.host or conn.address, conn.cpus,
@@ -1552,7 +1550,7 @@ class PilotPool:
                 else:
                     pilot.status = status
             if (ended and not self._pilots and not self._connections
-                    and not self._fallbacks and not self._ever_connected):
+                    and not self._fallbacks):
                 message = pilot_ended_failure(ended, self.jobs_dir)
                 failed = self._fail_waiting_requests_locked(message)
                 if failed:
@@ -1587,8 +1585,6 @@ class PilotPool:
             reason = doc.get("reason") if isinstance(doc.get("reason"), str) else ""
             markers[pilot_id] = (job_id, reason or "unknown reason")
         with self._lock:
-            if markers:
-                self._ever_connected = True
             for pilot_id, (job_id, reason) in markers.items():
                 if pilot_id not in self._fallback_logged:
                     self._fallback_logged.add(pilot_id)

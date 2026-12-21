@@ -2728,7 +2728,7 @@ of 200) while some submitted pilot is unconnected, at most once per 5 minutes
 per session plus once 30 s after each submission burst, and never while every
 pilot is connected; connected and file-fallback pilots cost zero scheduler
 calls. The first check after a burst waits 30 s; when every unconnected pilot
-has ended and none ever connected, waiting requests fail at once with `LSF
+has ended and no pilot is connected, waiting requests fail at once with `LSF
 pilot <id> exited <status> before connecting; ... scheduler log <path>` (an
 exit 127 adds the not-found-on-the-execution-host hint).
 Pending needs no `bjobs`: pending = submitted − connected − known ended (a
