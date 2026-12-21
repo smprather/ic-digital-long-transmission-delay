@@ -202,23 +202,27 @@ _LONGHAUL_COLORS = {
     "error": "#ff8c9e",
 }
 
+# Racing: the livery palette as published by third-party color references
+# (no official guide exists): navy #131e39 (panels), yellow #fdd900 (accent)
+# and silver #c0bfbf (muted text). The other tokens are derived from them
+# for contrast; warning is orange so it never reads as the accent.
 _RACING_COLORS = {
     "name": "racing",
     "label": "Racing",
     "window": "#0b1430",
     "base": "#0a1128",
-    "panel": "#121f45",
+    "panel": "#131e39",
     "control": "#18264f",
     "hover": "#22346a",
     "border": "#6375a5",
     "indicator_border": "#b9c4dd",
     "grid": "#243458",
     "ink": "#f1f5ff",
-    "muted": "#b6c1d9",
+    "muted": "#c0bfbf",
     "disabled": "#8793b0",
-    "accent": "#ffc906",
-    "accent_hover": "#ffd84d",
-    "accent_pressed": "#e0ad00",
+    "accent": "#fdd900",
+    "accent_hover": "#ffe54d",
+    "accent_pressed": "#d9b800",
     "on_accent": "#0b1430",
     "selection": "#2a4d9b",
     "warning": "#ff9f43",
@@ -269,7 +273,7 @@ def _racing_theme() -> Theme:
         plot=PlotStyle(
             figure=colors["window"], surface=colors["base"], ink=colors["ink"],
             muted=colors["muted"], grid=colors["grid"], accent=colors["accent"],
-            series=("#ffc906", "#ff8c42", "#c7d0e4", "#4da3ff",
+            series=("#fdd900", "#ff8c42", "#c7d0e4", "#4da3ff",
                     "#7fe0ff", "#a78bfa", "#3ddc97", "#ff7ac8"),
             failed=colors["error"],
         ),
@@ -292,12 +296,12 @@ def _racing_theme() -> Theme:
         log_kv="#8fc7ff",
         log_match_bg="#4a3a00",
         log_match_fg="#ffe58a",
-        log_current_bg="#ffc906",
+        log_current_bg="#fdd900",
         log_current_fg="#0b1430",
-        heat_stops=("#4da3ff", "#7b61ff", "#ff7ac8", "#ff8c42", "#ffc906"),
+        heat_stops=("#4da3ff", "#7b61ff", "#ff7ac8", "#ff8c42", "#fdd900"),
         padlock_halo="#060b1c",
         padlock_shackle="#f1f5ff",
-        padlock_body="#ffc906",
+        padlock_body="#fdd900",
     )
 
 
