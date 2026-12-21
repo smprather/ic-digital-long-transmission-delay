@@ -1099,6 +1099,106 @@ def test_release_falls_back_to_individual_cancel_without_cancel_many(tmp_path):
         pool.close()
 
 
+# --- submit-failure backoff (issue #84) --------------------------------------
+
+
+class FailingSubmitScheduler(RecordingScheduler):
+    """A scheduler whose bsub answer can be switched from rejected to accepted."""
+
+    def __init__(self, reason: str = "User cannot use the queue. Job not submitted."):
+        super().__init__()
+        self.reason = reason
+        self.fail = True
+        self.attempts: list[str] = []
+
+    def submit(self, spec):
+        with self.lock:
+            self.attempts.append(spec.name)
+        if self.fail:
+            raise SimulationFailed(
+                f"bsub did not submit {spec.name}: {self.reason}")
+        return super().submit(spec)
+
+
+def test_submit_warnings_deduplicate_on_the_scheduler_reason(tmp_path, caplog):
+    now = [0.0]
+    settings = _settings(max_jobs=1)
+    sched = FailingSubmitScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="longhaul.lsf"):
+            for _ in range(3):
+                assert pool._submit_pilot() is False
+        warnings = [record.getMessage() for record in caplog.records
+                    if record.levelno == logging.WARNING
+                    and "could not submit LSF pilot" in record.getMessage()]
+        repeats = [record.getMessage() for record in caplog.records
+                   if record.levelno == logging.DEBUG
+                   and "could not submit LSF pilot" in record.getMessage()
+                   and " again:" in record.getMessage()]
+        assert len(warnings) == 1
+        assert "User cannot use the queue. Job not submitted." in warnings[0]
+        assert len(repeats) == 2
+    finally:
+        pool.close()
+
+
+def test_three_submit_failures_fail_every_waiting_request(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=2)
+    sched = FailingSubmitScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        requests = _register_requests(pool, 2, "waiting")
+        for _ in range(3):
+            pool._fill_if_needed()
+        assert len(sched.attempts) == 3
+        assert pool._submit_blocked
+        assert list(pool._pending) == []
+        assert not list(pool.queue_dir.glob("*.json"))
+        for req in requests:
+            assert req.done.is_set()
+            assert "LSF rejected the pilot job 3 times:" in (req.error or "")
+            assert "User cannot use the queue. Job not submitted." in (req.error or "")
+            assert "[execution.lsf] queue/project/resources (longhaul doctor)" in (
+                req.error or "")
+    finally:
+        pool.close()
+
+
+def test_a_failed_pool_stays_idle_until_new_demand_retries_one_submission(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=1)
+    sched = FailingSubmitScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        for _ in range(3):
+            assert pool._submit_pilot() is False
+        assert pool._submit_blocked
+        for _ in range(5):
+            now[0] += 5.0
+            pool._fill_if_needed()
+        assert len(sched.attempts) == 3
+
+        sched.fail = False
+        _register_requests(pool, 1, "recovery")
+        assert not pool._submit_blocked
+        assert pool._submit_failures == 0
+        pool._fill_if_needed()
+        assert len(sched.attempts) == 4
+        assert len(pool._pilots) == 1
+
+        # A success reset the counter: two later failures do not trip the limit.
+        pool._pilots.clear()
+        sched.fail = True
+        assert pool._submit_pilot() is False
+        assert pool._submit_pilot() is False
+        assert pool._submit_failures == 2
+        assert not pool._submit_blocked
+    finally:
+        pool.close()
+
+
 # --- lsf-emulator integration -------------------------------------------------
 
 

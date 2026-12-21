@@ -93,6 +93,8 @@ __all__ = [
 SESSION_HEARTBEAT_WRITE_S = 1.0
 # How long excess pending pilots must stay unneeded before being cancelled.
 PILOT_RELEASE_GRACE_S = 30.0
+# Consecutive bsub failures with no live pilot before waiting work is failed.
+SUBMIT_FAILURE_LIMIT = 3
 # How long a cancel waits for the pilot to kill its simulator and answer.
 CANCEL_RESPONSE_WAIT_S = 3.0
 # How long a timed-out request waits for the pilot to notice its cancel.
@@ -144,6 +146,18 @@ def _write_bytes_atomic(path: Path, data: bytes, mode: int | None = None) -> Non
         except OSError:
             pass
     os.replace(tmp, path)
+
+
+def _submit_reason(error: BaseException, name: str) -> str:
+    """The scheduler's reason, with this pilot's generated job name removed."""
+    text = str(error).strip()
+    if not text:
+        text = type(error).__name__
+    prefix = f"bsub did not submit {name}"
+    if text.startswith(prefix):
+        text = text[len(prefix):].lstrip(": ").strip()
+    text = text.replace(name, "<pilot job>")
+    return text or "bsub rejected the pilot job"
 
 
 @dataclass
@@ -279,7 +293,10 @@ class PilotPool:
         self._last_bjobs_check: float | None = None
         self._started_at: float | None = None
         self._last_logged_snapshot: tuple | None = None
-        self._last_submit_error: str | None = None
+        self._submit_failures = 0
+        self._submit_error: str | None = None
+        self._submit_blocked = False
+        self._submit_reasons_warned: set[str] = set()
         self._pending_limit_checked = False
         self._pending_limit_supported = False
         self._pending_limit_warned = False
@@ -545,6 +562,7 @@ class PilotPool:
         path = self.queue_dir / f"{request_id}.json"
         _write_json(path, doc)
         with self._lock:
+            self._allow_new_submission_locked()
             self._first_request_seen = True
             self._update_release_timer_locked()
         self.notify_work()
@@ -660,6 +678,40 @@ class PilotPool:
     def _has_work_locked(self) -> bool:
         return self._demand_locked() > 0
 
+    def _allow_new_submission_locked(self) -> None:
+        """A new request revives a pool that stopped on repeated bsub failures."""
+        if not self._submit_blocked:
+            return
+        self._submit_blocked = False
+        self._submit_failures = 0
+        self._submit_error = None
+        logger("lsf").debug(
+            "LSF pilots: new demand; retrying pilot submission after failure")
+
+    def _fail_waiting_requests_locked(self, message: str) -> int:
+        """Fail every unfinished request at once, with one shared reason."""
+        failed = 0
+        for req in self._requests.values():
+            if (req.done.is_set() or req.result is not None
+                    or req.error is not None or req.cancelled):
+                continue
+            req.error = message
+            req.done.set()
+            failed += 1
+            try:
+                self._pending.remove(req)
+            except ValueError:
+                pass
+            try:
+                req.queue_path.unlink(missing_ok=True)
+                req.queue_written = False
+            except OSError:
+                pass
+        if failed:
+            self._refresh_release_timer_locked()
+            self._cv.notify_all()
+        return failed
+
     def register_request(self, *, request_id: str, key: str, directory: Path,
                          request_path: Path, response_path: Path, request: dict,
                          files: dict[str, bytes], collateral: tuple[str, ...],
@@ -681,6 +733,7 @@ class PilotPool:
                 pointer=pointer)
             self._requests[request_id] = req
             self._pending.append(req)
+            self._allow_new_submission_locked()
             self._first_request_seen = True
             if collateral:
                 self._collateral.update(collateral)
@@ -1252,6 +1305,8 @@ class PilotPool:
             with self._lock:
                 if self._closed:
                     return
+                if self._submit_blocked:
+                    return
                 now = self._clock()
                 demand = self._demand_locked()
                 if demand > 0:
@@ -1372,18 +1427,41 @@ class PilotPool:
                 pending_limit_min=pending_limit)
             job_id = self.scheduler.submit(spec)
         except Exception as error:  # noqa: BLE001 - retried on the next poll
-            message = str(error)
-            if message != self._last_submit_error:
-                self._last_submit_error = message
-                logger("lsf").warning("could not submit LSF pilot %s: %s", name, error)
+            reason = _submit_reason(error, name)
+            with self._cv:
+                if reason in self._submit_reasons_warned:
+                    logger("lsf").debug(
+                        "could not submit LSF pilot %s again: %s", name, reason)
+                else:
+                    self._submit_reasons_warned.add(reason)
+                    logger("lsf").warning(
+                        "could not submit LSF pilot %s: %s", name, reason)
+                self._submit_error = reason
+                if self._alive_count_locked() == 0:
+                    self._submit_failures += 1
+                    if self._submit_failures >= SUBMIT_FAILURE_LIMIT:
+                        self._submit_blocked = True
+                        message = (
+                            f"LSF rejected the pilot job "
+                            f"{self._submit_failures} times: {reason}; "
+                            "check [execution.lsf] queue/project/resources "
+                            "(longhaul doctor)")
+                        failed = self._fail_waiting_requests_locked(message)
+                        if failed:
+                            logger("lsf").warning(
+                                "LSF pilots: failing %d waiting request(s)",
+                                failed)
+                self._cv.notify_all()
             return False
-        self._last_submit_error = None
         with self._cv:
             if self._closed:
                 pilot = _Pilot(name=name, job_id=job_id, status=PENDING,
                                submitted_at=self._clock())
                 self._cancel_job(pilot)
                 return False
+            self._submit_failures = 0
+            self._submit_error = None
+            self._submit_blocked = False
             self._pilots[job_id] = _Pilot(
                 name=name, job_id=job_id, status=PENDING,
                 submitted_at=self._clock(),

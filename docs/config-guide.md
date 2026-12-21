@@ -368,6 +368,14 @@ re-counted; a released pilot that still connects is sent `stop` and exits.
 Each burst and release logs one INFO line:
 `LSF pilots: submitted N for D queued simulations (A alive)` and
 `LSF pilots: released N pending pilots (demand D, C connected)`.
+A rejected `bsub` logs one WARNING per distinct scheduler reason with the
+generated pilot job name removed from the comparison; repeats at DEBUG. Each
+burst tries at most one submission per supervisor tick. After 3 consecutive
+failures with no connected or pending pilot, the pool stops submitting and
+fails every waiting request at once with `LSF rejected the pilot job 3 times:
+<bsub reason>; check [execution.lsf] queue/project/resources (longhaul
+doctor)`. A new request clears that state and tries one submission again; a
+success resets the counter.
 Cancelling a queued request removes it from the queue; cancel reaches a
 running pilot as a message (or
 `<pool>/cancel/<request id>` in file mode) so it kills its own simulator

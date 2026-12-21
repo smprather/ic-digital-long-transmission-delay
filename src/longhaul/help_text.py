@@ -265,7 +265,8 @@ Levels, most useful first:
   WARNING  what you must know (failed probe, discarded polarity fix,
            cache-from warning: a pattern matched nothing or nothing attached,
            an unauthenticated pilot peer refused, a pilot that fell back
-           to files, an unreadable collateral path)
+           to files, an unreadable collateral path, a rejected pilot
+           submission, waiting work failed after 3 rejections)
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
            sweep/optimize `wave ...` lines (optimize labels name the phase,
@@ -408,7 +409,12 @@ Traps that cost agents the most time:
     min(max_jobs, queued + running requests), submitting missing pilots in one
     burst and releasing excess pending pilots (newest first, one batched
     bkill) after 30 s unneeded; connected idle pilots exit after
-    pilot_idle_min.
+    pilot_idle_min. A rejected bsub warns once per distinct scheduler
+    reason (repeats at DEBUG); after 3 consecutive rejections with no
+    live pilot the pool fails every waiting request at once
+    (`LSF rejected the pilot job 3 times: ...; check
+    [execution.lsf] queue/project/resources (longhaul doctor)`), and a
+    new request retries one submission (a success resets the counter).
     Pilots connect over an authenticated TCP endpoint
     (pilot_host default socket.getfqdn(), pilot_port default 0 =
     OS-chosen; secret in `<pool>/secret`, endpoint in

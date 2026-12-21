@@ -26,7 +26,8 @@ grep " INFO " <run-log>                   # the narrative
 
 - WARNING first: failed probes, discarded polarity fixes, refused
   unauthenticated pilot peers, pilots that fell back to files, unreadable
-  collateral paths.
+  collateral paths, rejected pilot submissions, and waiting work failed
+  after 3 bsub rejections.
 - INFO second: `route ...`, `starting at N=...`,
   `N=...: worst ... (limit ...) pass/over`, `done: <status> ...`,
   `coarse search unavailable; searching at configured accuracy: ...` (the
@@ -121,6 +122,11 @@ missing pilots in bursts and releasing excess pending pilots (newest first,
 one batched `bkill`) after 30 s unneeded; connected idle pilots exit after
 `pilot_idle_min`. Logs show `LSF pilots: submitted N for D queued simulations
 (A alive)` and `LSF pilots: released N pending pilots (demand D, C connected)`.
+A rejected `bsub` warns once per distinct reason (name removed; repeats at
+DEBUG); 3 consecutive rejections with no live pilot fail every waiting
+request with `LSF rejected the pilot job 3 times: ...; check
+[execution.lsf] queue/project/resources (longhaul doctor)`, and a new
+request retries one submission (a success resets the counter).
 Pilots use an authenticated TCP
 endpoint (`pilot_host`, `pilot_port`, `<pool>/endpoint.json`,
 `<pool>/secret`): the deck and run-root files travel in the work message
