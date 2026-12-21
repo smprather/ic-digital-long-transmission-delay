@@ -424,7 +424,7 @@ PROBE_KEY_VERSION = 11  # measured coarse step/mesh rules
 
 # Bumped whenever the measured-drive deck, its measured fields or the drive
 # algorithm changes.
-DRIVE_KEY_VERSION = 1
+DRIVE_KEY_VERSION = 2
 
 
 def deck_digest(text: str) -> str:
@@ -691,7 +691,7 @@ def drive_key_parts(tech: Tech, cell, deck, *,
         "files": files,
         "pvt": dataclasses.asdict(tech.pvt),
         "stimulus_ramp_ns": getattr(tech.cfg, "stimulus_ramp_ns", 0.03),
-        "ngspice_id": getattr(tech, "ngspice_id", ""),
+        "simulator": tech.transient_backend.identity,
         "simulator_args": list(simulator_args),
     }
 

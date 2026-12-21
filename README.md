@@ -988,14 +988,16 @@ LVF sigma tables are read directly at the library voltage — no voltage
 extrapolation is performed, because the cell's local rail after IR drop is
 intended to sit near the library voltage. Liberty timing tables (`cell_delay`,
 `transition`) are never read. Cell drive resistance is measured once per cell
-on the local machine by one tiny ngspice deck: a pre-driver copy drives two
-copies of the cell loaded with `C1 = 4*Cin` and `C2 = 16*Cin`, the 50%-50% rise
-and fall delays give `(d2 - d1) / (C2 - C1)`, and the larger edge's slope is the
-drive resistance. The deck uses the same models, corner, temperature and rails
-as probes; the result is cached at `cache/drive/<key>.json` (canonicalised and
-readable through `--cache-from`) and feeds the auto transient-step estimate and
-the Elmore figure. The drive deck's pre-driver uses `solve.stimulus_ramp_ns`,
-independent of the route's `max_tran_ns`.
+on the local machine by one tiny deck in the configured simulator (ngspice or
+Spectre): a pre-driver copy drives two copies of the cell loaded with
+`C1 = 4*Cin` and `C2 = 16*Cin`, the 50%-50% rise and fall delays give
+`(d2 - d1) / (C2 - C1)`, and the larger edge's slope is the drive resistance.
+The deck uses the same models, corner, temperature and rails as probes; the
+result is cached at `cache/drive/<key>.json` (canonicalised and readable
+through `--cache-from`, keyed on the transient backend identity) and feeds the
+auto transient-step estimate and the Elmore figure. The drive deck's
+pre-driver uses `solve.stimulus_ramp_ns`, independent of the route's
+`max_tran_ns`.
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
 supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD

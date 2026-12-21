@@ -1,4 +1,4 @@
-"""Measured cell drive resistance from one tiny local ngspice deck per cell."""
+"""Measured cell drive resistance from one tiny local transient deck per cell."""
 
 from __future__ import annotations
 
@@ -11,16 +11,19 @@ import uuid
 from pathlib import Path
 
 from longhaul.cache import _digest, drive_key_parts
-from longhaul.config import (
-    DEFAULT_DECK_TIMEOUT_MIN,
-    resolve_models,
-    spice_include,
-    spice_token,
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN, resolve_models
+from longhaul.deck import (
+    Circuit,
+    Deck,
+    _cell_lines,
+    deck_from_circuit,
+    render_ngspice,
 )
-from longhaul.deck import Deck, _cell_lines
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.logging_setup import logger
+from longhaul.measure import Crossing, Measure, Signal
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_deck
+from longhaul.spectre import refuse_osdi, render_spectre, run_spectre_deck
 
 # One pulse captures both output edges; 1 ps resolves 50% crossings to well
 # inside a percent of the measured slopes.
@@ -33,6 +36,14 @@ LOAD_C1_FACTOR = 4.0
 LOAD_C2_FACTOR = 16.0
 
 _MEASURE_NAMES = ("in_rise", "in_fall", "o1_rise", "o1_fall", "o2_rise", "o2_fall")
+_CROSSINGS = (
+    ("in_rise", "in", "rise"),
+    ("in_fall", "in", "fall"),
+    ("o1_rise", "out1", "rise"),
+    ("o1_fall", "out1", "fall"),
+    ("o2_rise", "out2", "rise"),
+    ("o2_fall", "out2", "fall"),
+)
 
 _ATTR_LOCK = threading.Lock()
 _LOCKS_GUARD = threading.Lock()
@@ -69,10 +80,18 @@ def _lock_for(tech, cell_name: str) -> threading.Lock:
 
 
 def _simulator_args(tech) -> tuple[str, ...]:
-    cfg = tech.cfg
-    if getattr(cfg, "simulator", "ngspice") != "ngspice":
-        return ()
-    return tuple(getattr(cfg, "simulator_args", ()))
+    backend = getattr(tech, "transient_backend", None)
+    args = tuple(getattr(backend, "simulator_args", ()))
+    if args:
+        return args
+    return tuple(getattr(tech.cfg, "simulator_args", ()))
+
+
+def _uses_spectre(tech) -> bool:
+    if getattr(tech.cfg, "simulator", "ngspice") == "spectre":
+        return True
+    backend = getattr(tech, "transient_backend", None)
+    return getattr(backend, "name", None) == "spectre"
 
 
 def _deck_timeout_min(tech) -> float:
@@ -96,25 +115,14 @@ def _build_deck(tech, cell, netlist: Path) -> Deck:
     ramp = cfg.stimulus_ramp_ns * 1e-9
     level = 0.5 * vdd
     title = f"* longhaul drive measurement: {cell.name}"
-    lines = [
-        title,
+    header = (
         (f"* One pre-driver copy of {cell.name} drives two copies, loaded with "
          f"{LOAD_C1_FACTOR:g}*Cin and {LOAD_C2_FACTOR:g}*Cin."),
-        f"* Pre-driver input: ideal full-swing ramp of {ramp:.12g} s"
-        + ("; the cell is inverting." if cell.inverting else "; non-inverting."),
+        (f"* Pre-driver input: ideal full-swing ramp of {ramp:.12g} s"
+         + ("; the cell is inverting." if cell.inverting else "; non-inverting.")),
         "* Comment lines are documentation only; the drive cache key ignores them.",
-        ".control",
-        "set num_threads=1",
-    ]
-    if cfg.osdi:
-        lines.append("* Load the compiled (OSDI) transistor models.")
-        lines += [f"pre_osdi {spice_token(path)}" for path in cfg.osdi]
-    lines.append(".endc")
-    lines.append(f".option TEMP={tech.pvt.temperature:g}")
-    for model in models:
-        lines.append(f".lib {spice_token(model.path)} {model.section}")
-    lines.append(f".include {spice_include(netlist)}")
-    lines.append(f"VDD vdd 0 {vdd:.6g}")
+    )
+    elements = [f"VDD vdd 0 {vdd:.6g}"]
     points = [
         (0.0, 0.0),
         (DRIVE_T0_S, 0.0),
@@ -123,34 +131,39 @@ def _build_deck(tech, cell, netlist: Path) -> Deck:
         (DRIVE_T1_S + ramp, 0.0),
         (DRIVE_TSTOP_S, 0.0),
     ]
-    lines.append(f"VIN pre 0 {_pwl(points)}")
-    lines += _cell_lines(cell, "P", "pre", "in", 0.0, "vdd")
-    lines += _cell_lines(cell, "1", "in", "out1", 0.0, "vdd")
-    lines += _cell_lines(cell, "2", "in", "out2", 0.0, "vdd")
-    lines.append(f"C1 out1 0 {c1:.12g}")
-    lines.append(f"C2 out2 0 {c2:.12g}")
-    lines.append(f".tran {DRIVE_STEP_PS:g}p {DRIVE_TSTOP_S:.12g} 0 {DRIVE_STEP_PS:g}p")
-    if cfg.deck_lines:
-        lines.append("* User-configured deck lines (spice.deck_lines).")
-        lines += list(cfg.deck_lines)
-    lines += [
-        ".control",
-        "run",
-        "* Measurements: values in SI units, printed to the log as name = value.",
-        f"meas tran in_rise when v(in)={level:.6g} rise=1",
-        f"meas tran in_fall when v(in)={level:.6g} fall=1",
-        f"meas tran o1_rise when v(out1)={level:.6g} rise=1",
-        f"meas tran o1_fall when v(out1)={level:.6g} fall=1",
-        f"meas tran o2_rise when v(out2)={level:.6g} rise=1",
-        f"meas tran o2_fall when v(out2)={level:.6g} fall=1",
-        ".endc",
-        ".end",
-    ]
-    return Deck(
-        text="\n".join(lines) + "\n", edge=DRIVE_EDGE, n_stages=0,
-        tstop_s=DRIVE_TSTOP_S, names=_MEASURE_NAMES, derate=1.0,
-        includes=(netlist,), tran_step_ps=DRIVE_STEP_PS, models=models,
+    elements.append(f"VIN pre 0 {_pwl(points)}")
+    elements += _cell_lines(cell, "P", "pre", "in", 0.0, "vdd")
+    elements += _cell_lines(cell, "1", "in", "out1", 0.0, "vdd")
+    elements += _cell_lines(cell, "2", "in", "out2", 0.0, "vdd")
+    elements.append(f"C1 out1 0 {c1:.12g}")
+    elements.append(f"C2 out2 0 {c2:.12g}")
+    measures = tuple(
+        Measure(name, "when", targ=Crossing(Signal("v", node), level, edge))
+        for name, node, edge in _CROSSINGS
     )
+    circuit = Circuit(
+        title=title,
+        temperature_c=tech.pvt.temperature,
+        models=models,
+        includes=(netlist,),
+        elements=tuple(elements),
+        nodesets=(),
+        step_ps=DRIVE_STEP_PS,
+        tstop_s=DRIVE_TSTOP_S,
+        measures=measures,
+        waveform=(Signal("v", "in"), Signal("v", "out1"), Signal("v", "out2")),
+        edge=DRIVE_EDGE,
+        n_stages=0,
+        names=_MEASURE_NAMES,
+        derate=1.0,
+        end=None,
+        header=header,
+        deck_lines=cfg.deck_lines,
+    )
+    if _uses_spectre(tech):
+        refuse_osdi(cfg)
+        return deck_from_circuit(circuit, render_spectre(circuit))
+    return deck_from_circuit(circuit, render_ngspice(circuit, cfg.osdi))
 
 
 def _drive_deck_and_key(tech, cell, cancel: CancelToken | None):
@@ -228,7 +241,7 @@ def _failure(cell, staging: Path, drive_dir: Path, error: Exception) -> ConfigEr
 def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None) -> float:
     """The cell's measured output drive resistance in ohms, lazily cached.
 
-    The deck is one tiny local ngspice run per cell: a copy of the cell (the
+    The deck is one tiny local run per cell: a copy of the cell (the
     pre-driver) drives two copies of it loaded with C1 = 4*Cin and C2 = 16*Cin.
     The 50%-50% delays give the larger edge's slope (d2-d1)/(C2-C1).
     """
@@ -253,8 +266,12 @@ def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None) -> float:
         staging.mkdir()
         log = logger("drive")
         try:
-            out = run_deck(deck, staging, cancel, simulator_args=args,
-                           deck_timeout_min=_deck_timeout_min(tech))
+            if _uses_spectre(tech):
+                out = run_spectre_deck(deck, staging, cancel, simulator_args=args,
+                                       deck_timeout_min=_deck_timeout_min(tech))
+            else:
+                out = run_deck(deck, staging, cancel, simulator_args=args,
+                               deck_timeout_min=_deck_timeout_min(tech))
         except Cancelled:
             shutil.rmtree(staging, ignore_errors=True)
             raise

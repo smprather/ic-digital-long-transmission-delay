@@ -70,7 +70,7 @@ class Circuit:
     n_stages: int
     names: tuple[str, ...]
     derate: float
-    end: EndSpec
+    end: EndSpec | None
     optional: tuple[str, ...] = ()  # measurement names that may be absent
     header: tuple[str, ...] = ()
     include_notes: tuple[str, ...] = ()

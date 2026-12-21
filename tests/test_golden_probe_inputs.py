@@ -77,6 +77,17 @@ def test_the_active_spectre_deck_is_pinned(pdk):
     _check("spectre_active_buf4_n3.sp", _portable(deck.text))
 
 
+def test_the_drive_spectre_deck_is_pinned(pdk, tmp_path):
+    from longhaul import drive
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, osdi=(), simulator="spectre")
+    cell = pdk.catalog.get("std", "buf", 4)
+    netlist = pdk.cfg.lpe_prebuilt[0] / f"{cell.name}.spice"
+    deck = drive._build_deck(tech, cell, netlist)
+    _check("spectre_drive_buf4.sp", _portable(deck.text))
+
+
 def test_the_shipped_run_settings_are_unchanged(pdk, tmp_path):
     settings = _config_settings(fake_tech(pdk, tmp_path))
     settings.pop("version")  # a release is an explicit, separate decision

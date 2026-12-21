@@ -86,6 +86,14 @@ def render_spectre(circuit: Circuit, *, search_analysis: str | None = None) -> s
     return "\n".join(lines) + "\n"
 
 
+def refuse_osdi(cfg: Config) -> None:
+    """Refuse OSDI modules: they load only through ngspice's pre_osdi."""
+    if cfg.osdi:
+        raise ConfigError(
+            "spice.osdi must be empty under Spectre: OSDI modules load only "
+            "through ngspice's pre_osdi")
+
+
 def build_spectre_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
                        route: RouteInputs, wire: WireModel, n_stages: int, edge: str,
                        tstop_s: float | None = None,
@@ -99,10 +107,7 @@ def build_spectre_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
     OSDI modules are ngspice's, so a config that lists any is refused rather
     than silently dropped.
     """
-    if cfg.osdi:
-        raise ConfigError(
-            "spice.osdi must be empty under Spectre: OSDI modules load only "
-            "through ngspice's pre_osdi")
+    refuse_osdi(cfg)
     circuit = build_circuit(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
                             end=end, netlists=netlists, max_tran_ns=max_tran_ns,
                             drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
@@ -280,8 +285,7 @@ class SpectreTransientBackend(TransientSimBackend):
     def build_search_deck(self, cfg: Config, circuit: Circuit, *,
                           max_tran_ns: float, accuracy: AccuracyMode) -> Deck:
         self.require_search_accuracy(accuracy)
-        if cfg.osdi:
-            raise ConfigError("spice.osdi must be empty under Spectre")
+        refuse_osdi(cfg)
         circuit = replace(circuit, step_ps=min(50.0, max_tran_ns * 1000 / 10))
         analysis = f"timeSweep tran stop={transient_stop_token(circuit)} maxstep={circuit.step_ps:g}p"
         if self._mode_switch() not in ("+preset", "+fx"):

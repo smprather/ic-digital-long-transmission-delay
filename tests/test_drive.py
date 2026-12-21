@@ -215,6 +215,102 @@ def _same_netlist(tech, pdk):
     return path
 
 
+def _spectre_tech(pdk, tmp_path, simulator_args=()):
+    from longhaul.spectre import SpectreTransientBackend
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, simulator="spectre", osdi=(),
+                       simulator_args=tuple(simulator_args))
+    tech.transient_backend = SpectreTransientBackend(
+        "sp-1", simulator_args=tuple(simulator_args))
+    return tech
+
+
+def test_a_spectre_drive_runs_through_spectre_with_the_configured_args(
+        pdk, tmp_path, monkeypatch):
+    configured = ("+aps=moderate", "-mt")
+    tech = _spectre_tech(pdk, tmp_path, configured)
+    seen = []
+
+    def spectre_run(deck, workdir, cancel, simulator_args=(), deck_timeout_min=10.0):
+        seen.append((deck, simulator_args, deck_timeout_min))
+        return RunOutput(_linear_values(deck), "ok", 0.01, 1)
+
+    def ngspice_run(*args, **kwargs):
+        raise AssertionError("the ngspice runner must not run under Spectre")
+
+    monkeypatch.setattr(drive, "run_spectre_deck", spectre_run)
+    monkeypatch.setattr(drive, "run_deck", ngspice_run)
+    cell = pdk.catalog.get("std", "buf", 4)
+    assert drive.cell_drive_ohms(tech, cell) == pytest.approx(
+        R_FALL, rel=1e-12, abs=0.0)
+    assert len(seen) == 1
+    deck, args, timeout = seen[0]
+    assert args == configured
+    assert timeout == tech.cfg.deck_timeout_min
+    assert deck.edge == "drive" and deck.tran_step_ps == drive.DRIVE_STEP_PS
+    lines = deck.text.splitlines()
+    assert not any(line.startswith(".control") for line in lines)
+    assert ".option probe" in lines
+    assert ".probe tran v(in) v(out1) v(out2)" in lines
+    assert "simulator lang=spectre" in lines
+    assert 'lhopts options precision="%.12g"' in lines
+    assert lines[-1] == ".end"
+    assert [m.name for m in deck.measures] == list(drive._MEASURE_NAMES)
+    assert all(m.kind == "when" and m.targ is not None for m in deck.measures)
+    assert {m.targ.edge for m in deck.measures} == {"rise", "fall"}
+    assert all(m.targ.level == pytest.approx(0.5 * tech.pvt.voltage)
+               for m in deck.measures)
+
+
+def test_a_spectre_drive_rejects_osdi(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, simulator="spectre")
+    assert tech.cfg.osdi
+    cell = pdk.catalog.get("std", "buf", 4)
+    with pytest.raises(ConfigError, match=r"spice\.osdi"):
+        drive.cell_drive_ohms(tech, cell)
+
+
+def test_the_drive_cache_key_separates_the_transient_backends(pdk, tmp_path):
+    from types import SimpleNamespace
+
+    from longhaul.cache import _digest, drive_key_parts
+
+    tech = fake_tech(pdk, tmp_path)
+    cell = pdk.catalog.get("std", "buf", 4)
+    deck = drive._build_deck(tech, cell, pdk.cfg.netlists[0])
+    parts = drive_key_parts(tech, cell, deck, simulator_args=())
+    assert parts["simulator"] == tech.transient_backend.identity
+    assert "ngspice_id" not in parts
+    tech.transient_backend = SimpleNamespace(identity="spectre:sp-1")
+    spectre_parts = drive_key_parts(tech, cell, deck, simulator_args=())
+    assert spectre_parts["simulator"] == "spectre:sp-1"
+    assert _digest(spectre_parts) != _digest(parts)
+
+
+def test_drive_values_do_not_share_a_cache_entry_between_backends(
+        pdk, tmp_path, monkeypatch):
+    from longhaul.spectre import SpectreTransientBackend
+
+    calls, spectre_calls = [], []
+
+    def spectre_run(deck, workdir, cancel, simulator_args=(), deck_timeout_min=10.0):
+        spectre_calls.append(deck)
+        return RunOutput(_linear_values(deck), "ok", 0.01, 1)
+
+    monkeypatch.setattr(drive, "run_deck", _fake_runner(calls))
+    monkeypatch.setattr(drive, "run_spectre_deck", spectre_run)
+    cell = pdk.catalog.get("std", "buf", 4)
+    tech = fake_tech(pdk, tmp_path / "cache")
+    drive.cell_drive_ohms(tech, cell)
+    tech.cfg = replace(tech.cfg, simulator="spectre", osdi=())
+    tech.transient_backend = SpectreTransientBackend("sp-1")
+    drive.cell_drive_ohms(tech, cell)
+    assert len(calls) == 1 and len(spectre_calls) == 1
+    assert len(list((tech.cache_dir / "drive").glob("*.json"))) == 2
+
+
 @pytest.mark.slow
 def test_real_ngspice_measures_drive_and_solves_a_demo_route(pdk, tech):
     from longhaul.model import default_route
