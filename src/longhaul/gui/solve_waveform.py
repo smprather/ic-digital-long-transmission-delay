@@ -8,6 +8,7 @@ from pathlib import Path
 
 from matplotlib.backends.backend_svg import FigureCanvasSVG
 from matplotlib.figure import Figure
+from matplotlib.text import Annotation
 from matplotlib.transforms import blended_transform_factory
 
 from longhaul import outputs
@@ -22,6 +23,33 @@ from longhaul.sweep_plot import PlotStyle, apply_style
 # own span, so the delay text never sits on a curve.
 WAVE_BAND = 0.42
 WAVE_NOTE_BAND = 0.20  # the room below the traces that missing-data notes are written in
+# Window labels sit on their own row above the axes, anchored at each window's
+# left edge; if a label would still come within LABEL_CLEARANCE_PT of its delay
+# label (e.g. a window barely wider than the delay text), it is dropped.
+WINDOW_LABEL_GAP_PT = 5.0
+WINDOW_LABEL_INSET_PT = 3.0
+LABEL_CLEARANCE_PT = 4.0
+
+
+class _WindowLabel(Annotation):
+    """A window label that removes itself when too close to its delay label.
+
+    Measuring at draw time uses the renderer's final constrained layout and
+    follows canvas resizes; the shaded band still identifies a dropped window."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._delay_label: Annotation | None = None
+
+    def draw(self, renderer) -> None:
+        delay = self._delay_label
+        if delay is not None and self.axes is not None:
+            pad = LABEL_CLEARANCE_PT * self.axes.figure.dpi / 72.0
+            if (self.get_window_extent(renderer).padded(pad)
+                    .overlaps(delay.get_window_extent(renderer).padded(pad))):
+                self.remove()
+                return
+        super().draw(renderer)
 # Levels this close are one threshold: at a 50% swing target the midpoint, both input
 # thresholds and both delay targets are numerically the same line.
 LEVEL_TOLERANCE = 1e-9
@@ -159,7 +187,8 @@ def _tag(ax, text: str, x: float, y: float, edge: str, colour: str) -> None:
                 ha="left", va="top" if up else "bottom", color=colour, fontsize="small")
 
 
-def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) -> None:
+def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle,
+                    noted: bool) -> dict[str, Annotation]:
     """The input and arrival crossings, the tags naming the node and the edge that
     reaches it, and the bracket that spans the delay between them."""
     values = [v for trace in traces for v in (*trace.v_in, *trace.v_end)]
@@ -172,6 +201,7 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) 
     ymin = (lo - bottom) / (top - bottom)
     ymax = (hi + 0.04 * span - bottom) / (top - bottom)
     text_series = style.trace_text or style.series
+    delay_labels: dict[str, Annotation] = {}
     for index, trace in enumerate(traces):
         if trace.t_in is None or trace.t_out is None:
             continue
@@ -193,10 +223,12 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) 
         ax.plot([trace.t_in, trace.t_in, trace.t_out, trace.t_out],
                 [y - cap, y, y, y - cap], color=colour, linewidth=1.0,
                 gid=f"bracket:{trace.edge}", zorder=3)
-        ax.annotate(f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
-                    ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
-                    textcoords="offset points", ha="center", va="bottom",
-                    color=text_colour, fontsize="small")
+        delay_labels[trace.edge] = ax.annotate(
+            f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
+            ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
+            textcoords="offset points", ha="center", va="bottom",
+            color=text_colour, fontsize="small")
+    return delay_labels
 
 
 def _mark_leads(ax, times: list[float], columns: list[list[float]],
@@ -340,15 +372,20 @@ def draw_solve_waveform(
                      linewidth=1.0, label=f"outer {side} route at B",
                      gid=f"trace:{letter}x:B", zorder=3)
 
+    window_labels: dict[str, _WindowLabel] = {}
     top = blended_transform_factory(ax.transData, ax.transAxes)
     for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
         start_s, end_s = timing.window(edge)
         for panel in (ax, side_ax):
             panel.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08,
                           zorder=0)
-        ax.text((start_s + end_s) / 2 * 1e9, 1.01, f"{edge} window",
-                ha="center", va="bottom", transform=top, color=style.muted,
-                fontsize="small", clip_on=False)
+        label = _WindowLabel(
+            f"{edge} window", xy=(start_s * 1e9, 1.0), xycoords=top,
+            xytext=(WINDOW_LABEL_INSET_PT, WINDOW_LABEL_GAP_PT),
+            textcoords="offset points", ha="left", va="bottom",
+            color=style.muted, fontsize="small", clip_on=False)
+        ax.add_artist(label)
+        window_labels[edge] = label
 
     side_ax.axhline(vdd / 2, color=style.reference or style.muted,
                     linestyle=":", linewidth=0.8, gid="threshold", zorder=1)
@@ -357,8 +394,11 @@ def draw_solve_waveform(
         ax.axhline(level, color=style.reference or style.muted, linestyle=":",
                    linewidth=0.8, gid="threshold", zorder=1,
                    label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
-    _mark_crossings(ax, traces, style, bool(notes))
+    delay_labels = _mark_crossings(ax, traces, style, bool(notes))
     ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
+    for edge, label in window_labels.items():
+        if edge in delay_labels:
+            label._delay_label = delay_labels[edge]
     ax.set_ylabel("Victim (V)")
     side_ax.set_xlabel("Time (ns)")
     side_ax.set_ylabel("Side routes (V)")

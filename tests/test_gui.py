@@ -1019,6 +1019,57 @@ def test_the_waveform_tab_plots_both_windows(qtbot, gui_tech, tmp_path):
     assert any(t.startswith("fall delay") for t in labels)
 
 
+def _assert_delay_labels_clear(ax, figure):
+    renderer = figure.canvas.get_renderer()
+    boxes = {text.get_text(): text.get_window_extent(renderer)
+             for text in ax.texts if text.get_visible()}
+    pad = 4.0 * figure.dpi / 72.0
+    checked = 0
+    for edge in ("rise", "fall"):
+        delay_box = next(box for label, box in boxes.items()
+                         if label.startswith(f"{edge} delay"))
+        window_box = boxes.get(f"{edge} window")
+        if window_box is not None:
+            checked += 1
+            assert not window_box.padded(pad).overlaps(delay_box.padded(pad)), (
+                edge, window_box, delay_box)
+    return checked
+
+
+def test_delay_labels_do_not_collide_with_window_labels(qtbot, gui_tech, tmp_path):
+    # The 5 mm route's delay brackets span most of their windows, putting the
+    # delay text under the window label; padded boxes must stay disjoint.
+    w = window(qtbot, gui_tech,
+               solve_fn=canned_with(tmp_path, delays=(7.89e-9, 5.72e-9)))
+    w.resize(1440, 900)
+    with qtbot.waitExposed(w):
+        w.show()
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
+    w.tabs.setCurrentIndex(1)
+    w.wave_canvas.draw()
+    assert _assert_delay_labels_clear(w.wave_axes, w.wave_figure) >= 1
+
+
+def test_window_labels_drop_or_clear_in_a_narrow_waveform(pdk, gui_tech, tmp_path):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from longhaul.gui.solve_waveform import draw_solve_waveform
+
+    solve = canned_with(tmp_path, delays=(0.05e-9, 0.05e-9))
+    result = solve(gui_tech, make_route(pdk), 0.5)
+    figure = Figure(figsize=(2.4, 2.5), dpi=100)
+    canvas = FigureCanvasAgg(figure)
+    ax, _side_ax, has_data = draw_solve_waveform(figure, result, gui_tech)
+    assert has_data
+    figure.set_layout_engine("constrained")
+    canvas.draw()
+    checked = _assert_delay_labels_clear(ax, figure)
+    # The narrow windows are at most barely wider than the delay text, so the
+    # colliding window labels are dropped (rather than left overlapping).
+    assert checked <= 1
+
+
 def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, wave=False))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
