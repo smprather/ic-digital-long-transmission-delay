@@ -1,0 +1,39 @@
+[sweep]
+name = "sweep"
+max_points = 1000000
+x = { param = "decap_count", values = [0, 1, 2, 3, 4] }
+group_by = []
+below = "one_below"
+above = "one_above"
+outputs = ["delay_base_s", "ir_drop_pct"]
+
+[sweep.fixed]
+length_um = 5000.0
+width_factor = 2.0
+spacing_factor = 1.0
+below_density = 0.3
+above_density = 0.3
+below_scale = 1.0
+above_scale = 1.0
+supply_pin_ohms = 80.0
+vdd_boost_pct = 0.0
+decap_pin_ohms = 30.0
+max_tran_ns = 0.5
+sigma = 3.0
+vth = "std"
+family = "buf"
+drive = 4
+layer = "Metal4"
+below_layer = "Metal3"
+above_layer = "TopMetal1"
+via_cuts = 2
+end_load = true
+decap_cell = "sg13cmos5l_decap_4"
+decap_neighbors = false
+
+[sides]
+period_ns = 20.0
+timing = "launched"
+mode = "opposite"
+phase_deg = 0.0
+stagger = 0.0

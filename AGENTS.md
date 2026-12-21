@@ -34,4 +34,5 @@ Keep `vendor/open-eda-file-tools/` an exact copy of the upstream release tag tha
 ## Test Tiers & Repo Hygiene
 - Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic; tool identities and simulator fixtures are faked).
 - Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts). LSF pilot tests use the `lsf-emulator` under a private `LSF_EMULATOR_ROOT`; `pilot_idle_min = 0` keeps the legacy one-job-per-simulation LSF tests unchanged.
-- Never commit or revert user-owned scratch files if present in the working tree (e.g. `.commandcode/`, root `solve.toml` / `optimize.toml` / exported report SVGs/HTMLs).
+- Never commit or revert user-owned scratch files if present in the working tree (e.g. `.commandcode/`, exported report SVGs/HTMLs).
+- Root `solve.toml` / `optimize.toml` / `sweep.toml` and `configs/sg13cmos5l_slow.toml` are the user's own tracked study files and config. Change them only when the user asks (e.g. a `check --update` migration); never use them as test fixtures or scratch inputs.

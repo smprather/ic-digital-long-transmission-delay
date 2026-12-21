@@ -1,0 +1,27 @@
+[solve]
+length_um = 5000.0
+width_factor = 1.5
+spacing_factor = 1.0
+below_density = 0.3
+above_density = 0.3
+below_scale = 1.0
+above_scale = 1.0
+supply_pin_ohms = 50.0
+vdd_boost_pct = 0.0
+max_tran_ns = 0.4
+sigma = 3.0
+vth = "std"
+family = "inv"
+drive = 16
+layer = "TopMetal1"
+below_layer = "Metal4"
+above_layer = "none"
+via_cuts = 4
+end_load = true
+
+[sides]
+period_ns = 20.0
+timing = "launched"
+mode = "opposite"
+phase_deg = 0.0
+stagger = 0.0

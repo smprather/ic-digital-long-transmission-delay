@@ -228,3 +228,7 @@ __marimo__/
 # Vendored offline wheelhouse (must stay tracked and enter the sdist despite `wheels/` above)
 !vendor/wheels/
 !vendor/wheels/*
+
+# Backups written by `longhaul check --update` and GUI saves
+*.toml.bak
+*.toml.bak.[0-9]*

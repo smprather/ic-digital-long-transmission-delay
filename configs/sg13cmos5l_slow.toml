@@ -273,7 +273,7 @@ max_stages = 64
 # Counts probed per round of the stage count search (at most half the
 # workers). 2 probes a candidate and the count below it; larger windows
 # finish sooner and use more CPU.
-probe_window = 2
+probe_window = 3
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" uses min(coarse measured worst stage transition, stage-1 input
