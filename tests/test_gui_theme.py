@@ -93,8 +93,8 @@ def test_theme_registry_and_default(qapp):
     assert longhaul.plot.series[0] == "#62d9f4"
     racing = THEMES["racing"]
     assert racing.label == "Racing"
-    assert racing.window.startswith("#0b") and racing.accent == "#e01447"
-    assert racing.warning == "#ffc906"
+    assert racing.window.startswith("#0b") and racing.accent == "#ffc906"
+    assert racing.warning == "#ff9f43"  # orange: yellow is the accent
     assert racing.error != racing.accent
 
     # No install: Longhaul is the default active theme.
@@ -131,10 +131,12 @@ def test_plot_series_and_error_roles():
     racing = THEMES["racing"]
     assert _rgb_distance(racing.error, racing.accent) > 100
     assert _rgb_distance(racing.error, racing.warning) > 100
-    # The Racing plot palette includes red, yellow, silver and a light blue.
+    # The Racing plot palette leads with yellow and holds no red: yellow, silver and a light blue.
     assert "#ffc906" in racing.plot.series
     assert "#c7d0e4" in racing.plot.series
     assert "#4da3ff" in racing.plot.series
+    assert racing.plot.series[0] == racing.accent == "#ffc906"
+    assert racing.warning != racing.accent
 
 
 def test_gui_theme_config_parses_default_and_valid(tmp_path):
