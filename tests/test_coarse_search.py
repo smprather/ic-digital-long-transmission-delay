@@ -10,6 +10,7 @@ import pytest
 
 from longhaul.coarse_search import FastStageSeed, seed_key, slew_deck
 from longhaul.config import LsfSettings
+from longhaul.drive import measure_drive_ohms
 from longhaul.execution import LocalExecutor
 from longhaul.lsf import LsfExecutor, Scheduler
 from longhaul.model import default_route, end_spec
@@ -64,6 +65,10 @@ def test_the_seed_runs_through_the_executor_caches_and_cleans_up(tech, tmp_path)
         seed = FastStageSeed(tech, directory, ledger=ledger.scope(), executor=executor)
         return seed, executor, ledger, seed(cell, wire, route, limit, max_stages)
 
+    # The slew decks need the cell's measured drive, memoized per tech: whether
+    # an earlier test already measured it depends on test order, so measure it
+    # here and the recorded runs hold only seed probes.
+    measure_drive_ohms(tech, cell)
     first_dir = tmp_path / "seed-1"
     seed, executor, ledger, found = run(first_dir)
     assert found is not None, seed.fallback
@@ -108,6 +113,7 @@ def test_a_failed_coarse_probe_keeps_its_logs_and_falls_back(tech, tmp_path):
     # A length no other test seeds: the session tech's seed cache is shared.
     route = dataclasses.replace(_route(tech), length_um=2345.0)
     cell = tech.catalog.get(route.vth, route.family, route.drive)
+    measure_drive_ohms(tech, cell)  # only the coarse probes fail, not the drive
     directory = tmp_path / "seed"
     seed = FastStageSeed(tech, directory, executor=Failing())
     assert seed(cell, tech.wire(route), route, 0.5, 12) is None
