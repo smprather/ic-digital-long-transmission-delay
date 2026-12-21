@@ -110,7 +110,8 @@ winner, 1 without), only `cancelled`/Ctrl-C is 130.
 (adds the farm probe when `[execution.lsf]` is enabled and reports
 `pilot_idle_min`, bsub -ptl support, and for pilots the 1-pilot connect
 test, round-trip latency, fallback reason, unreadable collateral paths,
-a pilot that exits before connecting (job id, exit status, scheduler log),
+a pilot that exits before connecting (job id, exit status or reason,
+scheduler log),
 and the scheduler calls made during the sample). The error
 hint printed under a bad config names the exact `check` command.
 `longhaul help config` lists the traps; `docs/config-guide.md` in the
@@ -148,7 +149,8 @@ session close send `stop` and bkill pending/running pilots. `bjobs` is
 batched and rare (only unconnected submitted pilots, at most once per
 5 minutes plus a first check 30 s after each burst); when all submitted pilots
 end without ever connecting, waiting requests fail at once with their job ids
-and exit statuses.
+and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
+`TERM_PEND_TIME_LIMIT: ...` on LSF, instead of an exit code).
 
 ## 6. Rerun expectations
 

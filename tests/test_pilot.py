@@ -27,9 +27,14 @@ from longhaul.farm_pilot import (
     run_pilot,
 )
 from longhaul.farm_worker import PILOT_LIFETIME_CAP_S
-from longhaul.lsf import LsfScheduler, submit_argv
+from longhaul.lsf import LsfScheduler, job_spec, submit_argv
 from longhaul.ngspice import CancelToken, RunOutput
-from longhaul.pilot import PilotExecutor, PilotPool
+from longhaul.pilot import (
+    MAX_REASON_LOOKUPS,
+    PilotExecutor,
+    PilotPool,
+    pilot_ended_reasons,
+)
 
 
 def _settings(*, max_jobs: int = 2, memory_mb: int = 128,
@@ -1341,7 +1346,8 @@ def test_each_burst_gets_its_own_30s_first_bjobs_check(tmp_path):
 # --- lsf-emulator integration -------------------------------------------------
 
 
-def _emulated_env(tmp_path, monkeypatch, *, hidden=(), queue_users=None):
+def _emulated_env(tmp_path, monkeypatch, *, hidden=(), queue_users=None,
+                  host_slots=4, host_ncpus=4):
     import shutil
 
     bindir = Path(sys.executable).parent
@@ -1358,7 +1364,7 @@ def _emulated_env(tmp_path, monkeypatch, *, hidden=(), queue_users=None):
     (conf / "lsb.hosts").write_text(
         "Begin Host\n"
         "HOST_NAME MXJ EMULATED TYPE NCPUS MAXMEM RESOURCES HIDDEN_PATHS\n"
-        f"exec01 4 Y X86_64 4 8192 () {hidden_text}\n"
+        f"exec01 {host_slots} Y X86_64 {host_ncpus} 8192 () {hidden_text}\n"
         "End Host\n")
     users = f"USERS = {queue_users}\n" if queue_users is not None else ""
     (conf / "lsb.queues").write_text(
@@ -1427,6 +1433,7 @@ def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
             _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
         except Exception as error:  # noqa: BLE001 - skip when daemon unavailable
             pytest.skip(f"emulator daemon unavailable: {error}")
+        pilot_name = next(iter(pool._pilots.values())).name
         job = _job("emulator-solve", text=_quick_deck(), names=("delay",),
                    backend="ngspice", simulator="")
         ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
@@ -1444,6 +1451,7 @@ def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
     assert (pool.directory / "stop").is_file()
     try:
         _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
+        assert (pool.jobs_dir / pilot_name / "scheduler.log").is_file()
     finally:
         _stop_emulator(bindir)
 
@@ -1583,6 +1591,7 @@ def test_emulator_hidden_run_root_pilot_connects_and_runs_a_probe(
     try:
         pool.start()
         _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
+        pilot_name = next(iter(pool._pilots.values())).name
         job = _job("emulator-hidden-root", text=_quick_deck(), names=("delay",),
                    backend="ngspice", simulator="")
         ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
@@ -1597,7 +1606,81 @@ def test_emulator_hidden_run_root_pilot_connects_and_runs_a_probe(
         pool.close()
     try:
         _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
+        assert not (pool.jobs_dir / pilot_name / "scheduler.log").exists()
     finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_emulator_pending_time_limit_is_reported_and_fails_waiting_requests(
+        tmp_path, monkeypatch):
+    bindir = _emulated_env(
+        tmp_path, monkeypatch, host_slots=1, host_ncpus=1)
+    _emulator_ready(bindir)
+
+    class RecordingLsfScheduler(LsfScheduler):
+        def __init__(self):
+            super().__init__()
+            self.submitted = []
+
+        def submit(self, spec, cancel=None):
+            job_id = super().submit(spec, cancel=cancel)
+            self.submitted.append((job_id, spec))
+            return job_id
+
+    sched = RecordingLsfScheduler()
+    busy_id = None
+    pool = None
+    try:
+        import shutil
+
+        busy_dir = tmp_path / "busy-job"
+        busy_dir.mkdir()
+        sleep = shutil.which("sleep") or "/bin/sleep"
+        busy = job_spec(
+            _settings(max_jobs=1, timeout_s=120.0), name="longhaul-emu-busy",
+            command=(sleep, "90"), directory=busy_dir, timeout_s=120.0)
+        busy_id = sched.submit(busy)
+        _wait_until(lambda: sched.status(busy_id)[0] == "running",
+                    timeout=15.0, interval=0.2)
+
+        settings = _settings(max_jobs=1, timeout_s=180.0, poll_interval_s=0.1,
+                             pilot_idle_min=0.05,
+                             pilot_pending_limit_min=1.0)
+        pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+        request = _register_requests(pool, 1, "pending-limit")[0]
+        pool.start()
+        _wait_until(lambda: bool(pool._pilots), timeout=10.0)
+        pilot_job_id = next(iter(pool._pilots))
+        pilot_spec = next(spec for job_id, spec in sched.submitted
+                          if job_id == pilot_job_id)
+        assert pilot_spec.pending_limit_min == 1.0
+        assert sched.supports_pending_limit() is True
+
+        _wait_until(lambda: sched.status(pilot_job_id)[0] == "failed",
+                    timeout=90.0, interval=1.0)
+        assert sched.exit_reason(pilot_job_id) == "pending time limit reached"
+
+        # The pool polls at 30 s, then every 5 minutes; advance that timer so
+        # the real one-minute pending limit does not make this a 5 minute test.
+        pool._last_bjobs_check = time.monotonic() - 1000.0
+        pool._burst_checked = True
+        pool._poll_unconnected_pilots()
+
+        assert request.done.is_set()
+        message = request.error or ""
+        assert "was killed before connecting: pending time limit reached" in message
+        assert "scheduler log" in message
+        assert pool._pilots == {}
+        assert pool.stats().pending == 0
+    finally:
+        if pool is not None:
+            pool.close()
+        if busy_id is not None:
+            try:
+                sched.cancel(busy_id)
+            except Exception:  # noqa: BLE001 - cleanup only
+                pass
         _stop_emulator(bindir)
 
 
@@ -1788,3 +1871,18 @@ def test_pilot_idle_min_and_tcp_keys_are_visible_in_the_gui_config_dialog(
     assert page.fields["pilot_host"].text()
     assert page.fields["pilot_port"].text() == "0"
     assert page.fields["pilot_pending_limit_min"].text() in ("0.0", "0")
+
+
+def test_pilot_ended_reasons_asks_bjobs_l_for_a_few_failed_pilots_only():
+    asked: list[str] = []
+
+    class Sched:
+        def exit_reason(self, job_id, cancel=None):
+            asked.append(job_id)
+            return "pending time limit reached"
+
+    ended = [(str(n), f"p{n}", "failed", None) for n in range(10)]
+    ended.append(("99", "p99", "done", 0))
+    reasons = pilot_ended_reasons(Sched(), ended)
+    assert asked == [str(n) for n in range(MAX_REASON_LOOKUPS)]
+    assert reasons == {job: "pending time limit reached" for job in asked}

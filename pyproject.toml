@@ -50,7 +50,7 @@ dev = [
     "plotly>=7.2.0",
     "pyqtgraph>=0.14,<0.15",
     # Real-daemon LSF client tests (slow); wheel lives in vendor/wheels.
-    "lsf-emulator==0.3.0",
+    "lsf-emulator==0.4.0",
     "pytest-xdist>=3.9.0",
     "pytest-timeout>=2.3",
 ]

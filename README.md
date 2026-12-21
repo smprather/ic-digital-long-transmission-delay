@@ -77,7 +77,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) or
   [`lsf-emulator`](https://github.com/smprather/lsf-emulator): pre-built wheels
-  (`2026.12.19` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
+  (`2026.12.19` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.4.0` pure
   Python) live in `vendor/wheels/` and are wired into `[tool.uv] find-links` in
   `pyproject.toml`, so neither development syncs nor airgapped builds need
   GitHub access or Rust/cargo at install time. The file-tools source those
@@ -1298,8 +1298,9 @@ progress bar (`doctor` calls `load_tech` without passing one).
   whether `pilot_pending_limit_min` is applied, the pilot TCP connect result,
   round-trip latency, any file-queue fallback reason, unreadable collateral
   paths on the execution host (FAIL, naming the path), and a pilot job that
-  exits before connecting (FAIL with its job id, exit status and scheduler log
-  path, the same message the pool gives). It also reports the scheduler calls
+  exits before connecting (FAIL with its job id, exit status or reason, and
+  scheduler log path, the same message the pool gives). It also reports the
+  scheduler calls
   made during the sample and prints the exact `bsub`
   line a probe job would use, says whether inputs are staged into each job or
   read in place (`stage_inputs = false`, one-job path only), reports how long
@@ -2751,7 +2752,9 @@ pilot is connected; connected and file-fallback pilots cost zero scheduler
 calls. The first check after a burst waits 30 s; when every unconnected pilot
 has ended and no pilot is connected, waiting requests fail at once with `LSF
 pilot <id> exited <status> before connecting; ... scheduler log <path>` (an
-exit 127 adds the not-found-on-the-execution-host hint).
+exit 127 adds the not-found-on-the-execution-host hint; a pilot killed by its
+pending time limit reports the `bjobs -l` kill reason (`TERM_PEND_TIME_LIMIT: ...`
+on LSF) instead of a fabricated exit code).
 Pending needs no `bjobs`: pending = submitted − connected − known ended (a
 pilot that connected and later disconnected is ended). When
 `pilot_pending_limit_min > 0` and the LSF supports `-ptl`, pilot submissions
@@ -3090,7 +3093,9 @@ Every fixture reads the vendored demo subset under `src/longhaul/demo/`, not
 `~/pdk`, so the fast suite runs on a machine with no IHP PDK installed. Only
 slow tests shell out to ngspice and Magic; the fast tier stubs tool identities
 and simulation/extraction backends (and its guard fails a non-slow test that
-tries to launch the real tools).
+tries to launch the real tools). The vendored `lsf-emulator` 0.4.0 backs the
+slow farm tests, including emulated-host hidden output paths for
+`-o`/`-oo`/`-e`/`-eo` and `bsub -ptl` / queue `PEND_TIME_LIMIT`.
 
 `tests/test_packaging.py` checks that importing the CLI pulls in no Qt or
 plotting module, that those packages stay optional, that the locked PyQt6

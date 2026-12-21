@@ -408,7 +408,9 @@ pilot is connected; connected and file-fallback pilots cost zero scheduler
 calls. The first check after a burst waits 30 s; when every unconnected pilot
 has ended and no pilot is connected, waiting requests fail at once with `LSF
 pilot <id> exited <status> before connecting; ... scheduler log <path>` (an
-exit 127 adds the not-found-on-the-execution-host hint). The
+exit 127 adds the not-found-on-the-execution-host hint; a pilot killed by its
+pending time limit reports the `bjobs -l` kill reason (`TERM_PEND_TIME_LIMIT: ...`
+on LSF) instead of a fabricated exit code). The
 pending count needs no `bjobs`: pending = submitted − connected − known ended
 (a pilot that connected and later disconnected is ended). When
 `pilot_pending_limit_min > 0` and the LSF supports `-ptl`, pilot submissions

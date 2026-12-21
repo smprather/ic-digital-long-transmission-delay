@@ -836,6 +836,39 @@ def test_doctor_fails_fast_on_an_exit_127_pilot_with_the_pool_message(tmp_path):
         in text
 
 
+def test_doctor_names_a_pending_limit_kill(tmp_path):
+    from longhaul.doctor import _wait_pilot_start
+    from longhaul.pilot import PilotStats
+
+    class Pool:
+        def __init__(self):
+            self.jobs_dir = tmp_path / "jobs"
+
+        def stats(self):
+            return PilotStats(running=0, total=1, pending=1)
+
+        def unconnected_pilots(self):
+            return [("1234", "longhaul-pilot-pendlim")]
+
+    class Scheduler:
+        def status_details(self, job_ids):
+            return {"1234": ("failed", "longhaul-pilot-pendlim", None)}
+
+        def exit_reason(self, job_id, cancel=None):
+            return "pending time limit reached"
+
+        def pending_reason(self, job_id, cancel=None):
+            return None
+
+    with pytest.raises(SimulationFailed) as caught:
+        _wait_pilot_start(
+            Pool(), Scheduler(), _lsf_settings(timeout_s=0.05),
+            lambda _m: None, None)
+    text = str(caught.value)
+    assert "was killed before connecting: pending time limit reached" in text
+    assert "exited" not in text.split("scheduler log", 1)[0]
+
+
 def test_doctor_farm_executor_uses_one_pilot_pool_when_pilots_are_on(
         pdk, tmp_path, monkeypatch):
     from longhaul.doctor import _Farm, _farm_executor

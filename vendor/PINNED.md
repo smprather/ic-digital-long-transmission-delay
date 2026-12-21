@@ -139,10 +139,15 @@ configures `[tool.uv] find-links = ["vendor/wheels"]`, and the sdist includes
   `input_info` sizing, `memory="auto"` streaming, the `index_dir` cell-range
   index), which this release keeps.
 
-## `lsf-emulator` (`0.3.0`)
+## `lsf-emulator` (`0.4.0`)
 
 - **Upstream:** https://github.com/smprather/lsf-emulator
-- **Tag / Release:** `v0.3.0` (`1301cea`), pure-Python dev dependency used by
-  the real-daemon LSF tests, matching the release asset attached to `v0.3.0`:
-  - `lsf_emulator-0.3.0-py3-none-any.whl`
-    sha256: `78a1243ccbf47e9fab807c39b313d572ee45968b41ab2027e4f6f7dd4a603d60`
+- **Tag / Release:** `v0.4.0` (`b08a52e`), pure-Python dev dependency used by
+  the real-daemon LSF tests. Published on PyPI (no GitHub release assets);
+  the wheel is that published artifact:
+  - `lsf_emulator-0.4.0-py3-none-any.whl`
+    sha256: `1dbd6f5b4a053afdfc4050f02faba202472b3513f057c97558de88f32327446a`
+- **Why this pin:** Emulated execution hosts now honour `HIDDEN_PATHS` for
+  `-o`/`-oo`/`-e`/`-eo` output files (lsf-emulator #8), and `bsub -ptl`,
+  `bmod -ptl`/`-ptln` and the queue `PEND_TIME_LIMIT` are implemented (#9).
+  Earlier pins: `0.3.0` for `bjobs -o` and the stable emulator test harness.

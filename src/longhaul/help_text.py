@@ -138,8 +138,8 @@ pilot_idle_min setting alongside the sample bsub line. With pilots on
 the sample is a 1-pilot connect test: it reports TCP connect, round-trip
 latency, any file-queue fallback reason, unreadable collateral paths on
 the execution host, a pilot that exits before connecting (job id, exit
-status and scheduler log path), bsub -ptl support, and the scheduler calls made
-during the sample. The local sample
+status or reason, and scheduler log path), bsub -ptl support, and the scheduler
+calls made during the sample. The local sample
 probe never reads or writes the probe cache, so it simulates every time.""",
     "sweep": f"""\
 Solves the sweep file's grid, printing the plan (routes, cache hits,
@@ -448,7 +448,9 @@ Traps that cost agents the most time:
     5 minutes plus a first check 30 s after each submission burst; never
     while all are connected. When all submitted pilots end without ever
     connecting, waiting requests fail at once, naming the job ids and
-    exit statuses. pilot_pending_limit_min (default
+    exit statuses; a pilot killed by its pending time limit reports the
+    bjobs -l kill reason (TERM_PEND_TIME_LIMIT on LSF), not an exit code.
+    pilot_pending_limit_min (default
     0 = off) passes bsub -ptl for pilots when supported (doctor reports
     support). session close/CLI exit sends stop and bkills them. The GUI
     status bar shows `LSF pilots R/M running · P pending` (appending

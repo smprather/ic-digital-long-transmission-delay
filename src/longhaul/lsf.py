@@ -216,6 +216,25 @@ def _parse_status_fields_many(text: str) -> dict[str, tuple[str, str]]:
             in _parse_status_details_many(text).items()}
 
 
+# Real LSF: "Completed <exit>; TERM_PEND_TIME_LIMIT: job killed after reaching
+# the pending time limit." The lsf-emulator: "Killed: pending time limit
+# reached." / "Killed by TERM_ADMIN."
+_EXIT_REASON_RES = (
+    re.compile(r"\b(TERM_[A-Z_]+:\s*.+?)\.?\s*$"),
+    re.compile(r"(?:Killed:|Killed by)\s+(.+?)\.?\s*$"),
+)
+
+
+def parse_exit_reason(text: str) -> str | None:
+    """The short reason bjobs -l gives for a killed/EXIT job, if any."""
+    for pattern in _EXIT_REASON_RES:
+        for line in text.splitlines():
+            match = pattern.search(line)
+            if match is not None and match.group(1).strip():
+                return match.group(1).strip()
+    return None
+
+
 class LsfScheduler:
     """The real LSF commands, with every call bounded and parsed in one place."""
 
@@ -338,6 +357,16 @@ class LsfScheduler:
         """`statuses` plus the scheduler's EXIT_CODE for ended jobs."""
         return self._status_rows(
             job_ids, "JOBID STAT JOB_NAME EXIT_CODE", cancel=cancel)
+
+    def exit_reason(self, job_id: str,
+                    cancel: CancelToken | None = None) -> str | None:
+        """The reason `bjobs -l` gives for an ended job (e.g. pending limit)."""
+        out = self._call(["bjobs", "-a", "-l", job_id], "status",
+                         cancel=cancel, ids=1,
+                         timeout_s=min(SCHED_CALL_TIMEOUT_S, 15.0))
+        if out.code != 0:
+            return None
+        return parse_exit_reason(out.stdout)
 
     def _status_rows(self, job_ids: Sequence[str], fields: str,
                      cancel: CancelToken | None = None
@@ -552,6 +581,17 @@ def _status_details_value(value) -> tuple[str, str, int | None]:
                 and not isinstance(exit_code, bool) else None)
     status, reported = value
     return str(status), str(reported), None
+
+
+def scheduler_exit_reason(scheduler, job_id: str,
+                          cancel: CancelToken | None = None) -> str | None:
+    """Ask a scheduler for one ended job's long-format reason, if it can."""
+    reason = getattr(scheduler, "exit_reason", None)
+    if not callable(reason):
+        return None
+    if cancel is not None and _accepts_keyword(reason, "cancel"):
+        return reason(job_id, cancel=cancel)
+    return reason(job_id)
 
 
 def _remove_stale_jobs(work_dir: Path, max_age_s: float = STALE_JOB_S) -> None:

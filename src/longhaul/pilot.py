@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,6 +62,7 @@ from longhaul.lsf import (
     PENDING,
     RUNNING,
     job_spec,
+    scheduler_exit_reason,
     scheduler_status_details,
     validate_response,
     validate_response_doc,
@@ -91,6 +92,7 @@ __all__ = [
     "PilotPool",
     "PilotStats",
     "pilot_ended_failure",
+    "pilot_ended_reasons",
 ]
 
 # How often the session's daemon thread increments <pool>/session.heartbeat.
@@ -166,13 +168,19 @@ def _submit_reason(error: BaseException, name: str) -> str:
 
 def pilot_ended_failure(
         ended: Sequence[tuple[str, str, str, int | None]],
-        jobs_dir: Path | str | None) -> str:
+        jobs_dir: Path | str | None,
+        reasons: Mapping[str, str] | None = None) -> str:
     """One SimulationFailed reason for pilots that ended before connecting."""
     clauses: list[str] = []
     exit_codes: list[int] = []
     logs: list[str] = []
+    reasons = reasons or {}
     for job_id, name, status, exit_code in ended:
-        if exit_code is not None:
+        reason = reasons.get(job_id)
+        if reason:
+            clauses.append(
+                f"LSF pilot {job_id} was killed before connecting: {reason}")
+        elif exit_code is not None:
             clauses.append(
                 f"LSF pilot {job_id} exited {exit_code} before connecting")
             exit_codes.append(exit_code)
@@ -188,6 +196,33 @@ def pilot_ended_failure(
     if logs:
         clauses.append("scheduler log " + ", ".join(dict.fromkeys(logs)))
     return "; ".join(clauses)
+
+
+# Ended pilots whose bjobs -l reason the fail-fast message looks up.
+MAX_REASON_LOOKUPS = 3
+
+
+def pilot_ended_reasons(
+        scheduler, ended: Sequence[tuple[str, str, str, int | None]],
+        cancel: CancelToken | None = None) -> dict[str, str]:
+    """Long-format reasons for failed pilots that report one.
+
+    One bjobs -l per pilot, so at most MAX_REASON_LOOKUPS of them: the
+    fail-fast message must not wait out a slow scheduler once per pilot.
+    """
+    reasons: dict[str, str] = {}
+    failed = [job_id for job_id, _name, status, _code in ended
+              if status == FAILED]
+    for job_id in failed[:MAX_REASON_LOOKUPS]:
+        try:
+            reason = scheduler_exit_reason(scheduler, job_id, cancel=cancel)
+        except Exception as error:  # noqa: BLE001 - diagnostics only
+            logger("lsf").debug(
+                "LSF pilot %s exit reason lookup failed: %s", job_id, error)
+            continue
+        if reason:
+            reasons[job_id] = reason
+    return reasons
 
 
 @dataclass
@@ -1549,16 +1584,25 @@ class PilotPool:
                         "" if exit_code is None else f", exit {exit_code}")
                 else:
                     pilot.status = status
+            should_fail = bool(
+                ended and not self._pilots and not self._connections
+                and not self._fallbacks)
+            self._refresh_release_timer_locked()
+            self._cv.notify_all()
+        if not should_fail:
+            return
+        reasons = pilot_ended_reasons(self.scheduler, ended)
+        with self._lock:
             if (ended and not self._pilots and not self._connections
                     and not self._fallbacks):
-                message = pilot_ended_failure(ended, self.jobs_dir)
+                message = pilot_ended_failure(
+                    ended, self.jobs_dir, reasons=reasons)
                 failed = self._fail_waiting_requests_locked(message)
                 if failed:
                     logger("lsf").warning(
                         "LSF pilots: failing %d waiting request(s): %s",
                         failed, message)
-            self._refresh_release_timer_locked()
-            self._cv.notify_all()
+                self._cv.notify_all()
 
     # -- file-fallback status --------------------------------------------------
 

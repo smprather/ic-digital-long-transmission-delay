@@ -411,7 +411,7 @@ provides-extras = ["gui", "plots", "all"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "lsf-emulator", specifier = "==0.3.0" },
+    { name = "lsf-emulator", specifier = "==0.4.0" },
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "plotly", specifier = ">=7.2.0" },
     { name = "pyqt6", specifier = ">=6.9,<6.10" },
@@ -424,10 +424,10 @@ dev = [
 
 [[package]]
 name = "lsf-emulator"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "vendor/wheels" }
 wheels = [
-    { path = "lsf_emulator-0.3.0-py3-none-any.whl" },
+    { path = "lsf_emulator-0.4.0-py3-none-any.whl" },
 ]
 
 [[package]]

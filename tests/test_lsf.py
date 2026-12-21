@@ -12,7 +12,13 @@ from longhaul.config import LsfSettings
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import ProbeJob
-from longhaul.lsf import JobSpec, LsfExecutor, LsfScheduler, Scheduler
+from longhaul.lsf import (
+    JobSpec,
+    LsfExecutor,
+    LsfScheduler,
+    Scheduler,
+    parse_exit_reason,
+)
 from longhaul.ngspice import CancelToken, RunOutput, ToolOutput
 
 
@@ -172,8 +178,8 @@ def test_pending_reason_parses_bjobs():
 
 
 def test_pending_reason_falls_back_without_noheader():
-    # A scheduler that rejects -noheader (the lsf-emulator) still answers the
-    # headed form; the PEND_REASON header line is not the reason.
+    # A scheduler that rejects -noheader still answers the headed form;
+    # the PEND_REASON header line is not the reason.
     runner = Runner(ToolOutput(255, "", "Option <-noheader> is not supported.\n", 0.1),
                     ToolOutput(0, "PEND_REASON\nNo eligible hosts\n", "", 0.1))
     assert LsfScheduler(runner).pending_reason("123") == "No eligible hosts"
@@ -284,6 +290,26 @@ def test_status_details_reads_the_exit_code_column():
                    "2": ("running", "longhaul-b", None)}
     assert runner.calls == [[
         "bjobs", "-a", "-o", "JOBID STAT JOB_NAME EXIT_CODE", "1", "2"]]
+
+
+def test_exit_reason_reads_the_bjobs_long_kill_line():
+    runner = Runner(ToolOutput(
+        0, "Job <2>, User <u>, Project <default>, Status <EXIT>, Queue <normal>\n"
+           "  Mon Dec 21 02:14:03: Killed: pending time limit reached.\n",
+        "", 0.1))
+    assert LsfScheduler(runner).exit_reason("2") == "pending time limit reached"
+    assert runner.calls == [["bjobs", "-a", "-l", "2"]]
+
+
+def test_exit_reason_reads_the_real_lsf_termination_line():
+    text = ("Job <7>, User <u>, Project <default>, Status <EXIT>\n"
+            "  Mon Dec 21 02:14:03: Exited with exit code 1.\n"
+            "  Mon Dec 21 02:14:03: Completed <exit>; TERM_PEND_TIME_LIMIT: "
+            "job killed after reaching the pending time limit.\n")
+    assert parse_exit_reason(text) == (
+        "TERM_PEND_TIME_LIMIT: job killed after reaching the pending time limit")
+    assert parse_exit_reason("Killed by TERM_ADMIN.") == "TERM_ADMIN"
+    assert parse_exit_reason("Job <7>, Status <DONE>\n") is None
 
 
 def test_scheduler_calls_are_logged_at_debug_with_id_counts(caplog):

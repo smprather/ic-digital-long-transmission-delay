@@ -263,7 +263,7 @@ def test_the_built_sdist_carries_the_vendored_wheelhouse(tmp_path):
             n.endswith(f"vendor/wheels/open_eda_file_tools-2026.12.19-{py_tag}-{py_tag}-manylinux_2_28_x86_64.whl")
             for n in names
         ), f"missing {py_tag} open-eda-file-tools wheel in sdist"
-    assert any(n.endswith("vendor/wheels/lsf_emulator-0.3.0-py3-none-any.whl") for n in names)
+    assert any(n.endswith("vendor/wheels/lsf_emulator-0.4.0-py3-none-any.whl") for n in names)
 
 
 def _write_reducer_stub(path: Path, exit_code: int) -> None:

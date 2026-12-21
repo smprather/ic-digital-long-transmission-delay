@@ -619,9 +619,11 @@ def _wait_pilot_start(pool, scheduler, settings, emit, cancel):
         if status in (DONE, FAILED, GONE):
             ended.append((job_id, name, status, exit_code))
     if ended and len(ended) == len(pilots):
-        from longhaul.pilot import pilot_ended_failure
+        from longhaul.pilot import pilot_ended_failure, pilot_ended_reasons
+        reasons = pilot_ended_reasons(scheduler, ended, cancel=cancel)
         raise SimulationFailed(
-            pilot_ended_failure(ended, getattr(pool, "jobs_dir", None)))
+            pilot_ended_failure(
+                ended, getattr(pool, "jobs_dir", None), reasons=reasons))
     asked = getattr(scheduler, "pending_reason", None)
     if not callable(asked):
         return None

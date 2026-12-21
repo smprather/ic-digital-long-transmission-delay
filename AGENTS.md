@@ -20,7 +20,7 @@ Run/study/tool log diagnosis reference is `longhaul help logs` (grep `WARNING`, 
 Every CLI change updates, in the same commit, all of: the README's CLI section (every flag of every subcommand appears there; `tests/test_help.py` enforces it), the subcommand's epilog and the `longhaul help` topics in `src/longhaul/help_text.py`, and the bundled skill `src/longhaul/skills/longhaul-debugging/SKILL.md` where it touches diagnosis. A flag, output, exit code or log location that changes in one and not the others is a bug.
 
 ## Offline Installs & Environment
-- Private dependencies (`open-eda-file-tools==2026.12.19` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.3.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
+- Private dependencies (`open-eda-file-tools==2026.12.19` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.4.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
 - `uv sync` works without GitHub access for those packages; airgapped builds work with `uv sync --offline --no-index --find-links /path/to/wheelhouse`.
 
 ## Vendored RC Reducer
