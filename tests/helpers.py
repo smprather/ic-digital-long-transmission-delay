@@ -556,7 +556,7 @@ def config_with_reduce(tmp_path: Path, algorithm: str) -> Path:
     return config_with_key(tmp_path, "spice.lpe.reduce.algorithm", algorithm)
 
 
-def fake_drive_ohms(cell, cancel=None):
+def fake_drive_ohms(cell, cancel=None, executor=None, progress=None):
     """A fixed measured drive resistance for tool-free tests."""
     return 1000.0
 

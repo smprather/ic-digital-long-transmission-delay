@@ -1858,6 +1858,115 @@ def test_scheduler_client_against_the_real_emulator(tmp_path, monkeypatch):
             pass
 
 
+def _emulated_env(tmp_path, monkeypatch):
+    """A private emulator instance; skip when its daemon cannot run a job."""
+    import os
+    import shutil
+    import sys
+
+    bindir = Path(sys.executable).parent
+    if not (bindir / "bsub").exists():
+        found = shutil.which("bsub")
+        if found is None:
+            pytest.skip("lsf-emulator binaries not installed (dev dependency)")
+        bindir = Path(found).parent
+    root = tmp_path / "lsfem-root"
+    conf = root / "conf"
+    conf.mkdir(parents=True)
+    (conf / "lsb.hosts").write_text(
+        "Begin Host\n"
+        "HOST_NAME MXJ EMULATED TYPE NCPUS MAXMEM RESOURCES HIDDEN_PATHS\n"
+        "exec01 4 Y X86_64 4 8192 () ()\n"
+        "End Host\n")
+    (conf / "lsb.queues").write_text(
+        "Begin Queue\nQUEUE_NAME = normal\nHOSTS = exec01\nEnd Queue\n")
+    monkeypatch.setenv("LSF_EMULATOR_ROOT", str(root))
+    monkeypatch.setenv("PATH", str(bindir) + ":" + os.environ["PATH"])
+    sched = LsfScheduler()
+    try:
+        job_id = sched.submit(JobSpec(
+            name="longhaul-drivefarm-probe", command=("/bin/sh", "-c", "true"),
+            queue="normal", project=None, slots=1, memory_mb=1024,
+            memory_limit_mb=None, wall_minutes=1,
+            log_path=tmp_path / "probe.log", cwd=tmp_path))
+    except SimulationFailed as error:
+        _stop_emulator(bindir)
+        pytest.skip(f"emulator refuses emulated hosts here: {error}")
+    deadline = time.monotonic() + 30
+    status = ""
+    while time.monotonic() < deadline:
+        status, _name = sched.status(job_id)
+        if status in ("done", "failed", "gone"):
+            break
+        time.sleep(0.1)
+    if status != "done":
+        _stop_emulator(bindir)
+        pytest.skip(f"emulated probe job did not complete: {status}")
+    return bindir
+
+
+def _stop_emulator(bindir):
+    import subprocess
+
+    try:
+        subprocess.run([str(bindir / "lsf-emulator"), "daemon", "stop"],
+                       capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+@pytest.mark.slow
+def test_a_solve_on_the_lsf_emulator_measures_drive_on_the_farm(
+        pdk, tmp_path, monkeypatch):
+    import dataclasses
+    from types import MethodType
+
+    from helpers import fake_tech
+    from helpers import route as make_route
+
+    from longhaul import lsf as lsf_module
+    from longhaul import ngspice as ngspice_module
+    from longhaul.ngspice import ngspice_identity
+    from longhaul.solve import solve
+    from longhaul.tech import Tech
+    from longhaul.transient import NgspiceTransientBackend
+
+    bindir = _emulated_env(tmp_path, monkeypatch)
+    settings = LsfSettings(
+        enabled=True, queue="normal", project=None, max_jobs=1, memory_mb=512,
+        timeout_s=30.0, poll_interval_s=0.05, grace_s=2.0, pilot_idle_min=0.0)
+    tech = fake_tech(pdk, tmp_path / "cache")
+    tech.cfg = dataclasses.replace(
+        pdk.cfg, execution_lsf=settings, max_stages=1, default_max_tran_ns=0.5)
+    tech.transient_backend = NgspiceTransientBackend(ngspice_identity())
+    tech.drive_ohms = MethodType(Tech.drive_ohms, tech)
+
+    def local_run_never(*args, **kwargs):
+        raise AssertionError("ngspice ran in the submit process for the drive deck")
+
+    monkeypatch.setattr(ngspice_module, "run_deck", local_run_never)
+    prepared = []
+    real_prepare = lsf_module.prepare_request
+
+    def recording_prepare(directory, job, *args, **kwargs):
+        request = real_prepare(directory, job, *args, **kwargs)
+        prepared.append(request)
+        return request
+
+    monkeypatch.setattr(lsf_module, "prepare_request", recording_prepare)
+    route = make_route(pdk, length_um=100.0, family="buf", drive=4)
+    try:
+        result = solve(tech, route, 0.5, seed_fn=lambda *args: None)
+    finally:
+        _stop_emulator(bindir)
+    drive_requests = [request for request in prepared
+                      if [item["edge"] for item in request["edges"]] == ["drive"]]
+    assert drive_requests, [[item["edge"] for item in request["edges"]] for request in prepared]
+    assert drive_requests[0]["backend"] == tech.transient_backend.identity
+    assert result.status == "met"
+    assert list((tech.cache_dir / "drive").glob("*.json"))
+
+
 # -- Phase 2: interruptible scheduler calls, poll wakes and prep bounds --------
 
 

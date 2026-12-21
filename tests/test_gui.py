@@ -3239,7 +3239,7 @@ def test_gui_decap_auto_resolution_and_solve_report(qtbot, pdk, tmp_path, monkey
 
     tech = load_tech(CONFIG, cache_dir=tmp_path / "cache")
     tech.wire_rc_backend = FakeWireRCBackend()
-    tech.drive_ohms = lambda cell, cancel=None: 1000.0
+    tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
     qtbot.addWidget(keep_alive(w))
 

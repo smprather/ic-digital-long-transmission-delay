@@ -421,7 +421,7 @@ def _tech_on_models(pdk, tmp_path, models):
 def _stub_preparation(tech, pdk, netlist):
     """No Magic and no reducer: the cell netlists are given; the wire stays on the backend."""
     tech.cell_netlists = lambda cells, cancel=None: {c.name: netlist for c in cells}
-    tech.drive_ohms = lambda cell, cancel=None: 1000.0
+    tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
 
 
 def _runner(make_deck, workdir, cancel, retries=3):
@@ -638,7 +638,7 @@ def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, m
     source = prebuilt / "sg13cmos5l_buf_4.spice"
     original = source.read_text()
     tech = _tech_on_prebuilt(pdk, tmp_path, [prebuilt])
-    tech.drive_ohms = lambda cell, cancel=None: 1000.0
+    tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     cell = tech.catalog.get("std", "buf", 4)
     first_netlist = tech.cell_netlists([cell])[cell.name]
     assert first_netlist.is_file() and first_netlist.parent.name == "lpe_reduced"
@@ -656,7 +656,7 @@ def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, m
         simulate(tech, r, 2)  # the open run refuses the superseded identity
 
     run = tech.for_run()
-    run.drive_ohms = lambda cell, cancel=None: 1000.0
+    run.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     assert run.revision != first_revision and run.changed_inputs() == ()
     second_netlist = run.cell_netlists([cell])[cell.name]
     assert second_netlist != first_netlist and second_netlist.is_file()
@@ -666,7 +666,7 @@ def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, m
     # The identical inputs again select the original reduction and probe.
     source.write_text(original)
     again = _tech_on_prebuilt(pdk, tmp_path, [prebuilt])
-    again.drive_ohms = lambda cell, cancel=None: 1000.0
+    again.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     assert again.revision == first_revision
     assert again.cell_netlists([cell])[cell.name] == first_netlist
     assert simulate(again, r, 2).cached

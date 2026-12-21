@@ -1484,7 +1484,7 @@ def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
     cfg = load_config(CONFIG)
     real_tech = load_tech(cfg.path, cache_dir=tmp_path / "cache")
     real_tech.wire_rc_backend = FakeWireRCBackend()
-    real_tech.drive_ohms = lambda cell, cancel=None: 1000.0
+    real_tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     r_zero_a = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_4",
                      decap_pin_ohms=0.0, decap_neighbors=False)
     r_zero_b = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_8",

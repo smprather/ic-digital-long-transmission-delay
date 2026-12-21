@@ -110,7 +110,7 @@ def test_collateral_is_read_once_and_only_through_file_tools(tmp_path, monkeypat
         wire_rc_backend=FakeWireRCBackend(),
         transient_backend=FixedTransientBackend(),
         liberty_cache=liberty_cache)
-    tech.drive_ohms = lambda cell, cancel=None: 1000.0
+    tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     tech.begin_run()
     changed_inputs(tech)
     route = default_route(tech.cfg, tech.catalog, tech.stack)

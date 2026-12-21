@@ -23,6 +23,7 @@ from longhaul.deck import (
     QUIET_S,
     AccuracyMode,
 )
+from longhaul.drive import measure_drive_ohms
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
@@ -59,15 +60,17 @@ class CoarsePlan:
 
 
 def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *,
-              mesh_pieces: int | None = 2):
+              mesh_pieces: int | None = 2, executor=None, progress=None, cancel=None):
     # Resolve all crossing times from the full two-cycle stimulus. Mesh landmarks
     # still include staggered repeater positions and the configured shield taps.
     cfg = (tech.cfg if mesh_pieces is None else
            replace(tech.cfg, mesh_pieces=int(mesh_pieces), accurate_mesh=False))
     cell = tech.catalog.get(route.vth, route.family, route.drive)
+    drive_ohms = measure_drive_ohms(tech, cell, cancel=cancel,
+                                    executor=executor, progress=progress)
     circuit = build_active_circuit(cfg, tech.pvt, tech.th, tech.catalog, route, wire,
                                    n, end, netlists=netlists, max_tran_ns=limit_ns,
-                                   drive_ohms=tech.drive_ohms(cell))
+                                   drive_ohms=drive_ohms)
     # Only the crossings `_first_problem` and `transition` read: the IR-window
     # crossings would put every IR node into each coarse probe's output.
     measures = tuple(m for m in circuit.measures
@@ -251,7 +254,8 @@ class FastStageSeed:
 
             def seed_probe(tech, _route, n, cancel, *, ledger=None, **_kwargs):
                 deck = slew_deck(tech, reduced, wire, end, netlists, n, limit_ns,
-                                 mesh_pieces=self.mesh_pieces)
+                                 mesh_pieces=self.mesh_pieces, executor=self.executor,
+                                 progress=self.progress, cancel=cancel)
                 args = backend.args_for_deck(deck)
                 key = seed_key(tech, deck, args)
                 path = cache / f"{key}.json"

@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 import uuid
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from longhaul.cache import _digest, drive_key_parts
@@ -20,10 +21,11 @@ from longhaul.deck import (
     render_ngspice,
 )
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.execution import LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
 from longhaul.measure import Crossing, Measure, Signal
-from longhaul.ngspice import CancelToken, raise_if_cancelled, run_deck
-from longhaul.spectre import refuse_osdi, render_spectre, run_spectre_deck
+from longhaul.ngspice import CancelToken, raise_if_cancelled
+from longhaul.spectre import refuse_osdi, render_spectre
 
 # One pulse captures both output edges; 1 ps resolves 50% crossings to well
 # inside a percent of the measured slopes.
@@ -96,6 +98,40 @@ def _uses_spectre(tech) -> bool:
 
 def _deck_timeout_min(tech) -> float:
     return float(getattr(tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN))
+
+
+def measure_drive_ohms(tech, cell, *, cancel: CancelToken | None = None,
+                       executor: ProbeExecutor | None = None,
+                       progress: Callable[[str], None] | None = None) -> float:
+    """Measure `cell`'s drive resistance through `tech.drive_ohms`, on the
+    study's executor so it runs where the study's probes run."""
+    return tech.drive_ohms(cell, cancel=cancel, executor=executor, progress=progress)
+
+
+def _executor_for(tech, executor: ProbeExecutor | None) -> ProbeExecutor:
+    if executor is not None:
+        return executor
+    client_of = getattr(tech, "client", None)
+    client = client_of() if callable(client_of) else None
+    return LocalExecutor(tech.transient_backend, client=client)
+
+
+def _drive_job(tech, deck: Deck, key: str, args: Sequence[str]) -> ProbeJob:
+    backend = tech.transient_backend
+    sim_args = tuple(args)
+    identity_for_args = getattr(backend, "identity_for_args", None)
+    identity = (identity_for_args(sim_args) if callable(identity_for_args)
+                else backend.identity)
+    return ProbeJob(
+        key=key,
+        make_deck=lambda _edge, _tstop: deck,
+        retries=0,
+        decks=(DRIVE_EDGE,),
+        backend_identity=identity,
+        simulator_identity=getattr(backend, "simulator_identity", ""),
+        simulator_args=sim_args,
+        deck_timeout_min=_deck_timeout_min(tech),
+    )
 
 
 def _pwl(points: list[tuple[float, float]]) -> str:
@@ -238,12 +274,15 @@ def _failure(cell, staging: Path, drive_dir: Path, error: Exception) -> ConfigEr
         f"cell {cell.name}: drive resistance measurement failed: {error}; log {log}")
 
 
-def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None) -> float:
+def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None,
+                    executor: ProbeExecutor | None = None,
+                    progress: Callable[[str], None] | None = None) -> float:
     """The cell's measured output drive resistance in ohms, lazily cached.
 
-    The deck is one tiny local run per cell: a copy of the cell (the
-    pre-driver) drives two copies of it loaded with C1 = 4*Cin and C2 = 16*Cin.
-    The 50%-50% delays give the larger edge's slope (d2-d1)/(C2-C1).
+    The deck is one tiny run per cell on the study's executor: a copy of the
+    cell (the pre-driver) drives two copies of it loaded with C1 = 4*Cin and
+    C2 = 16*Cin. The 50%-50% delays give the larger edge's slope
+    (d2-d1)/(C2-C1).
     """
     raise_if_cancelled(cancel)
     lock = _lock_for(tech, cell.name)
@@ -265,13 +304,10 @@ def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None) -> float:
         staging = drive_dir / f".staging-{cell.name}-{uuid.uuid4().hex}"
         staging.mkdir()
         log = logger("drive")
+        job = _drive_job(tech, deck, key, args)
+        runner = _executor_for(tech, executor)
         try:
-            if _uses_spectre(tech):
-                out = run_spectre_deck(deck, staging, cancel, simulator_args=args,
-                                       deck_timeout_min=_deck_timeout_min(tech))
-            else:
-                out = run_deck(deck, staging, cancel, simulator_args=args,
-                               deck_timeout_min=_deck_timeout_min(tech))
+            outcome = runner.run_probe(job, staging, progress=progress, cancel=cancel)
         except Cancelled:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -281,7 +317,9 @@ def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None) -> float:
             shutil.rmtree(staging, ignore_errors=True)
             raise
         try:
-            values = out.values
+            if outcome.farm is not None:
+                log.info("cell %s: %s", cell.name, outcome.farm.text())
+            values = outcome.edges[DRIVE_EDGE].output.values
             c1 = LOAD_C1_FACTOR * cell.input_cap_f
             c2 = LOAD_C2_FACTOR * cell.input_cap_f
             in_rise, in_fall = values["in_rise"], values["in_fall"]

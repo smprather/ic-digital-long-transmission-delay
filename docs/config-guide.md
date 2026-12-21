@@ -54,7 +54,7 @@ Two different regexes inspect two different strings:
 **Multi-file memory & speed:**
 - `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom. A pin cannot raise the memory ceiling; a file whose decompressed text cannot fit under it streams instead, holding only the cells `cells.regex` selects (`longhaul doctor` lists each file's estimate and which files stream).
 - `index_dir` keeps a cell-range index per library: the first parse records where every cell lies, later parses read only the selected cells. Empty (default) = the run's cache; point it at a shared directory (relative paths resolve against the config) to reuse indexes across runs. An index is checked against the file's identity and rebuilt when the file changes.
-- `skip_kinds` skips unused table families at byte scan level. `cell_delay` and `transition` are always skipped: a configured list that omits either gets it added. `ocv_sigma` is read whenever the library has LVF tables unless it is listed in `skip_kinds`; listing it is allowed with `[variation] sigma = 0`, but any positive sigma (config, override or GUI slider) then errors naming `liberty.skip_kinds` and `longhaul check`. Set `skip_kinds = []` only if debugging Liberty ingestion (it skips nothing else); keep the default list for production. Longhaul reads only pin direction/function/capacitance and (unless explicitly skipped) `ocv_sigma` tables from Liberty; cell drive resistance is measured from a tiny deck in the configured simulator, never from `cell_delay`.
+- `skip_kinds` skips unused table families at byte scan level. `cell_delay` and `transition` are always skipped: a configured list that omits either gets it added. `ocv_sigma` is read whenever the library has LVF tables unless it is listed in `skip_kinds`; listing it is allowed with `[variation] sigma = 0`, but any positive sigma (config, override or GUI slider) then errors naming `liberty.skip_kinds` and `longhaul check`. Set `skip_kinds = []` only if debugging Liberty ingestion (it skips nothing else); keep the default list for production. Longhaul reads only pin direction/function/capacitance and (unless explicitly skipped) `ocv_sigma` tables from Liberty; cell drive resistance is measured from a tiny deck in the configured simulator (on the study's executor, including the LSF farm), never from `cell_delay`.
 
 ### 2.3 `[cells]` & `[cells.rail_pins]`
 - `cells.regex` is matched with `re.fullmatch()` against every cell name in loaded Liberty files.
@@ -299,10 +299,12 @@ In the GUI, open **Tools → Configure config.toml → Execution** to set the lo
 cap, edit `spice.deck_timeout_min` (per-deck simulator timeout, `0` = no limit)
 and configure LSF, including `pilot_idle_min`, `pilot_host`, `pilot_port` and
 `pilot_pending_limit_min` (all always shown). LSF applies to
-Solve, Sweep, Optimize and calibrate; coarse stage solves and all other local
-preparation still run locally. The LSF cap counts pending and running jobs (or
-pilot slots) together across the window's studies. A positive local cap also
-lets independent local Sweep points run concurrently. The Stage Search setting
+Solve, Sweep, Optimize and calibrate, including the drive-resistance
+measurement; coarse stage solves and other local preparation (extraction,
+netlist reduction, deck building) still run locally. The LSF cap counts
+pending and running jobs (or pilot slots) together across the window's
+studies. A positive local cap also lets independent local Sweep points run
+concurrently. The Stage Search setting
 `solve.probe_window` is the minimum width of a stage-count search round; the
 slots handed to the solve widen the round window. A single solve gets all
 local slots (or its run's shared farm slots); Sweep and Optimize waves split

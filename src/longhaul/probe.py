@@ -24,6 +24,7 @@ from longhaul.cache import (
 )
 from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import QUIET_S, Deck, measured_arrivals
+from longhaul.drive import measure_drive_ohms
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
@@ -595,7 +596,9 @@ def _decimate_waveforms(staging: Path) -> None:
 def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
                  max_tran_ns: float | None, cancel: CancelToken | None,
                  end: EndSpec | None, netlists: Mapping[str, Path] | None,
-                 coarse_tran_s: Mapping[int, float] | None = None):
+                 coarse_tran_s: Mapping[int, float] | None = None,
+                 executor: ProbeExecutor | None = None,
+                 progress: Callable[[str], None] | None = None):
     """Resolve the end, netlists, wire and probe key one probe needs.
 
     Shared by `simulate` and `probe_job`, so both derive the identical key.
@@ -609,8 +612,9 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
     raise_if_cancelled(cancel)
     wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
     raise_if_cancelled(cancel)
-    drive_ohms = tech.drive_ohms(
-        tech.catalog.get(route.vth, route.family, route.drive), cancel=cancel)
+    drive_ohms = measure_drive_ohms(
+        tech, tech.catalog.get(route.vth, route.family, route.drive),
+        cancel=cancel, executor=executor, progress=progress)
     raise_if_cancelled(cancel)
     parts = probe_key_parts(tech, route, n_stages, wire, end=resolved_end,
                             netlists=netlists, max_tran_ns=max_tran_ns,
@@ -657,7 +661,9 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
 def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
               max_tran_ns: float | None = None,
               cancel: CancelToken | None = None,
-              coarse_tran_s: Mapping[int, float] | None = None) -> ProbeJob:
+              coarse_tran_s: Mapping[int, float] | None = None,
+              executor: ProbeExecutor | None = None,
+              progress: Callable[[str], None] | None = None) -> ProbeJob:
     """The probe job `simulate` would run, with no cache access.
 
     The key, end, netlists and wire are exactly `simulate`'s; handing the
@@ -667,7 +673,8 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
     raise_if_cancelled(cancel)
     resolved_end, wire, netlists, key, _parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
-        end=None, netlists=None, coarse_tran_s=coarse_tran_s)
+        end=None, netlists=None, coarse_tran_s=coarse_tran_s,
+        executor=executor, progress=progress)
 
     def make_deck(edge: str, tstop_s: float | None):
         with pinned_run_paths(getattr(tech, "run", None)):
@@ -706,7 +713,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     raise_if_cancelled(cancel)
     resolved_end, wire, netlists, key, parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
-        end=end, netlists=netlists, coarse_tran_s=coarse_tran_s)
+        end=end, netlists=netlists, coarse_tran_s=coarse_tran_s,
+        executor=executor, progress=progress)
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)

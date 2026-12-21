@@ -40,7 +40,7 @@ def _tech_in_new_run(tmp_path, *parts, minute=0, hour=1):
     set_run_paths(run)
     tech = load_tech(DEMO_CONFIG, cache_dir=run.cache_dir, run=run)
     tech.wire_rc_backend = FakeWireRCBackend()
-    tech.drive_ohms = lambda cell, cancel=None: 1000.0
+    tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     return run, tech
 
 

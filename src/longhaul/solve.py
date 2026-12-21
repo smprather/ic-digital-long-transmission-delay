@@ -18,6 +18,7 @@ from longhaul.cache import append_jsonl, run_settings
 from longhaul.catalog import Cell
 from longhaul.compute import PREPARATION
 from longhaul.config import check_variation_sigma
+from longhaul.drive import measure_drive_ohms
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import ProbeExecutor
 from longhaul.logging_setup import logger
@@ -1477,7 +1478,9 @@ def _solve_impl(tech: Tech, route: RouteInputs, max_tran_ns: float,
                         tech.via_cut_ohm, tech.stack, end.cell.pin_layer,
                         route.layer, wire.cuts))
         facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, fact_wire, end,
-                            chosen.n_stages, tech.drive_ohms(cell, cancel=cancel))
+                            chosen.n_stages,
+                            measure_drive_ohms(tech, cell, cancel=cancel,
+                                               executor=executor))
 
     probes = [*(done[n] for n in done), *extra_probes]
     if scope is not None:

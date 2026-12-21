@@ -999,7 +999,8 @@ def measure_coarse_tran(tech: Any, route: RouteInputs, n_stages: int,
             except TypeError:
                 netlists = tech.cell_netlists(cells, cancel=cancel)
         deck = slew_deck(tech, reduced, wire, end, netlists, n_stages,
-                         max_tran_ns, mesh_pieces=2)
+                         max_tran_ns, mesh_pieces=2, executor=executor,
+                         progress=progress, cancel=cancel)
         args = backend.args_for_deck(deck)
         work_dir.mkdir(parents=True, exist_ok=True)
         job = ProbeJob(

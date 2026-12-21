@@ -8,7 +8,7 @@ import math
 import os
 import shutil
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -26,6 +26,7 @@ from longhaul.catalog import Catalog, Cell, build_catalog, lef_cell_candidates
 from longhaul.compute import ComputeBudget, ComputeClient
 from longhaul.config import PACKAGED_REDUCER, Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
+from longhaul.execution import ProbeExecutor
 from longhaul.lef_read import parse_lef_files
 from longhaul.liberty import LibertyCache, Pvt, Thresholds, load_libraries
 from longhaul.load_progress import LoadProgress
@@ -338,11 +339,14 @@ class Tech:
                                   self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir,
                                   assets_dir=self.assets_dir)
 
-    def drive_ohms(self, cell: Cell, cancel: CancelToken | None = None) -> float:
+    def drive_ohms(self, cell: Cell, cancel: CancelToken | None = None,
+                   executor: ProbeExecutor | None = None,
+                   progress: Callable[[str], None] | None = None) -> float:
         """The cell's lazily measured drive resistance in ohms (cached per run)."""
         from longhaul import drive
 
-        return drive.cell_drive_ohms(self, cell, cancel=cancel)
+        return drive.cell_drive_ohms(self, cell, cancel=cancel, executor=executor,
+                                     progress=progress)
 
     def wire(self, route: RouteInputs, end_cell: Cell | None = None,
              cancel: CancelToken | None = None) -> WireModel:

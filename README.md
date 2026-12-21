@@ -988,15 +988,18 @@ LVF sigma tables are read directly at the library voltage — no voltage
 extrapolation is performed, because the cell's local rail after IR drop is
 intended to sit near the library voltage. Liberty timing tables (`cell_delay`,
 `transition`) are never read. Cell drive resistance is measured once per cell
-on the local machine by one tiny deck in the configured simulator (ngspice or
-Spectre): a pre-driver copy drives two copies of the cell loaded with
-`C1 = 4*Cin` and `C2 = 16*Cin`, the 50%-50% rise and fall delays give
-`(d2 - d1) / (C2 - C1)`, and the larger edge's slope is the drive resistance.
-The deck uses the same models, corner, temperature and rails as probes; the
-result is cached at `cache/drive/<key>.json` (canonicalised and readable
-through `--cache-from`, keyed on the transient backend identity) and feeds the
-auto transient-step estimate and the Elmore figure. The drive deck's
-pre-driver uses `solve.stimulus_ramp_ns`, independent of the route's
+on the study's executor — the local simulation slot pool, or the LSF farm /
+pilots when `[execution.lsf]` is enabled — by one tiny deck in the configured
+simulator (ngspice or Spectre): a pre-driver copy drives two copies of the cell
+loaded with `C1 = 4*Cin` and `C2 = 16*Cin`, the 50%-50% rise and fall delays
+give `(d2 - d1) / (C2 - C1)`, and the larger edge's slope is the drive
+resistance. The job counts against the slot budget and shows in the active
+simulation count like any other simulation. The deck uses the same models,
+corner, temperature and rails as probes; the result is cached at
+`cache/drive/<key>.json` (canonicalised and readable through `--cache-from`,
+keyed on the transient backend identity) and feeds the auto transient-step
+estimate and the Elmore figure. A drive cache hit launches no job. The drive
+deck's pre-driver uses `solve.stimulus_ramp_ns`, independent of the route's
 `max_tran_ns`.
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
@@ -2579,9 +2582,10 @@ The Solve tab pauses while an optimization runs and comes back when it ends.
 
 ## Farm execution (LSF)
 
-Solve, Sweep, Optimize and calibrate can run their simulations on an LSF farm.
-It is opt-in and off by default: without an `[execution.lsf]` table (or with
-`enabled = false`) every operation stays local. When enabled, the default is a
+Solve, Sweep, Optimize and calibrate can run their simulations on an LSF farm,
+including the per-cell drive-resistance deck. It is opt-in and off by default:
+without an `[execution.lsf]` table (or with `enabled = false`) every operation
+stays local. When enabled, the default is a
 pool of long-lived pilot jobs (warm-filled to `max_jobs` at start, then sized
 to demand up to that cap), holding the slot between simulations so a solve or
 a wave does not pay LSF scheduling and dispatch latency for every simulation.
@@ -3109,7 +3113,7 @@ src/longhaul/
   run_dir.py        launch umbrella and per-run workspace layout
   catalog.py        Liberty → selectable cells
   liberty.py        find and load Liberty sources
-  drive.py          measured cell drive resistance (cached tiny deck)
+  drive.py          measured cell drive resistance (cached tiny deck, study executor)
   techlef.py        LEF layers and vias
   magic_cap.py      wire R/C from Magic extraction
   magic_rules.py    Magic tech rules
