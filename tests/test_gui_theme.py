@@ -170,6 +170,16 @@ def test_longhaul_tokens_and_stylesheet_are_unchanged():
     assert {key: getattr(longhaul, key) for key in expected} == expected
     assert longhaul.heading_bold is False
     assert longhaul.plot.trace_text == longhaul.plot.series
+    assert longhaul.heat_stops == (
+        "#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440")
+    assert longhaul.plot == PlotStyle(
+        figure="#101826", surface="#0c1421", ink="#e6edf7", muted="#a8bbd2",
+        grid="#293a50", accent="#73ead3",
+        series=("#62d9f4", "#f4c474", "#b7a2ff", "#73ead3",
+                "#fa99be", "#ff9b79", "#b6d980", "#93b8ff"),
+        failed="#ff8c9e", reference="#a8bbd2",
+        trace_text=("#62d9f4", "#f4c474", "#b7a2ff", "#73ead3",
+                    "#fa99be", "#ff9b79", "#b6d980", "#93b8ff"))
     # Semantic slots carry the colour Longhaul used before the split.
     assert longhaul.heading == longhaul.accent
     assert longhaul.tab_selected == longhaul.panel
@@ -246,27 +256,95 @@ def test_every_theme_slot_meets_its_contrast_class(name):
                     name, slot, klass, foreground, surface_path, ratio)
 
 
+def test_plot_data_is_fixed_and_identical_across_themes():
+    from longhaul.gui.theme import PLOT_DATA
+
+    series = ("#62d9f4", "#f4c474", "#b7a2ff", "#73ead3",
+              "#fa99be", "#ff9b79", "#b6d980", "#93b8ff")
+    assert PLOT_DATA.series == series
+    assert PLOT_DATA.heat_stops == ("#4b6bff", "#9b5de5", "#f15bb5",
+                                    "#ff924c", "#fee440")
+    assert PLOT_DATA.failed == "#ff8c9e"
+    assert (PLOT_DATA.scatter_best, PLOT_DATA.scatter_front) == ("#73ead3", "#73ead3")
+    assert PLOT_DATA.trace_text == series
+    for theme in THEMES.values():
+        assert theme.plot.series == series
+        assert theme.plot.trace_text == series
+        assert theme.plot.failed == "#ff8c9e"
+        assert theme.plot.accent == "#73ead3"
+        assert theme.heat_stops == PLOT_DATA.heat_stops
+        assert (theme.scatter_best, theme.scatter_front) == ("#73ead3", "#73ead3")
+        assert theme.plot.reference == theme.muted
+    assert len(set(series)) == 8
+
+
+def test_plot_data_filters_for_a_synthetic_light_surface():
+    from longhaul.gui.theme import PlotData, resolve_plot_data
+
+    data = PlotData(
+        series=("#0b7a6b", "#f4c474", "#2354b5", "#fee440"),
+        heat_stops=("#4b6bff", "#fee440"),
+        failed="#c53030",
+        scatter_best="#0b7a6b",
+        scatter_front="#2354b5",
+        trace_text=("#f4c474", "#0b7a6b"),
+    )
+    resolved = resolve_plot_data("#ffffff", "#f4f7fb", "#141e2e", data)
+    # Low-contrast series/heat entries are dropped in order, never replaced.
+    assert resolved.series == ("#0b7a6b", "#2354b5")
+    assert resolved.heat_stops == ("#4b6bff",)
+    # Only the trace-text entry that fails 4.5:1 falls back to ink.
+    assert resolved.trace_text == ("#141e2e", "#0b7a6b")
+    assert (resolved.scatter_best, resolved.scatter_front, resolved.failed) == (
+        "#0b7a6b", "#2354b5", "#c53030")
+
+
+@pytest.mark.parametrize("field", ["scatter_best", "scatter_front", "failed"])
+def test_a_failing_plot_mark_raises_instead_of_substituting(field):
+    from longhaul.gui.theme import PLOT_DATA, resolve_plot_data
+
+    data = dataclasses.replace(PLOT_DATA, **{field: "#111111"})
+    role = field.replace("_", " ")
+    with pytest.raises(ValueError, match=role):
+        resolve_plot_data("#0a1128", "#0b1430", "#f1f5ff", data)
+
+
+def test_plot_slot_metadata_covers_both_plot_surfaces():
+    for slot in ("plot.series", "heat_stops", "plot.failed", "plot.trace_text"):
+        assert set(SLOT_SURFACES[slot]) == {"plot.surface", "plot.figure"}
+
+
+def test_exports_keep_their_fixed_plot_styles():
+    from longhaul.gui.theme import LIGHT_PLOT_STYLE
+    from longhaul.sweep_plot import static_style
+
+    series = ("#0b7a6b", "#c05621", "#2354b5", "#6b46c1",
+              "#b83280", "#2f855a", "#975a16", "#2b6cb0")
+    assert LIGHT_PLOT_STYLE == PlotStyle(
+        figure="#ffffff", surface="#f4f7fb", ink="#141e2e", muted="#47576e",
+        grid="#cbd5e1", accent="#0b7a6b", series=series,
+        failed="#c53030", reference="#47576e", trace_text=series)
+    dark, light = static_style(True), static_style(False)
+    assert dark.series == ("#338ced", "#e76624", "#00a888", "#d28e05",
+                           "#e24d8b", "#0aac23", "#9887ef", "#eb6263")
+    assert light.series == ("#257de0", "#f47230", "#00b894", "#f2a600",
+                            "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+    assert dark.trace_text == dark.series and light.trace_text == light.series
+    assert dark.reference == dark.muted and light.reference == light.muted
+
+
 def test_plot_series_and_error_roles():
     for theme in THEMES.values():
         assert len(theme.plot.series) == 8
         assert len(set(theme.plot.series)) == 8
-        assert theme.plot.failed == theme.error
+    longhaul = THEMES["longhaul"]
     racing = THEMES["racing"]
-    red = "#e30118"
+    assert longhaul.plot.failed == longhaul.error
+    assert racing.plot.failed == "#ff8c9e"
     assert _rgb_distance(racing.error, racing.accent) > 100
     assert _rgb_distance(racing.error, racing.warning) > 100
-    assert _rgb_distance(racing.error, red) > 100
-    assert _rgb_distance(racing.warning, red) > 100
-    # The Racing plot palette leads with yellow, then the red, then silver/light blue.
-    assert "#fdd900" in racing.plot.series
-    assert red in racing.plot.series
-    assert "#c7d0e4" in racing.plot.series
-    assert "#4da3ff" in racing.plot.series
-    assert racing.plot.series[0] == racing.accent == "#fdd900"
-    assert racing.plot.series[1] == red
-    assert racing.plot.reference == red
-    assert red in racing.heat_stops
-    assert racing.warning != racing.accent
+    assert _rgb_distance(racing.error, "#e30118") > 100
+    assert _rgb_distance(racing.warning, "#e30118") > 100
 
 
 def test_racing_uses_red_in_semantic_slots():
@@ -290,7 +368,9 @@ def test_racing_uses_red_in_semantic_slots():
     assert racing.check_indicator == racing.focus_ring == red
     assert racing.scrollbar_hover == racing.splitter_hover == red
     assert racing.menu_selection == "#3a1530"
-    assert racing.scatter_best == racing.scatter_front == red
+    assert racing.scatter_best == racing.scatter_front == "#73ead3"
+    assert racing.plot.series[1] == "#f4c474"
+    assert racing.plot.reference == racing.muted
     assert racing.status_running == red
     assert racing.padlock_locked == red
     assert racing.padlock_unlocked == "#c0bfbf"
@@ -330,13 +410,12 @@ def test_waveform_trace_text_slot_is_body_text():
                 assert _contrast(colour, _surface_colour(theme, surface)) >= 4.5, (
                     name, colour, surface)
     longhaul = THEMES["longhaul"]
-    assert longhaul.plot.trace_text == longhaul.plot.series
     racing = THEMES["racing"]
+    assert longhaul.plot.trace_text == longhaul.plot.series
+    assert racing.plot.trace_text == racing.plot.series == longhaul.plot.series
     racing_text = racing.plot.trace_text
     assert racing_text is not None
-    assert racing_text[1] == racing.ink
-    assert racing_text[1] != racing.plot.series[1]
-    # Fall annotation text also sits over the 8%-alpha red fall-window shading.
+    # Fall annotation text also sits over the 8%-alpha fall-window shading.
     fall_shade = tuple(
         round(0.08 * fg + 0.92 * bg)
         for fg, bg in zip(

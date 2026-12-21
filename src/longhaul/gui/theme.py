@@ -22,6 +22,89 @@ from longhaul.sweep_plot import PlotStyle
 DEFAULT_THEME = "longhaul"
 
 
+def relative_luminance(colour: str) -> float:
+    """WCAG relative luminance of a #rrggbb colour."""
+    value = colour.lstrip("#")
+    channels = [int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+              for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def contrast_ratio(foreground: str, background: str) -> float:
+    """WCAG contrast ratio between two #rrggbb colours."""
+    high, low = sorted((relative_luminance(foreground),
+                        relative_luminance(background)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+@dataclass(frozen=True)
+class PlotData:
+    """Theme-independent plot data colours, before per-theme contrast filtering."""
+
+    series: tuple[str, ...]
+    heat_stops: tuple[str, ...]
+    failed: str
+    scatter_best: str
+    scatter_front: str
+    trace_text: tuple[str, ...]
+
+
+_PLOT_DATA_SERIES = ("#62d9f4", "#f4c474", "#b7a2ff", "#73ead3",
+                     "#fa99be", "#ff9b79", "#b6d980", "#93b8ff")
+PLOT_DATA = PlotData(
+    series=_PLOT_DATA_SERIES,
+    heat_stops=("#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440"),
+    failed="#ff8c9e",
+    scatter_best="#73ead3",
+    scatter_front="#73ead3",
+    trace_text=_PLOT_DATA_SERIES,
+)
+
+
+@dataclass(frozen=True)
+class ResolvedPlotData:
+    """The fixed plot data palette after contrast filtering for one theme."""
+
+    series: tuple[str, ...]
+    heat_stops: tuple[str, ...]
+    failed: str
+    scatter_best: str
+    scatter_front: str
+    trace_text: tuple[str, ...]
+
+
+def resolve_plot_data(surface: str, figure: str, ink: str,
+                      data: PlotData = PLOT_DATA) -> ResolvedPlotData:
+    """Filter the fixed plot data palette for one theme's plot surfaces.
+
+    Series and heat-stop entries below 3:1 against either the plot surface or
+    the figure are dropped in order; a single mark (best star, Pareto front,
+    failed) below 3:1 raises instead of being replaced; trace-text entries
+    below 4.5:1 fall back entry-by-entry to `ink`."""
+    def meets(colour: str, minimum: float) -> bool:
+        return (contrast_ratio(colour, surface) >= minimum
+                and contrast_ratio(colour, figure) >= minimum)
+
+    graphic = CONTRAST_MINIMUM[LARGE_TEXT_OR_GRAPHIC]
+    body = CONTRAST_MINIMUM[BODY_TEXT]
+    for role, colour in (("scatter best", data.scatter_best),
+                         ("scatter front", data.scatter_front),
+                         ("failed", data.failed)):
+        if not meets(colour, graphic):
+            raise ValueError(
+                f"plot mark {role} colour {colour} has less than {graphic:g}:1 "
+                f"contrast against plot surface {surface} and figure {figure}")
+    return ResolvedPlotData(
+        series=tuple(c for c in data.series if meets(c, graphic)),
+        heat_stops=tuple(c for c in data.heat_stops if meets(c, graphic)),
+        failed=data.failed,
+        scatter_best=data.scatter_best,
+        scatter_front=data.scatter_front,
+        trace_text=tuple(c if meets(c, body) else ink for c in data.trace_text),
+    )
+
+
 @dataclass(frozen=True)
 class SchematicColors:
     """Theme-aware colors shared by the widget and the PNG/SVG exports."""
@@ -392,12 +475,12 @@ SLOT_SURFACES: dict[str, tuple[str, ...]] = {
     "log_kv": ("base", "window", "panel"),
     "log_match_fg": ("log_match_bg",),
     "log_current_fg": ("log_current_bg",),
-    "heat_stops": ("plot.surface",),
+    "heat_stops": ("plot.surface", "plot.figure"),
     "padlock_shackle": ("control", "panel"),
     "plot.ink": ("plot.surface", "plot.figure"),
     "plot.muted": ("plot.surface", "plot.figure"),
     "plot.accent": ("plot.surface", "plot.figure", "panel", "control"),
-    "plot.series": ("plot.surface",),
+    "plot.series": ("plot.surface", "plot.figure"),
     "plot.failed": ("plot.surface", "plot.figure"),
     "plot.reference": ("plot.surface", "plot.figure"),
     "plot.trace_text": ("plot.surface", "plot.figure"),
@@ -459,8 +542,6 @@ _LONGHAUL_COLORS = {
     "link": "#73ead3",
     "link_visited": "#b7a2ff",
     "log_info": "#73ead3",
-    "scatter_best": "#73ead3",
-    "scatter_front": "#73ead3",
     "status_running": "#e6edf7",
     "splitter_hover": "#73ead3",
     "padlock_locked": "#12a594",
@@ -513,8 +594,6 @@ _RACING_COLORS = {
     "link": "#fdd900",
     "link_visited": "#fdd900",
     "log_info": "#fdd900",
-    "scatter_best": "#e30118",
-    "scatter_front": "#e30118",
     "status_running": "#e30118",
     "splitter_hover": "#e30118",
     "padlock_locked": "#e30118",
@@ -537,27 +616,35 @@ LIGHT_PLOT_STYLE = PlotStyle(
 )
 
 
+def _plot_from_colors(colors: dict[str, str]) -> tuple[PlotStyle, tuple[str, ...], str, str]:
+    """Build one theme's plot style/data marks from the fixed PLOT_DATA palette."""
+    resolved = resolve_plot_data(colors["base"], colors["window"], colors["ink"])
+    plot = PlotStyle(
+        figure=colors["window"], surface=colors["base"], ink=colors["ink"],
+        muted=colors["muted"], grid=colors["grid"],
+        accent=resolved.scatter_best, series=resolved.series,
+        failed=resolved.failed, reference=colors["muted"],
+        trace_text=resolved.trace_text,
+    )
+    return plot, resolved.heat_stops, resolved.scatter_best, resolved.scatter_front
+
+
 def _longhaul_theme() -> Theme:
     colors = _LONGHAUL_COLORS
+    plot, heat_stops, scatter_best, scatter_front = _plot_from_colors(colors)
     return Theme(
         **colors,
         heading_bold=False,
-        plot=PlotStyle(
-            figure=colors["window"], surface=colors["base"], ink=colors["ink"],
-            muted=colors["muted"], grid=colors["grid"], accent=colors["accent"],
-            series=("#62d9f4", colors["warning"], "#b7a2ff", colors["accent"],
-                    "#fa99be", "#ff9b79", "#b6d980", "#93b8ff"),
-            failed=colors["error"], reference=colors["muted"],
-            trace_text=("#62d9f4", colors["warning"], "#b7a2ff", colors["accent"],
-                        "#fa99be", "#ff9b79", "#b6d980", "#93b8ff"),
-        ),
+        scatter_best=scatter_best,
+        scatter_front=scatter_front,
+        plot=plot,
         schematic=SchematicColors.dark(),
         log_kv="#8ec5ff",
         log_match_bg="#4d4018",
         log_match_fg="#f9e79f",
         log_current_bg="#d49b24",
         log_current_fg="#0c1421",
-        heat_stops=("#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440"),
+        heat_stops=heat_stops,
         padlock_halo="#10151a",
         padlock_shackle="#f5f7f9",
     )
@@ -565,17 +652,13 @@ def _longhaul_theme() -> Theme:
 
 def _racing_theme() -> Theme:
     colors = _RACING_COLORS
+    plot, heat_stops, scatter_best, scatter_front = _plot_from_colors(colors)
     return Theme(
         **colors,
         heading_bold=True,
-        plot=PlotStyle(
-            figure=colors["window"], surface=colors["base"], ink=colors["ink"],
-            muted=colors["muted"], grid=colors["grid"], accent=colors["accent"],
-            series=("#fdd900", "#e30118", "#c7d0e4", "#4da3ff",
-                    "#7fe0ff", "#a78bfa", "#3ddc97", "#ff7ac8"),
-            failed=colors["error"], reference=colors["focus_ring"],
-            trace_text=(colors["ink"],) * 8,
-        ),
+        scatter_best=scatter_best,
+        scatter_front=scatter_front,
+        plot=plot,
         schematic=SchematicColors(
             bg=QColor(colors["window"]),
             panel=QColor(colors["panel"]),
@@ -600,7 +683,7 @@ def _racing_theme() -> Theme:
         log_match_fg="#ffe58a",
         log_current_bg="#fdd900",
         log_current_fg="#0b1430",
-        heat_stops=("#4da3ff", "#7b61ff", "#e30118", "#ff8c42", "#fdd900"),
+        heat_stops=heat_stops,
         padlock_halo="#060b1c",
         padlock_shackle="#f1f5ff",
     )
