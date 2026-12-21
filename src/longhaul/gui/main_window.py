@@ -111,6 +111,7 @@ from longhaul.gui.widgets import (
     bottom_bar,
     format_length,
     read_length,
+    set_running_indicator,
 )
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import log_tail, logger, study_log_context
@@ -221,6 +222,7 @@ class _SummaryMetrics(QWidget):
             font = QFont(value.font())
             font.setBold(True)
             value.setFont(font)
+            value.setStyleSheet(f"color: {current_theme().result_value};")
             self._grid.addWidget(name, row, 0)
             self._grid.addWidget(value, row, 1)
             self._names.append(name)
@@ -1859,6 +1861,7 @@ class MainWindow(QMainWindow):
         text = self.activity_text
         if self.activity_label.text() != text:
             self.activity_label.setText(text)
+        set_running_indicator(self.activity_label, bool(self.jobs.jobs()))
         if self.jobs.job(SOLVE) is not None and self._state == "running":
             text, rich = self._status()
             self._set_status(text, rich)
@@ -1938,6 +1941,7 @@ class MainWindow(QMainWindow):
         self.status_label.setTextFormat(
             Qt.TextFormat.RichText if rich else Qt.TextFormat.PlainText)
         self.status_label.setText(text)
+        set_running_indicator(self.status_label, self._state == "running")
 
     def _on_progress(self, message: str) -> None:
         worker = self.sender()
@@ -2110,6 +2114,7 @@ class MainWindow(QMainWindow):
         text = self.activity_text
         if self.activity_label.text() != text:
             self.activity_label.setText(text)
+        set_running_indicator(self.activity_label, bool(self.jobs.jobs()))
         front = self.jobs.job(self._front_mode())
         cancelling = front is not None and (front.cancelling or front.token.cancelled)
         self.cancel_button.setVisible(front is not None)

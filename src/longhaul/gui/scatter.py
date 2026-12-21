@@ -535,7 +535,8 @@ class _KeyPanel(QScrollArea):
             widget.setParent(None)
             widget.deleteLater()
         self._dynamic, self._texts = [], []
-        plot = current_theme().plot
+        theme = current_theme()
+        plot = theme.plot
         at = 0
 
         def add(widget: QWidget) -> None:
@@ -585,9 +586,9 @@ class _KeyPanel(QScrollArea):
             title("Marks")
             row(_Swatch("ring", plot.ink, 12), "selected row")
             if scene.best is not None:
-                row(_Swatch("star", plot.accent, 14), "best design")
+                row(_Swatch("star", theme.scatter_best, 14), "best design")
             if scene.front:
-                row(_Swatch("line", plot.accent), "front of these two axes")
+                row(_Swatch("line", theme.scatter_front), "front of these two axes")
         if scene.hidden:
             if scene.hidden == 1:
                 text = "1 point at or below zero is not on the log axis."
@@ -665,10 +666,10 @@ class ScatterView(QWidget):
         self.vb.disableAutoRange()
         theme = current_theme()
         style = theme.plot
-        self.vb.rbScaleBox.setPen(pg.mkPen(style.accent, width=1))
-        self.vb.rbScaleBox.setBrush(pg.mkBrush(QColor(style.accent).red(),
-                                               QColor(style.accent).green(),
-                                               QColor(style.accent).blue(), 40))
+        self.vb.rbScaleBox.setPen(pg.mkPen(theme.scatter_front, width=1))
+        self.vb.rbScaleBox.setBrush(pg.mkBrush(QColor(theme.scatter_front).red(),
+                                               QColor(theme.scatter_front).green(),
+                                               QColor(theme.scatter_front).blue(), 40))
         self.vb.sigRangeChangedManually.connect(self._on_manual_range)
         self.plot = pg.PlotWidget(viewBox=self.vb, enableMenu=False,
                                   background=style.surface,
@@ -701,12 +702,12 @@ class ScatterView(QWidget):
             self._empty_grid_lines.append((k < 4, line))
 
         self._front = pg.PlotCurveItem(
-            pen=pg.mkPen(style.accent, width=1.3, style=Qt.PenStyle.DashLine))
+            pen=pg.mkPen(theme.scatter_front, width=1.3, style=Qt.PenStyle.DashLine))
         self._front.setZValue(1)
         self._dots = pg.ScatterPlotItem(pen=None, symbol="o")
         self._dots.setZValue(2)
         self._best = pg.ScatterPlotItem(symbol="star", brush=None,
-                                        pen=pg.mkPen(style.accent, width=1.8))
+                                        pen=pg.mkPen(theme.scatter_best, width=1.8))
         self._best.setZValue(4)
         self._ring = pg.ScatterPlotItem(symbol="o", brush=None,
                                         pen=pg.mkPen(style.ink, width=2.0))

@@ -29,6 +29,9 @@ class SchematicColors:
     bg: QColor
     panel: QColor
     panel_border: QColor
+    heading: QColor
+    driver: QColor
+    highlight: QColor
     victim: QColor
     neighbor: QColor
     outer: QColor
@@ -47,6 +50,9 @@ class SchematicColors:
             bg=QColor("#101826"),
             panel=QColor("#162235"),
             panel_border=QColor("#73ead3"),
+            heading=QColor("#73ead3"),
+            driver=QColor("#73ead3"),
+            highlight=QColor("#73ead3"),
             victim=QColor("#73ead3"),
             neighbor=QColor("#7aa2f7"),
             outer=QColor("#697e9c"),
@@ -66,6 +72,9 @@ class SchematicColors:
             bg=QColor("#ffffff"),
             panel=QColor("#f4f7fb"),
             panel_border=QColor("#0b7a6b"),
+            heading=QColor("#0b7a6b"),
+            driver=QColor("#0b7a6b"),
+            highlight=QColor("#0b7a6b"),
             victim=QColor("#0b7a6b"),
             neighbor=QColor("#2354b5"),
             outer=QColor("#718096"),
@@ -123,6 +132,33 @@ _TOKEN_ALIASES = {
     "SELECTION": "selection",
     "WARNING": "warning",
     "ERROR": "error",
+    "HEADING": "heading",
+    "TAB_SELECTED": "tab_selected",
+    "TAB_SELECTED_FG": "tab_selected_fg",
+    "TAB_SELECTED_HOVER": "tab_selected_hover",
+    "TAB_SELECTED_BORDER": "tab_selected_border",
+    "TAB_SELECTED_FOCUS_BG": "tab_selected_focus_bg",
+    "TAB_SELECTED_FOCUS_FG": "tab_selected_focus_fg",
+    "TAB_HOVER": "tab_hover",
+    "TAB_HOVER_FG": "tab_hover_fg",
+    "SLIDER_HANDLE": "slider_handle",
+    "SLIDER_GROOVE": "slider_groove",
+    "SLIDER_GROOVE_ACTIVE": "slider_groove_active",
+    "CHECK_INDICATOR": "check_indicator",
+    "FOCUS_RING": "focus_ring",
+    "FOCUS_TEXT": "focus_text",
+    "SCROLLBAR_HOVER": "scrollbar_hover",
+    "MENU_SELECTION": "menu_selection",
+    "RESULT_VALUE": "result_value",
+    "LINK": "link",
+    "LINK_VISITED": "link_visited",
+    "LOG_INFO": "log_info",
+    "SCATTER_BEST": "scatter_best",
+    "SCATTER_FRONT": "scatter_front",
+    "STATUS_RUNNING": "status_running",
+    "SPLITTER_HOVER": "splitter_hover",
+    "PADLOCK_LOCKED": "padlock_locked",
+    "PADLOCK_UNLOCKED": "padlock_unlocked",
     "SERIES": "series",
     "PLOT_STYLE": "plot",
 }
@@ -152,6 +188,34 @@ class Theme:
     selection: str
     warning: str
     error: str
+    heading: str
+    heading_bold: bool
+    tab_selected: str
+    tab_selected_fg: str
+    tab_selected_hover: str
+    tab_selected_border: str
+    tab_selected_focus_bg: str
+    tab_selected_focus_fg: str
+    tab_hover: str
+    tab_hover_fg: str
+    slider_handle: str
+    slider_groove: str
+    slider_groove_active: str
+    check_indicator: str
+    focus_ring: str
+    focus_text: str
+    scrollbar_hover: str
+    menu_selection: str
+    result_value: str
+    link: str
+    link_visited: str
+    log_info: str
+    scatter_best: str
+    scatter_front: str
+    status_running: str
+    splitter_hover: str
+    padlock_locked: str
+    padlock_unlocked: str
     plot: PlotStyle
     schematic: SchematicColors
     log_kv: str
@@ -162,7 +226,6 @@ class Theme:
     heat_stops: tuple[str, ...]
     padlock_halo: str
     padlock_shackle: str
-    padlock_body: str
 
     @property
     def series(self) -> tuple[str, ...]:
@@ -172,11 +235,186 @@ class Theme:
     def plot_style(self) -> PlotStyle:
         return self.plot
 
+    @property
+    def primary_button(self) -> str:
+        return self.accent
+
+    @property
+    def primary_button_hover(self) -> str:
+        return self.accent_hover
+
+    @property
+    def primary_button_pressed(self) -> str:
+        return self.accent_pressed
+
+    @property
+    def on_primary_button(self) -> str:
+        return self.on_accent
+
+    @property
+    def padlock_body(self) -> str:
+        return self.padlock_locked
+
     def __getattr__(self, name: str):
         field = _TOKEN_ALIASES.get(name)
         if field is not None:
             return getattr(self, field)
         raise AttributeError(name)
+
+
+BODY_TEXT = "body-text"
+LARGE_TEXT_OR_GRAPHIC = "large-text-or-graphic"
+DECORATION = "decoration"
+CONTRAST_MINIMUM = {BODY_TEXT: 4.5, LARGE_TEXT_OR_GRAPHIC: 3.0}
+
+# Every colour slot declares its contrast class. Body text needs WCAG AA 4.5:1
+# on each surface it sits on; large/bold text, graphics, borders, indicators
+# and fills carrying text need 3:1; decorative fills are not constrained.
+# Slots marked DECORATION either paint only a surface/fill (with its text
+# colour covered separately by the foreground slot's rule) or are existing
+# Longhaul separators/handles whose exact previous colour is below 3:1 and
+# must stay unchanged.
+SLOT_CLASSES: dict[str, str] = {
+    "window": DECORATION,
+    "base": DECORATION,
+    "panel": DECORATION,
+    "control": DECORATION,
+    "hover": DECORATION,
+    "border": DECORATION,
+    "indicator_border": LARGE_TEXT_OR_GRAPHIC,
+    "grid": DECORATION,
+    "ink": BODY_TEXT,
+    "muted": BODY_TEXT,
+    "disabled": LARGE_TEXT_OR_GRAPHIC,
+    "accent": LARGE_TEXT_OR_GRAPHIC,
+    "accent_hover": LARGE_TEXT_OR_GRAPHIC,
+    "accent_pressed": LARGE_TEXT_OR_GRAPHIC,
+    "on_accent": BODY_TEXT,
+    "selection": DECORATION,
+    "warning": BODY_TEXT,
+    "error": BODY_TEXT,
+    "heading": LARGE_TEXT_OR_GRAPHIC,
+    "tab_selected": DECORATION,
+    "tab_selected_fg": BODY_TEXT,
+    "tab_selected_hover": DECORATION,
+    "tab_selected_border": LARGE_TEXT_OR_GRAPHIC,
+    "tab_selected_focus_bg": LARGE_TEXT_OR_GRAPHIC,
+    "tab_selected_focus_fg": BODY_TEXT,
+    "tab_hover": DECORATION,
+    "tab_hover_fg": BODY_TEXT,
+    "slider_handle": LARGE_TEXT_OR_GRAPHIC,
+    "slider_groove": DECORATION,
+    "slider_groove_active": DECORATION,
+    "check_indicator": LARGE_TEXT_OR_GRAPHIC,
+    "focus_ring": LARGE_TEXT_OR_GRAPHIC,
+    "focus_text": BODY_TEXT,
+    "scrollbar_hover": LARGE_TEXT_OR_GRAPHIC,
+    "menu_selection": DECORATION,
+    "result_value": BODY_TEXT,
+    "link": BODY_TEXT,
+    "link_visited": BODY_TEXT,
+    "log_info": BODY_TEXT,
+    "scatter_best": LARGE_TEXT_OR_GRAPHIC,
+    "scatter_front": LARGE_TEXT_OR_GRAPHIC,
+    "status_running": LARGE_TEXT_OR_GRAPHIC,
+    "splitter_hover": LARGE_TEXT_OR_GRAPHIC,
+    "padlock_locked": LARGE_TEXT_OR_GRAPHIC,
+    "padlock_unlocked": LARGE_TEXT_OR_GRAPHIC,
+    "log_kv": BODY_TEXT,
+    "log_match_bg": DECORATION,
+    "log_match_fg": BODY_TEXT,
+    "log_current_bg": DECORATION,
+    "log_current_fg": BODY_TEXT,
+    "heat_stops": LARGE_TEXT_OR_GRAPHIC,
+    "padlock_halo": DECORATION,
+    "padlock_shackle": LARGE_TEXT_OR_GRAPHIC,
+    "plot.figure": DECORATION,
+    "plot.surface": DECORATION,
+    "plot.ink": BODY_TEXT,
+    "plot.muted": BODY_TEXT,
+    "plot.grid": DECORATION,
+    "plot.accent": BODY_TEXT,
+    "plot.series": LARGE_TEXT_OR_GRAPHIC,
+    "plot.failed": LARGE_TEXT_OR_GRAPHIC,
+    "plot.reference": LARGE_TEXT_OR_GRAPHIC,
+    "plot.trace_text": BODY_TEXT,
+    "schematic.bg": DECORATION,
+    "schematic.panel": DECORATION,
+    "schematic.panel_border": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.heading": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.driver": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.highlight": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.victim": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.neighbor": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.outer": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.shield": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.static0": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.coupling": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.outer_coupling": LARGE_TEXT_OR_GRAPHIC,
+    "schematic.ink": BODY_TEXT,
+    "schematic.muted": BODY_TEXT,
+    "schematic.grid": DECORATION,
+}
+
+_CORE_SURFACES = ("window", "base", "panel", "control")
+SLOT_SURFACES: dict[str, tuple[str, ...]] = {
+    "indicator_border": _CORE_SURFACES,
+    "ink": (*_CORE_SURFACES, "selection", "menu_selection"),
+    "muted": _CORE_SURFACES,
+    "disabled": _CORE_SURFACES,
+    "accent": _CORE_SURFACES,
+    "accent_hover": _CORE_SURFACES,
+    "accent_pressed": _CORE_SURFACES,
+    "on_accent": ("accent", "accent_hover", "accent_pressed"),
+    "warning": _CORE_SURFACES,
+    "error": _CORE_SURFACES,
+    "heading": _CORE_SURFACES,
+    "tab_selected_fg": ("tab_selected", "tab_selected_hover"),
+    "tab_selected_border": ("window", "panel"),
+    "tab_selected_focus_bg": ("window", "panel"),
+    "tab_selected_focus_fg": ("tab_selected_focus_bg",),
+    "tab_hover_fg": ("tab_hover",),
+    "slider_handle": _CORE_SURFACES,
+    "check_indicator": _CORE_SURFACES,
+    "focus_ring": _CORE_SURFACES,
+    "focus_text": _CORE_SURFACES,
+    "scrollbar_hover": _CORE_SURFACES,
+    "result_value": _CORE_SURFACES,
+    "link": _CORE_SURFACES,
+    "link_visited": _CORE_SURFACES,
+    "log_info": ("base", "window", "panel"),
+    "scatter_best": ("plot.surface", "plot.figure", "panel", "window"),
+    "scatter_front": ("plot.surface", "plot.figure", "panel", "window"),
+    "status_running": _CORE_SURFACES,
+    "splitter_hover": ("window", "panel"),
+    "padlock_locked": ("control", "panel"),
+    "padlock_unlocked": ("control", "panel"),
+    "log_kv": ("base", "window", "panel"),
+    "log_match_fg": ("log_match_bg",),
+    "log_current_fg": ("log_current_bg",),
+    "heat_stops": ("plot.surface",),
+    "padlock_shackle": ("control", "panel"),
+    "plot.ink": ("plot.surface", "plot.figure"),
+    "plot.muted": ("plot.surface", "plot.figure"),
+    "plot.accent": ("plot.surface", "plot.figure", "panel", "control"),
+    "plot.series": ("plot.surface",),
+    "plot.failed": ("plot.surface", "plot.figure"),
+    "plot.reference": ("plot.surface", "plot.figure"),
+    "plot.trace_text": ("plot.surface", "plot.figure"),
+    "schematic.panel_border": ("schematic.bg", "schematic.panel"),
+    "schematic.heading": ("schematic.bg", "schematic.panel"),
+    "schematic.driver": ("schematic.bg", "schematic.panel"),
+    "schematic.highlight": ("schematic.bg", "schematic.panel"),
+    "schematic.victim": ("schematic.bg", "schematic.panel"),
+    "schematic.neighbor": ("schematic.bg", "schematic.panel"),
+    "schematic.outer": ("schematic.bg", "schematic.panel"),
+    "schematic.shield": ("schematic.bg", "schematic.panel"),
+    "schematic.static0": ("schematic.bg", "schematic.panel"),
+    "schematic.coupling": ("schematic.bg", "schematic.panel"),
+    "schematic.outer_coupling": ("schematic.bg", "schematic.panel"),
+    "schematic.ink": ("schematic.bg", "schematic.panel"),
+    "schematic.muted": ("schematic.bg", "schematic.panel"),
+}
 
 
 _LONGHAUL_COLORS = {
@@ -200,6 +438,33 @@ _LONGHAUL_COLORS = {
     "selection": "#28536e",
     "warning": "#f4c474",
     "error": "#ff8c9e",
+    "heading": "#73ead3",
+    "tab_selected": "#162235",
+    "tab_selected_fg": "#73ead3",
+    "tab_selected_hover": "#162235",
+    "tab_selected_border": "#73ead3",
+    "tab_selected_focus_bg": "#73ead3",
+    "tab_selected_focus_fg": "#0a2825",
+    "tab_hover": "#2a3c56",
+    "tab_hover_fg": "#e6edf7",
+    "slider_handle": "#73ead3",
+    "slider_groove": "#405472",
+    "slider_groove_active": "#405472",
+    "check_indicator": "#73ead3",
+    "focus_ring": "#73ead3",
+    "focus_text": "#73ead3",
+    "scrollbar_hover": "#a8bbd2",
+    "menu_selection": "#28536e",
+    "result_value": "#73ead3",
+    "link": "#73ead3",
+    "link_visited": "#b7a2ff",
+    "log_info": "#73ead3",
+    "scatter_best": "#73ead3",
+    "scatter_front": "#73ead3",
+    "status_running": "#e6edf7",
+    "splitter_hover": "#73ead3",
+    "padlock_locked": "#12a594",
+    "padlock_unlocked": "#12a594",
 }
 
 # Racing: the livery palette as published by third-party color references
@@ -227,6 +492,33 @@ _RACING_COLORS = {
     "selection": "#2a4d9b",
     "warning": "#ff9f43",
     "error": "#ffb3c1",
+    "heading": "#e30118",
+    "tab_selected": "#e30118",
+    "tab_selected_fg": "#ffffff",
+    "tab_selected_hover": "#e81329",
+    "tab_selected_border": "#e30118",
+    "tab_selected_focus_bg": "#e30118",
+    "tab_selected_focus_fg": "#ffffff",
+    "tab_hover": "#e81329",
+    "tab_hover_fg": "#ffffff",
+    "slider_handle": "#fdd900",
+    "slider_groove": "#6375a5",
+    "slider_groove_active": "#e30118",
+    "check_indicator": "#e30118",
+    "focus_ring": "#e30118",
+    "focus_text": "#fdd900",
+    "scrollbar_hover": "#e30118",
+    "menu_selection": "#3a1530",
+    "result_value": "#fdd900",
+    "link": "#fdd900",
+    "link_visited": "#fdd900",
+    "log_info": "#fdd900",
+    "scatter_best": "#e30118",
+    "scatter_front": "#e30118",
+    "status_running": "#e30118",
+    "splitter_hover": "#e30118",
+    "padlock_locked": "#e30118",
+    "padlock_unlocked": "#c0bfbf",
 }
 
 LIGHT_PLOT_STYLE = PlotStyle(
@@ -239,6 +531,9 @@ LIGHT_PLOT_STYLE = PlotStyle(
     series=("#0b7a6b", "#c05621", "#2354b5", "#6b46c1", "#b83280",
             "#2f855a", "#975a16", "#2b6cb0"),
     failed="#c53030",
+    reference="#47576e",
+    trace_text=("#0b7a6b", "#c05621", "#2354b5", "#6b46c1", "#b83280",
+               "#2f855a", "#975a16", "#2b6cb0"),
 )
 
 
@@ -246,12 +541,15 @@ def _longhaul_theme() -> Theme:
     colors = _LONGHAUL_COLORS
     return Theme(
         **colors,
+        heading_bold=False,
         plot=PlotStyle(
             figure=colors["window"], surface=colors["base"], ink=colors["ink"],
             muted=colors["muted"], grid=colors["grid"], accent=colors["accent"],
             series=("#62d9f4", colors["warning"], "#b7a2ff", colors["accent"],
                     "#fa99be", "#ff9b79", "#b6d980", "#93b8ff"),
-            failed=colors["error"],
+            failed=colors["error"], reference=colors["muted"],
+            trace_text=("#62d9f4", colors["warning"], "#b7a2ff", colors["accent"],
+                        "#fa99be", "#ff9b79", "#b6d980", "#93b8ff"),
         ),
         schematic=SchematicColors.dark(),
         log_kv="#8ec5ff",
@@ -262,7 +560,6 @@ def _longhaul_theme() -> Theme:
         heat_stops=("#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440"),
         padlock_halo="#10151a",
         padlock_shackle="#f5f7f9",
-        padlock_body="#12a594",
     )
 
 
@@ -270,17 +567,22 @@ def _racing_theme() -> Theme:
     colors = _RACING_COLORS
     return Theme(
         **colors,
+        heading_bold=True,
         plot=PlotStyle(
             figure=colors["window"], surface=colors["base"], ink=colors["ink"],
             muted=colors["muted"], grid=colors["grid"], accent=colors["accent"],
-            series=("#fdd900", "#ff8c42", "#c7d0e4", "#4da3ff",
+            series=("#fdd900", "#e30118", "#c7d0e4", "#4da3ff",
                     "#7fe0ff", "#a78bfa", "#3ddc97", "#ff7ac8"),
-            failed=colors["error"],
+            failed=colors["error"], reference=colors["focus_ring"],
+            trace_text=(colors["ink"],) * 8,
         ),
         schematic=SchematicColors(
             bg=QColor(colors["window"]),
             panel=QColor(colors["panel"]),
-            panel_border=QColor(colors["accent"]),
+            panel_border=QColor(colors["heading"]),
+            heading=QColor(colors["heading"]),
+            driver=QColor(colors["heading"]),
+            highlight=QColor(colors["heading"]),
             victim=QColor(colors["accent"]),
             neighbor=QColor("#4da3ff"),
             outer=QColor("#6375a5"),
@@ -298,10 +600,9 @@ def _racing_theme() -> Theme:
         log_match_fg="#ffe58a",
         log_current_bg="#fdd900",
         log_current_fg="#0b1430",
-        heat_stops=("#4da3ff", "#7b61ff", "#ff7ac8", "#ff8c42", "#fdd900"),
+        heat_stops=("#4da3ff", "#7b61ff", "#e30118", "#ff8c42", "#fdd900"),
         padlock_halo="#060b1c",
         padlock_shackle="#f1f5ff",
-        padlock_body="#fdd900",
     )
 
 
@@ -430,6 +731,25 @@ def _resolve_theme(theme: str | Theme | None) -> Theme:
     return THEMES.get(str(theme), THEMES[DEFAULT_THEME])
 
 
+def _extra_rules(theme: Theme) -> str:
+    """Rules that only add anything when a theme gives a slot its own colour.
+
+    Kept empty for Longhaul so its stylesheet is byte-identical to before the
+    semantic slots existed."""
+    rules = []
+    if theme.tab_selected_hover != theme.tab_selected:
+        rules.append(
+            f"QTabBar::tab:selected:hover {{ color: {theme.tab_selected_fg}; "
+            f"background: {theme.tab_selected_hover}; }}")
+    if theme.scrollbar_hover != theme.muted:
+        rules.append(
+            f"QScrollBar::handle:pressed {{ background: {theme.scrollbar_hover}; }}")
+    if theme.status_running != theme.ink:
+        rules.append(
+            f"QProgressBar::chunk {{ background: {theme.status_running}; }}")
+    return "".join(rule + "\n" for rule in rules)
+
+
 def _stylesheet(theme: Theme) -> str:
     return f"""
 QMainWindow, QDialog {{ background: {theme.window}; }}
@@ -442,7 +762,7 @@ QPushButton, QToolButton {{
 }}
 QPushButton:hover, QToolButton:hover {{ background: {theme.hover}; }}
 QPushButton:pressed, QToolButton:pressed, QToolButton:checked {{ background: {theme.selection}; }}
-QPushButton:focus, QToolButton:focus {{ border-color: {theme.accent}; }}
+QPushButton:focus, QToolButton:focus {{ border-color: {theme.focus_ring}; }}
 QPushButton[primary="true"]:enabled {{
     background: {theme.accent}; color: {theme.on_accent}; border-color: {theme.accent}; font-weight: 600;
 }}
@@ -457,17 +777,17 @@ QLineEdit, QAbstractSpinBox, QComboBox {{
     border-radius: 4px; padding: 3px 5px;
 }}
 QAbstractSpinBox QLineEdit {{ border: none; padding: 0; }}
-QCheckBox:focus, QRadioButton:focus {{ color: {theme.accent}; }}
-QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus {{ border-color: {theme.accent}; }}
+QCheckBox:focus, QRadioButton:focus {{ color: {theme.focus_text}; }}
+QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus {{ border-color: {theme.focus_ring}; }}
 QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled {{
     background: {theme.panel}; color: {theme.disabled}; border-color: {theme.grid};
 }}
 QComboBox QAbstractItemView, QMenu {{
     background: {theme.panel}; color: {theme.ink}; border: 1px solid {theme.border};
-    selection-background-color: {theme.selection}; selection-color: {theme.ink};
+    selection-background-color: {theme.menu_selection}; selection-color: {theme.ink};
 }}
 QMenu::item {{ padding: 4px 20px; }}
-QMenu::item:selected {{ background: {theme.selection}; }}
+QMenu::item:selected {{ background: {theme.menu_selection}; }}
 QMenu::item:disabled {{ color: {theme.disabled}; }}
 QMenu::separator {{ height: 1px; background: {theme.grid}; margin: 3px 6px; }}
 QTabWidget::pane {{ border: 1px solid {theme.grid}; border-radius: 5px; }}
@@ -476,9 +796,9 @@ QTabBar::tab {{
     padding: 5px 12px; margin-right: 3px;
 }}
 QTabWidget#modeTabs > QTabBar::tab {{ padding: 8px 19px; font-weight: 600; }}
-QTabBar::tab:hover {{ color: {theme.ink}; background: {theme.hover}; }}
-QTabBar::tab:selected {{ color: {theme.accent}; background: {theme.panel}; border-color: {theme.accent}; }}
-QTabBar::tab:selected:focus {{ color: {theme.on_accent}; background: {theme.accent}; }}
+QTabBar::tab:hover {{ color: {theme.tab_hover_fg}; background: {theme.tab_hover}; }}
+QTabBar::tab:selected {{ color: {theme.tab_selected_fg}; background: {theme.tab_selected}; border-color: {theme.tab_selected_border}; }}
+QTabBar::tab:selected:focus {{ color: {theme.tab_selected_focus_fg}; background: {theme.tab_selected_focus_bg}; }}
 QTabBar::tab:disabled {{ color: {theme.disabled}; }}
 QGroupBox {{
     border: 1px solid {theme.grid}; border-radius: 6px; margin-top: 0.7em; padding-top: 5px;
@@ -504,16 +824,16 @@ QScrollBar:horizontal {{ height: 9px; background: {theme.window}; }}
 QScrollBar::handle {{ border-radius: 4px; margin: 1px; background: {theme.border}; }}
 QScrollBar::handle:vertical {{ min-height: 24px; }}
 QScrollBar::handle:horizontal {{ min-width: 24px; }}
-QScrollBar::handle:hover {{ background: {theme.muted}; }}
+QScrollBar::handle:hover {{ background: {theme.scrollbar_hover}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QSplitter::handle {{ background: {theme.grid}; }}
-QSplitter::handle:hover {{ background: {theme.accent}; }}
+QSplitter::handle:hover {{ background: {theme.splitter_hover}; }}
 QFrame#routeCard {{ background: {theme.panel}; border: 1px solid {theme.grid}; border-radius: 7px; }}
-QLabel[role="heading"] {{ color: {theme.accent}; font-weight: 600; }}
+QLabel[role="heading"] {{ color: {theme.heading}; font-weight: {700 if theme.heading_bold else 600}; }}
 QLabel[role="muted"] {{ color: {theme.muted}; }}
 QLabel[role="warning"] {{ color: {theme.warning}; }}
-"""
+{_extra_rules(theme)}"""
 
 
 _STYLESHEET = _stylesheet(THEMES[DEFAULT_THEME])
@@ -540,11 +860,11 @@ def install_theme(app: QApplication, theme: str | Theme | None = None) -> None:
         role.Base: chosen.base, role.AlternateBase: chosen.panel, role.Text: chosen.ink,
         role.Button: chosen.control, role.ButtonText: chosen.ink,
         role.PlaceholderText: chosen.muted, role.BrightText: chosen.error,
-        role.Light: chosen.border, role.Midlight: chosen.hover, role.Mid: chosen.border,
+        role.Light: chosen.border, role.Midlight: chosen.hover, role.Mid: chosen.slider_groove,
         role.Dark: chosen.grid, role.Shadow: chosen.base,
         role.Highlight: chosen.selection, role.HighlightedText: chosen.ink,
-        role.Accent: chosen.accent,
-        role.Link: chosen.accent, role.LinkVisited: chosen.plot.series[2],
+        role.Accent: chosen.slider_handle,
+        role.Link: chosen.link, role.LinkVisited: chosen.link_visited,
         role.ToolTipBase: chosen.control, role.ToolTipText: chosen.ink,
     }.items():
         palette.setColor(key, QColor(color))
@@ -579,7 +899,7 @@ class _LonghaulStyle(QProxyStyle):
         mixed = bool(option.state & flag.State_NoChange)
         enabled = bool(option.state & flag.State_Enabled)
         theme = self.theme
-        active_color = QColor(theme.accent if enabled else theme.disabled)
+        active_color = QColor(theme.check_indicator if enabled else theme.disabled)
         edge = active_color if checked or mixed else QColor(
             theme.indicator_border if enabled else theme.border)
         rect = QRectF(option.rect).adjusted(1, 1, -1, -1)

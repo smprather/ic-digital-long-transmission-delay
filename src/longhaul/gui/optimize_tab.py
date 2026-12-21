@@ -128,6 +128,7 @@ from longhaul.gui.widgets import (
     labelled_row,
     locale_number,
     read_length,
+    set_running_indicator,
 )
 from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import RouteInputs, concrete_plane_error, default_route
@@ -471,7 +472,8 @@ def _padlock_icon(open_: bool) -> QIcon:
     shackle.setWidthF(4.0)
     shackle.setCapStyle(Qt.PenCapStyle.RoundCap)
     draw_shackle(shackle)
-    body_colour = QColor(theme.padlock_body)  # same body either state
+    body_colour = QColor(theme.padlock_locked if not open_
+                         else theme.padlock_unlocked)
     painter.setPen(QPen(QColor(theme.padlock_halo), 2.5))
     painter.setBrush(body_colour)
     painter.drawRoundedRect(QRectF(12, 24, 24, 18), 3, 3)
@@ -2615,6 +2617,7 @@ class OptimizeTab(QWidget):
         self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
+        set_running_indicator(self.status_label, True)
         self._set_status_text(
             f"stopping: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
 
@@ -2772,6 +2775,7 @@ class OptimizeTab(QWidget):
         current = self._now() if now is None else now
         notice = self._weight_notice
         if notice is not None and current < notice[1]:
+            set_running_indicator(self.status_label, True)
             self._set_status_text(notice[0])
             if self._worker is not None:
                 self.main.jobs.report(
@@ -2784,6 +2788,7 @@ class OptimizeTab(QWidget):
         points = len(self.rows)
         cached = self._cached_points
         cached_part = f" ({cached:,} cached)" if cached else ""
+        set_running_indicator(self.status_label, True)
         self._set_status_text(
             f"running: {gui_format.count_noun(points, 'point')} solved{cached_part} · "
             f"{gui_format.count_noun(self._in_flight, 'point')} in flight · "
@@ -2849,6 +2854,7 @@ class OptimizeTab(QWidget):
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
         self._update_weight_apply_button()
+        set_running_indicator(self.status_label, False)
         name = self._problem.name if self._problem is not None else "run"
         if worker.error is not None:
             self.status_label.setText(f"error: {worker.error}")

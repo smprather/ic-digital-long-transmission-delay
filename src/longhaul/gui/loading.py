@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.gui.widgets import set_running_indicator
 from longhaul.load_progress import LibertyFile, LoadProgress, human_size
 
 
@@ -41,6 +42,7 @@ class LoadProgressPanel(QWidget):
         heading_font.setPointSizeF(heading_font.pointSizeF() * 1.6)
         heading_font.setBold(True)
         self.heading_label.setFont(heading_font)
+        set_running_indicator(self.heading_label, True)
         self.bar.setMinimumHeight(22)
         self.detail.setEnabled(False)  # the theme's dimmed text
         layout = QVBoxLayout(self)

@@ -171,10 +171,12 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) 
     # The markers span the traces only, so they stop short of the bracket band.
     ymin = (lo - bottom) / (top - bottom)
     ymax = (hi + 0.04 * span - bottom) / (top - bottom)
+    text_series = style.trace_text or style.series
     for index, trace in enumerate(traces):
         if trace.t_in is None or trace.t_out is None:
             continue
         colour = style.series[index % len(style.series)]
+        text_colour = text_series[index % len(text_series)]
         ax.axvline(trace.t_in, ymin=ymin, ymax=ymax, color=colour, linestyle=":",
                    linewidth=1.0, gid=f"crossing:{trace.edge}:A", zorder=2)
         ax.axvline(trace.t_out, ymin=ymin, ymax=ymax, color=colour, linestyle="--",
@@ -183,9 +185,9 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) 
                 linestyle="none", gid=f"point:{trace.edge}:A", zorder=4)
         ax.plot([trace.t_out], [trace.level_out], marker="s", markersize=5, color=colour,
                 linestyle="none", gid=f"point:{trace.edge}:B", zorder=4)
-        _tag(ax, f"A {trace.edge}s", trace.t_in, trace.level_in, trace.edge, colour)
+        _tag(ax, f"A {trace.edge}s", trace.t_in, trace.level_in, trace.edge, text_colour)
         _tag(ax, f"B {trace.arrival}s", trace.t_out, trace.level_out,
-             trace.arrival, colour)
+             trace.arrival, text_colour)
         y = hi + (0.12 + 0.14 * index) * span
         cap = 0.03 * span
         ax.plot([trace.t_in, trace.t_in, trace.t_out, trace.t_out],
@@ -193,8 +195,8 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) 
                 gid=f"bracket:{trace.edge}", zorder=3)
         ax.annotate(f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
                     ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
-                    textcoords="offset points", ha="center", va="bottom", color=colour,
-                    fontsize="small")
+                    textcoords="offset points", ha="center", va="bottom",
+                    color=text_colour, fontsize="small")
 
 
 def _mark_leads(ax, times: list[float], columns: list[list[float]],
@@ -242,7 +244,8 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
             parts.append(f"outer {side} {word} by {abs(lead_ps):.0f} ps")
         if not parts:
             continue
-        ax.plot([t_victim], [half], marker="o", linestyle="none", color=style.muted,
+        reference = style.reference or style.muted
+        ax.plot([t_victim], [half], marker="o", linestyle="none", color=reference,
                 gid=f"lead:victim:{edge}", zorder=4)
         trans = probe.tran_rise_s if edge == "rise" else probe.tran_fall_s
         if trans:
@@ -347,12 +350,12 @@ def draw_solve_waveform(
                 ha="center", va="bottom", transform=top, color=style.muted,
                 fontsize="small", clip_on=False)
 
-    side_ax.axhline(vdd / 2, color=style.muted, linestyle=":", linewidth=0.8,
-                    gid="threshold", zorder=1)
+    side_ax.axhline(vdd / 2, color=style.reference or style.muted,
+                    linestyle=":", linewidth=0.8, gid="threshold", zorder=1)
     _mark_leads(side_ax, times, columns, result, probe, timing, style, vdd)
     for level, roles in _thresholds(tech, result, vdd):
-        ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
-                   gid="threshold", zorder=1,
+        ax.axhline(level, color=style.reference or style.muted, linestyle=":",
+                   linewidth=0.8, gid="threshold", zorder=1,
                    label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
     _mark_crossings(ax, traces, style, bool(notes))
     ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)

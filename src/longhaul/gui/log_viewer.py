@@ -86,7 +86,7 @@ def _palette_tokens(palette: QPalette | None = None) -> dict[str, str]:
     return {
         "error": theme.error,
         "warning": theme.warning,
-        "accent": theme.accent,
+        "accent": theme.log_info,
         "muted": theme.muted,
         "kv": theme.log_kv,
         "match_bg": theme.log_match_bg,

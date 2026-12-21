@@ -65,14 +65,17 @@ class PlotStyle:
     accent: str
     series: tuple[str, ...]
     failed: str = FAILED_COLOR
+    reference: str | None = None
+    trace_text: tuple[str, ...] | None = None
 
 
 def static_style(dark: bool = False) -> PlotStyle:
     """The style of an exported PNG or HTML page, where no widget palette exists."""
+    series = PALETTE_DARK if dark else PALETTE_LIGHT
     return PlotStyle(figure=SURFACE[dark], surface=SURFACE[dark],
                      ink=INK[dark], muted=INK[dark], grid=GRID[dark],
-                     accent=PALETTE_LIGHT[0],
-                     series=PALETTE_DARK if dark else PALETTE_LIGHT)
+                     accent=PALETTE_LIGHT[0], series=series,
+                     reference=INK[dark], trace_text=series)
 
 
 def apply_style(fig, ax, style: PlotStyle) -> None:

@@ -39,6 +39,7 @@ from longhaul.gui.jobs import ACCURATE, Job, JobCoordinator
 from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.gui.log_viewer import bind_log_links
 from longhaul.gui.session import format_log_link, study_log_dir
+from longhaul.gui.widgets import set_running_indicator
 from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import RouteInputs, validate_route
 from longhaul.tech import Tech
@@ -211,6 +212,7 @@ class AccurateWindow(QDialog):
         if self._started_at is None:
             return
         mins, secs = divmod(max(0, int(time.monotonic() - self._started_at)), 60)
+        set_running_indicator(self.status_label, True)
         self.status_label.setText(f"{self._message} ({mins}:{secs:02d} elapsed)")
 
     def _cancel(self) -> None:
@@ -234,6 +236,7 @@ class AccurateWindow(QDialog):
             self._jobs.release(job.id)
         self._worker = self._job = None
         self.cancel_button.setEnabled(False)
+        set_running_indicator(self.status_label, False)
         if worker.was_cancelled or job.token.cancelled:
             self.status_label.setText("Cancelled")
         elif worker.error is not None:

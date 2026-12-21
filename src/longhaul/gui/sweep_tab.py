@@ -79,6 +79,7 @@ from longhaul.gui.widgets import (
     SectionHeading,
     bottom_bar,
     read_length,
+    set_running_indicator,
 )
 from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import rc_precheck
@@ -1960,6 +1961,7 @@ class SweepTab(QWidget):
         thread on intermediate redraws, and let no later "running" tick
         overwrite the cancelling state."""
         self._redraw_timer.stop()
+        set_running_indicator(self.status_label, True)
         self.status_label.setText(
             f"stopping: {self._finished_count()} of "
             f"{gui_format.count_noun(self._total, 'point')} so far")
@@ -1978,6 +1980,7 @@ class SweepTab(QWidget):
         worker = self._worker
         if worker is not None and worker.token.cancelled:
             return  # draining after Cancel: the cancelling text stands
+        set_running_indicator(self.status_label, True)
         self.status_label.setText(
             f"running: {self._finished_count()} of "
             f"{gui_format.count_noun(self._total, 'point')} · "
@@ -2097,6 +2100,7 @@ class SweepTab(QWidget):
             text = (f"done: {gui_format.count_noun(self._total, 'point')} "
                     f"({simulated} simulated, "
                     f"{gui_format.count_noun(cached, 'cache hit')})")
+        set_running_indicator(self.status_label, False)
         self.status_label.setText(text)
         log_path = getattr(worker, "log_path", None)
         if log_path is not None and (worker.error is not None or aborted is not None):

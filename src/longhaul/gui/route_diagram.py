@@ -1612,7 +1612,7 @@ def _draw_driver_zoom_circuit(
 ) -> None:
     """Draw the detailed driver supply circuit: VDD, always-present series R,
     instance-side VDD/VSS buses, driver triangle, and connected decap cell."""
-    col = colors.victim
+    col = colors.driver
     r_sup = float(meta.get("supply_pin_ohms") or 0.0)
     inverting = bool(meta.get("inverting"))
     cell_name = str(meta.get("cell_name") or "")
@@ -1862,12 +1862,12 @@ def draw_schematic(
             painter.drawRoundedRect(QRectF(item.x, item.y, item.width, item.height), 6.0, 6.0)
             painter.setBrush(Qt.BrushStyle.NoBrush)
         elif item.kind in ("zoom_bracket", "driver_zoom_bracket"):
-            pen = QPen(colors.panel_border, 1.1, Qt.PenStyle.DashLine)
+            pen = QPen(colors.highlight, 1.1, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(QRectF(item.x, item.y, item.width, item.height), 3.0, 3.0)
         elif item.kind in ("zoom_connector", "driver_zoom_connector") and item.x2 is not None and item.y2 is not None:
-            pen = QPen(colors.panel_border, 0.9, Qt.PenStyle.DashLine)
+            pen = QPen(colors.highlight, 0.9, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
 
@@ -2077,8 +2077,9 @@ def draw_schematic(
 
         if item.kind == "repeater":
             inv = bool(meta.get("inverting"))
+            cell_col = colors.driver if item.role == "victim" else col
             _draw_triangle(painter, item.x, item.y, item.width, item.height,
-                           col, fill, inverting=inv, lw=lw)
+                           cell_col, fill, inverting=inv, lw=lw)
             if item.label:
                 painter.setFont(f_tiny if not in_zoom else f_small)
                 painter.setPen(colors.muted)
@@ -2099,8 +2100,9 @@ def draw_schematic(
                     )
 
         elif item.kind == "end_cell":
+            cell_col = colors.driver if item.role == "victim" else col
             _draw_triangle(painter, item.x, item.y, item.width, item.height,
-                           col, fill, inverting=bool(meta.get("inverting")), lw=lw)
+                           cell_col, fill, inverting=bool(meta.get("inverting")), lw=lw)
             if item.label:
                 f_end = f_tiny if not in_zoom else f_small
                 painter.setFont(f_end)
@@ -2226,7 +2228,7 @@ def draw_schematic(
                         item.sublabel,
                     )
             elif item.role in ("zoom_heading", "driver_zoom_heading"):
-                painter.setPen(colors.victim)
+                painter.setPen(colors.heading)
                 painter.setFont(f_zoom_head)
                 fm_zh = QFontMetrics(f_zoom_head)
                 heading_lbl = (

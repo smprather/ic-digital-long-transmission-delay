@@ -5,7 +5,7 @@ import math
 from collections.abc import Callable, Sequence
 
 from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPalette, QPen, QValidator
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QValidator
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy,
     QSlider, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul.grid import decimals, index_of, value_at
 from longhaul.config import Range
+from longhaul.gui.theme import current_theme
 
 LABEL_GAP_PX = 6
 MINOR_TICK_PX = 4
@@ -77,6 +78,13 @@ def bottom_bar(save, save_as, load, extras: Sequence[QWidget], status: QLabel) -
         bar.addWidget(widget)
     bar.addWidget(status, 1)
     return bar
+
+
+def set_running_indicator(label: QLabel, running: bool) -> None:
+    """Colour a status/activity label as the theme's running indicator."""
+    style = f"color: {current_theme().status_running};" if running else ""
+    if label.styleSheet() != style:
+        label.setStyleSheet(style)
 
 
 def labelled_row(label: str, widget: QWidget, unit: str = "",
@@ -448,15 +456,16 @@ class _Slider(QSlider):
         super().keyPressEvent(event)
 
     def paintEvent(self, event) -> None:
-        """One-colour groove and an arrow handle, in the palette's own accent.
+        """One-colour groove and an arrow handle, in the active theme's slots.
 
         The platform styles draw either a filled "volume" bar or a handle too
         dark to see against a dark window, so the slider paints both itself.
         """
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        palette = self.palette()
+        theme = current_theme()
         enabled = self.isEnabled()
+        palette = self.palette()
         groove = palette.color(QPalette.ColorRole.Mid)
         handle = palette.color(QPalette.ColorRole.Accent if enabled
                                else QPalette.ColorRole.Mid)
@@ -471,6 +480,11 @@ class _Slider(QSlider):
         painter.drawRoundedRect(QRectF(3.0, y - 2.0, self.width() - 6.0, 4.0), 2.0, 2.0)
         # The pointer faces the ticks painted immediately below this widget.
         x = self.tick_x(self.value())
+        if enabled and theme.slider_groove_active != theme.slider_groove:
+            painter.setBrush(QColor(theme.slider_groove_active))
+            width = max(0.0, x - 3.0)
+            if width > 0:
+                painter.drawRoundedRect(QRectF(3.0, y - 2.0, width, 4.0), 2.0, 2.0)
         half, base, shoulder = 7.0, y - 8.0, y + 1.0
         arrow = [QPointF(x, y + 10.0), QPointF(x + half, shoulder),
                  QPointF(x + half, base), QPointF(x - half, base),
@@ -480,7 +494,7 @@ class _Slider(QSlider):
         painter.drawPolygon(*arrow)
         if self.hasFocus():
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(handle))
+            painter.setPen(QPen(QColor(theme.focus_ring)))
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 3, 3)
         painter.end()
 
