@@ -135,6 +135,8 @@ class Scheduler(Protocol):
 
     def cancel(self, job_id: str) -> None: ...
 
+    def cancel_many(self, job_ids: Sequence[str]) -> None: ...
+
     def find(self, name: str, cancel: CancelToken | None = None) -> str | None: ...
 
 
@@ -365,6 +367,18 @@ class LsfScheduler:
         text = out.stdout + out.stderr
         if out.code != 0 and not _NOT_FOUND.search(text):
             raise SimulationFailed(f"bkill {job_id} failed: {text.strip() or out.code}")
+
+    def cancel_many(self, job_ids: Sequence[str]) -> None:
+        """Cancel several owned jobs with batched `bkill` (200 ids per call)."""
+        requested = list(dict.fromkeys(str(job_id) for job_id in job_ids))
+        for start in range(0, len(requested), 200):
+            chunk = requested[start:start + 200]
+            out = self._call(["bkill", *chunk], "cancellation",
+                             timeout_s=BKILL_TIMEOUT_S, ids=len(chunk))
+            text = out.stdout + out.stderr
+            if out.code != 0 and not _NOT_FOUND.search(text):
+                raise SimulationFailed(
+                    f"bkill {' '.join(chunk)} failed: {text.strip() or out.code}")
 
     def find(self, name: str, cancel: CancelToken | None = None) -> str | None:
         out = self._call(["bjobs", "-a", "-J", name], "lookup", cancel=cancel, ids=0)

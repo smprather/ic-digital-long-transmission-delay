@@ -92,6 +92,7 @@ class RecordingScheduler:
         self.next_id = 1
         self.submitted = []
         self.cancelled = []
+        self.cancelled_many = []
         self.status_calls = []
         self.statuses_calls = []
         self.supports_ptl = supports_ptl
@@ -117,8 +118,20 @@ class RecordingScheduler:
         with self.lock:
             self.cancelled.append(job_id)
 
+    def cancel_many(self, job_ids):
+        with self.lock:
+            ids = list(job_ids)
+            self.cancelled_many.append(ids)
+            self.cancelled.extend(ids)
+
     def supports_pending_limit(self):
         return self.supports_ptl
+
+
+class NoBatchScheduler(RecordingScheduler):
+    """A scheduler that only provides the single-job cancel call."""
+
+    cancel_many = None
 
 
 class DeadPort:
@@ -155,6 +168,22 @@ def _stop_pilot_thread(pool, thread):
         pool.close()
     finally:
         thread.join(timeout=3.0)
+
+
+def _register_requests(pool, count, prefix="req"):
+    requests = []
+    for index in range(count):
+        request_id = f"{prefix}-{index}"
+        directory = pool.requests_dir / request_id
+        directory.mkdir(parents=True, exist_ok=True)
+        request = {"version": 1, "key": request_id}
+        request_path = directory / "request.json"
+        request_path.write_text(json.dumps(request))
+        requests.append(pool.register_request(
+            request_id=request_id, key=request_id, directory=directory,
+            request_path=request_path, response_path=directory / "response.json",
+            request=request, files={}, collateral=(), queued_at=0.0))
+    return requests
 
 
 def test_tcp_pilot_runs_request_with_low_dispatch_latency_and_small_log(tmp_path):
@@ -852,6 +881,224 @@ def test_status_text_and_logs_report_pool_changes(tmp_path, caplog):
     assert any("LSF pilots: submitted" in message for message in messages)
 
 
+# --- elastic pilot pool -------------------------------------------------------
+
+
+def _fake_clock_pool(tmp_path, settings, scheduler, now):
+    return PilotPool(settings, tmp_path / "farm", scheduler=scheduler,
+                     clock=lambda: now[0], sleep=lambda _seconds: None)
+
+
+def _no_bjobs_due(pool, now=0.0):
+    pool._initial_fill_done = True
+    pool._initial_fill_at = now
+    pool._initial_bjobs_checked = True
+    pool._last_bjobs_check = now
+
+
+def test_elastic_pool_submits_only_demand_after_pilots_idle_out(tmp_path, caplog):
+    now = [0.0]
+    settings = _settings(max_jobs=8)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 8
+        assert pool._initial_fill_done
+        pool._pilots.clear()  # all eight idle out and end
+        _register_requests(pool, 3)
+        with caplog.at_level(logging.INFO, logger="longhaul.lsf"):
+            pool._fill_if_needed()
+        assert len(sched.submitted) == 11
+        new_ids = [job_id for job_id, _spec in sched.submitted[8:]]
+        assert len(new_ids) == 3
+        messages = [record.getMessage() for record in caplog.records]
+        assert "LSF pilots: submitted 3 for 3 queued simulations (3 alive)" in messages
+    finally:
+        pool.close()
+
+
+def test_elastic_pool_submits_max_jobs_in_one_burst_for_a_large_wave(tmp_path, caplog):
+    now = [0.0]
+    settings = _settings(max_jobs=12)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    pool._initial_fill_done = True
+    try:
+        _register_requests(pool, 50, "wave")
+        with caplog.at_level(logging.INFO, logger="longhaul.lsf"):
+            pool._fill_if_needed()
+        assert len(sched.submitted) == 12
+        messages = [record.getMessage() for record in caplog.records]
+        assert "LSF pilots: submitted 12 for 50 queued simulations (12 alive)" in messages
+    finally:
+        pool.close()
+
+
+def test_elastic_pool_releases_newest_pending_after_grace_in_one_call(
+        tmp_path, caplog):
+    now = [0.0]
+    settings = _settings(max_jobs=12)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    _no_bjobs_due(pool)
+    try:
+        for _ in range(10):
+            assert pool._submit_pilot()
+        _register_requests(pool, 2)
+        pool._supervisor_tick()
+        assert sched.cancelled_many == []
+        assert sched.cancelled == []
+        now[0] = 29.9
+        pool._supervisor_tick()
+        assert sched.cancelled_many == []
+        now[0] = 30.0
+        with caplog.at_level(logging.INFO, logger="longhaul.lsf"):
+            pool._supervisor_tick()
+        assert sched.cancelled_many == [["10", "9", "8", "7", "6", "5", "4", "3"]]
+        assert set(pool._pilots) == {"1", "2"}
+        assert pool._released_job_ids == {"3", "4", "5", "6", "7", "8", "9", "10"}
+        assert sched.statuses_calls == [] and sched.status_calls == []
+        messages = [record.getMessage() for record in caplog.records]
+        assert "LSF pilots: released 8 pending pilots (demand 2, 0 connected)" in messages
+        now[0] = 31.0
+        pool._supervisor_tick()
+        assert len(sched.cancelled_many) == 1
+    finally:
+        pool.close()
+
+
+def test_elastic_pool_never_releases_connected_pilots(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=12)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    _no_bjobs_due(pool)
+    try:
+        for _ in range(12):
+            assert pool._submit_pilot()
+        conn = SimpleNamespace(ready=True, closed=False)
+        pool._pilots["11"].conn = conn
+        pool._pilots["12"].conn = conn
+        _register_requests(pool, 4)
+        now[0] = 30.0
+        pool._supervisor_tick()
+        assert sched.cancelled_many == [["10", "9", "8", "7", "6", "5", "4", "3"]]
+        assert set(pool._pilots) == {"1", "2", "11", "12"}
+        assert pool._pilots["11"].conn is conn and pool._pilots["12"].conn is conn
+    finally:
+        pool.close()
+
+
+def test_initial_warm_fill_waits_for_first_request_then_releases_after_grace(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=4)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 4
+        pool._initial_bjobs_checked = True
+        pool._last_bjobs_check = 0.0
+        now[0] = 100.0
+        pool._supervisor_tick()
+        assert sched.cancelled_many == []
+        _register_requests(pool, 1, "first")
+        pool.finish_request("first-0")
+        assert pool._demand_locked() == 0
+        now[0] = 129.9
+        pool._supervisor_tick()
+        assert sched.cancelled_many == []
+        now[0] = 130.0
+        pool._supervisor_tick()
+        assert sched.cancelled_many == [["4", "3", "2", "1"]]
+        assert pool._pilots == {}
+        assert sched.statuses_calls == [] and sched.status_calls == []
+    finally:
+        pool.close()
+
+
+def test_released_pilot_connecting_late_is_told_stop_and_gets_no_work(
+        tmp_path, monkeypatch, caplog):
+    now = [0.0]
+    monkeypatch.setenv("LSB_JOBID", "42")
+    settings = _settings(max_jobs=2)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    pilot_thread = None
+    try:
+        pool._start_server()
+        assert pool._endpoint is not None
+        pool._initial_fill_done = True
+        pool._pilots["42"] = pilot_module_pilot("longhaul-pilot-late", "42")
+        pool._first_request_seen = True
+        pool._release_since = 0.0
+        now[0] = 30.0
+        pool._maybe_release_pending()
+        assert sched.cancelled_many == [["42"]]
+        assert pool._pilots == {}
+        _register_requests(pool, 1, "queued")
+        with caplog.at_level(logging.INFO, logger="longhaul.lsf"):
+            pilot_thread = _start_pilot(pool, "late-pilot")
+            pilot_thread.join(timeout=3.0)
+        assert not pilot_thread.is_alive()
+        assert not pool._connections
+        assert "42" not in pool._pilots
+        assert (pool.queue_dir / "queued-0.json").is_file()
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("released pilot job 42 connected after release; sent stop" in message
+                   for message in messages)
+    finally:
+        if pilot_thread is not None and pilot_thread.is_alive():
+            pilot_thread.join(timeout=1.0)
+        pool.close()
+
+
+def test_file_fallback_requests_count_toward_demand(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=4)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    pool._initial_fill_done = True
+    try:
+        _register_requests(pool, 1, "file")
+        assert pool._demand_locked() == 1
+        claimed_dir = pool.claimed_dir / "file-pilot"
+        claimed_dir.mkdir(parents=True)
+        os.replace(pool.queue_dir / "file-0.json", claimed_dir / "file-0.json")
+        assert pool._demand_locked() == 1
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 1
+        pool.cancel_request("file-0")
+        assert pool._demand_locked() == 0
+        external = pool.queue_dir / "external.json"
+        external.write_text("{}")
+        assert pool._demand_locked() == 1
+        pool.cancel_request("external")
+        assert pool._demand_locked() == 0
+    finally:
+        pool.close()
+
+
+def test_release_falls_back_to_individual_cancel_without_cancel_many(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=2)
+    sched = NoBatchScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    _no_bjobs_due(pool)
+    try:
+        assert pool._submit_pilot() and pool._submit_pilot()
+        pool._first_request_seen = True
+        pool._release_since = 0.0
+        now[0] = 30.0
+        pool._maybe_release_pending()
+        assert sched.cancelled_many == []
+        assert sched.cancelled == ["2", "1"]
+        assert pool._pilots == {}
+    finally:
+        pool.close()
+
+
 # --- lsf-emulator integration -------------------------------------------------
 
 
@@ -973,6 +1220,66 @@ def test_pilots_fall_back_to_files_through_the_real_emulator(tmp_path, monkeypat
     finally:
         pool.close()
         blocker.close()
+    try:
+        _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_emulator_elastic_pool_submits_two_pilots_after_idling_out(
+        tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch)
+    sched = LsfScheduler()
+    settings = _settings(max_jobs=8, timeout_s=30.0, poll_interval_s=0.1,
+                         pilot_idle_min=0.02)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    threads = []
+    try:
+        try:
+            pool.start()
+            _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
+        except Exception as error:  # noqa: BLE001 - skip when daemon unavailable
+            pytest.skip(f"emulator daemon unavailable: {error}")
+        # The eight warm-fill pilots exit after pilot_idle_min (four at a
+        # time on the emulator's four-CPU host); none are resubmitted.
+        _wait_until(lambda: not pool._pilots and pool.stats().running == 0,
+                    timeout=40.0)
+        def submissions():
+            return sum(1 for call in sched.calls if call.command == "bsub")
+
+        before = submissions()
+        assert before == 8
+        ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
+                           poll_s=0.01)
+        box = {}
+
+        def run(index: int) -> None:
+            work = tmp_path / f"work-{index}"
+            work.mkdir()
+            job = _job(f"emulator-elastic-{index}", text=_quick_deck(),
+                       names=("delay",), backend="ngspice", simulator="")
+            try:
+                box[index] = ex.run_probe(job, work)
+            except BaseException as error:  # noqa: BLE001 - read back below
+                box[index] = error
+
+        # A solve needing two simulations: two concurrent probe requests.
+        for index in range(2):
+            thread = threading.Thread(target=run, args=(index,), daemon=True)
+            threads.append(thread)
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30.0)
+            assert not thread.is_alive()
+        assert all(index in box for index in range(2))
+        assert all(not isinstance(box[index], BaseException)
+                   for index in range(2)), box
+        assert submissions() == before + 2
+    finally:
+        pool.close()
+        for thread in threads:
+            thread.join(timeout=1.0)
     try:
         _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
     finally:

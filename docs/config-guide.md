@@ -279,7 +279,7 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.lsf` | No | `table` | `None` | If present, **validated even when `enabled = false`** | — |
 | `execution.lsf.enabled` | if table | `bool` | — | Enables LSF farm dispatch for Solve, Sweep, Optimize and calibrate | — |
 | `execution.lsf.queue` | if table | `str` | non-empty | `-q` LSF queue | — |
-| `execution.lsf.max_jobs` | if table | `int` | `>= 1` | Farm job slots: pilot jobs (or pending+running jobs when pilots are off) | — |
+| `execution.lsf.max_jobs` | if table | `int` | `>= 1` | Farm job slots: maximum pilot jobs (the pool sizes to demand up to this after the initial warm fill) or pending+running jobs when pilots are off | — |
 | `execution.lsf.memory_mb` | if table | `int` | `>= 1` | `-R rusage[mem=...]` reservation (MB) | — |
 | `execution.lsf.timeout_s` | if table | `float` | finite `> 0` | Per-job timeout including queue wait. Rounded up to whole minutes for `-W`. | — |
 | `execution.lsf.project` | No | `str` | `None` | Optional `-P` LSF project | — |
@@ -290,7 +290,7 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.lsf.env` | No | `list[str]` | `[]` | Env **var names** only (`[A-Za-z_][A-Za-z0-9_]*`), never values | — |
 | `execution.lsf.select` | No | `str` | `None` | Bare LSF select expr (`"type==X86_64"`, **no** `select[...]`) | — |
 | `execution.lsf.stage_inputs` | No | `bool` | `true` | One-job path (`pilot_idle_min = 0`): `true` stages inputs under `farm/`; `false` reads in place. Pilots always send run-root files over TCP (external collateral stays in place) | — |
-| `execution.lsf.pilot_idle_min` | No | `float` | `10.0` (`>= 0`) | Minutes a pilot job waits for its next simulation; `0` disables pilots (one job per simulation, the pre-pilot path) | — |
+| `execution.lsf.pilot_idle_min` | No | `float` | `10.0` (`>= 0`) | Minutes a connected pilot waits for its next simulation before exiting; `0` disables pilots (one job per simulation, the pre-pilot path). Pending excess is released after 30 s unneeded | — |
 | `execution.lsf.pilot_host` | No | `str` | `socket.getfqdn()` | Host name/address the pilot TCP server binds and pilots connect to; non-empty | — |
 | `execution.lsf.pilot_port` | No | `int` | `0` (`0..65535`) | Pilot TCP port; `0` lets the OS choose one (written to `<pool>/endpoint.json`), a fixed port helps firewalls | — |
 | `execution.lsf.pilot_pending_limit_min` | No | `float` | `0.0` (`>= 0`) | `bsub -ptl` pending time limit for pilots in minutes; `0` = off. Applied only when this LSF supports `-ptl` (doctor reports support) | — |
@@ -310,9 +310,15 @@ their slots across points in flight (`batch = max(1, slots // points in
 flight)`), so concurrent simulations never exceed the local or farm cap or the
 GUI's shared compute budget.
 
-With `pilot_idle_min > 0` (the default) the farm keeps up to `max_jobs` pilot
-jobs alive, one per slot, submitted in the background when a GUI session loads
-the config or a CLI `solve`/`sweep`/`optimize` starts. The session starts a
+With `pilot_idle_min > 0` (the default) the farm warm-fills up to `max_jobs`
+pilot jobs in one burst, one per slot, submitted in the background when a GUI
+session loads the config or a CLI `solve`/`sweep`/`optimize` starts. After
+that the pool sizes to demand: target = `min(max_jobs, queued + running
+requests)` (TCP and file-fallback both; a cancelled request leaves demand at
+once), submitting missing pilots in one burst while alive pilots (connected
+plus submitted-not-connected) are below target. The initial warm-fill pending
+pilots are exempt from release until the first request arrives. The session
+starts a
 small TCP server on `pilot_host:pilot_port` (port 0 lets the OS choose), writes
 `<pool>/endpoint.json` `{host, port, nonce}` and `<pool>/secret` (32 random
 bytes, mode `0600`) before submitting pilots, and authenticates each pilot with
@@ -353,10 +359,17 @@ the reason.
 A pilot's scheduler wall limit is `max(timeout_s, 12 h)` (the `12 h` lifetime
 cap is a fixed constant, long enough to outlive the idle window and any
 configured job timeout). It exits after `pilot_idle_min` with no work, on a
-`stop` message/file, or when the session dies; the pool resubmits to keep
-`max_jobs` pilots while there is queued work, and a pilot that exited idle is
-only replaced when work arrives. Cancelling a queued request removes it from
-the queue; cancel reaches a running pilot as a message (or
+`stop` message/file, or when the session dies. Connected idle pilots are left
+alone; when pending (submitted-not-connected) pilots exceed
+`max(0, target - connected)` for 30 s, the newest-submitted excess is released
+with one batched `bkill` (`cancel_many`, 200 ids per call; a scheduler without
+it gets one `cancel` per id), recorded as ended (reason `released`) and never
+re-counted; a released pilot that still connects is sent `stop` and exits.
+Each burst and release logs one INFO line:
+`LSF pilots: submitted N for D queued simulations (A alive)` and
+`LSF pilots: released N pending pilots (demand D, C connected)`.
+Cancelling a queued request removes it from the queue; cancel reaches a
+running pilot as a message (or
 `<pool>/cancel/<request id>` in file mode) so it kills its own simulator
 process group and answers cancelled. Closing the GUI session or exiting the
 CLI sends `stop` and `bkill`s every pilot still pending or running.

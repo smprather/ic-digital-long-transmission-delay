@@ -204,6 +204,23 @@ def test_cancel_calls_bkill():
     assert runner.calls == [["bkill", "123"]]
 
 
+def test_cancel_many_batches_one_bkill_call():
+    runner = Runner(ToolOutput(0, "", "", 0.1))
+    LsfScheduler(runner).cancel_many(["1", "2", "3"])
+    assert runner.calls == [["bkill", "1", "2", "3"]]
+    assert runner.kwargs[0]["timeout_s"] == 15.0
+    assert "cancel" not in runner.kwargs[0]
+
+
+def test_cancel_many_chunks_more_than_200_ids():
+    ids = [str(i) for i in range(1, 202)]
+    runner = Runner(ToolOutput(0, "", "", 0.1), ToolOutput(0, "", "", 0.1))
+    LsfScheduler(runner).cancel_many(ids)
+    assert len(runner.calls) == 2
+    assert runner.calls[0] == ["bkill", *ids[:200]]
+    assert runner.calls[1] == ["bkill", "201"]
+
+
 def test_find_by_name():
     runner = Runner(ToolOutput(
         0, "JOBID USER STAT QUEUE FROM_HOST EXEC_HOST JOB_NAME SUBMIT_TIME\n"

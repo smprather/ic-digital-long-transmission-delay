@@ -115,7 +115,13 @@ hint printed under a bad config names the exact `check` command.
 repo is the full schema. Always validate with `--root /tmp/<scratch>`.
 With `[execution.lsf]` enabled, Solve/Sweep/Optimize share a pilot pool under
 `<run>/farm/pool` (`execution.lsf.pilot_idle_min` minutes idle exit; `0`
-uses one LSF job per simulation). Pilots use an authenticated TCP
+uses one LSF job per simulation). The pool warm-fills `max_jobs` pilots in one
+burst, then sizes to `min(max_jobs, queued + running requests)`, submitting
+missing pilots in bursts and releasing excess pending pilots (newest first,
+one batched `bkill`) after 30 s unneeded; connected idle pilots exit after
+`pilot_idle_min`. Logs show `LSF pilots: submitted N for D queued simulations
+(A alive)` and `LSF pilots: released N pending pilots (demand D, C connected)`.
+Pilots use an authenticated TCP
 endpoint (`pilot_host`, `pilot_port`, `<pool>/endpoint.json`,
 `<pool>/secret`): the deck and run-root files travel in the work message
 (PDK collateral outside the run root must be readable at the same path

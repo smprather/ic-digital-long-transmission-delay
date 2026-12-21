@@ -81,6 +81,7 @@ from longhaul.pilot_protocol import (
 __all__ = [
     "PILOT_HEARTBEAT_S",
     "PILOT_LIFETIME_CAP_S",
+    "PILOT_RELEASE_GRACE_S",
     "PILOT_STALE_S",
     "SESSION_HEARTBEAT_STALE_S",
     "PilotExecutor",
@@ -90,6 +91,8 @@ __all__ = [
 
 # How often the session's daemon thread increments <pool>/session.heartbeat.
 SESSION_HEARTBEAT_WRITE_S = 1.0
+# How long excess pending pilots must stay unneeded before being cancelled.
+PILOT_RELEASE_GRACE_S = 30.0
 # How long a cancel waits for the pilot to kill its simulator and answer.
 CANCEL_RESPONSE_WAIT_S = 3.0
 # How long a timed-out request waits for the pilot to notice its cancel.
@@ -152,6 +155,7 @@ class _Pilot:
     conn: _Connection | None = None
     fallback: bool = False
     fallback_pilot: str | None = None
+    submit_order: int = 0
 
 
 @dataclass
@@ -248,6 +252,7 @@ class PilotPool:
         self._pool_id = (study_id or uuid.uuid4().hex)[:8]
         self._name_counter = itertools.count(1)
         self._seq_counter = itertools.count(1)
+        self._submit_counter = itertools.count(1)
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
         self._pilots: dict[str, _Pilot] = {}
@@ -267,6 +272,9 @@ class PilotPool:
         self._session_heartbeat_counter = 0
         self._initial_fill_done = False
         self._initial_fill_at: float | None = None
+        self._first_request_seen = False
+        self._release_since: float | None = None
+        self._released_job_ids: set[str] = set()
         self._initial_bjobs_checked = False
         self._last_bjobs_check: float | None = None
         self._started_at: float | None = None
@@ -536,6 +544,9 @@ class PilotPool:
                 doc["seq"] = next(self._seq_counter)
         path = self.queue_dir / f"{request_id}.json"
         _write_json(path, doc)
+        with self._lock:
+            self._first_request_seen = True
+            self._update_release_timer_locked()
         self.notify_work()
         return path
 
@@ -562,9 +573,92 @@ class PilotPool:
         except OSError:
             return 0
 
+    def _disk_request_ids_locked(self) -> set[str]:
+        ids: set[str] = set()
+        try:
+            for name in os.listdir(self.queue_dir):
+                if name.endswith(".json"):
+                    ids.add(name[:-5])
+        except OSError:
+            pass
+        try:
+            for name in os.listdir(self.claimed_dir):
+                pilot_dir = self.claimed_dir / name
+                if not pilot_dir.is_dir():
+                    continue
+                try:
+                    for item in os.listdir(pilot_dir):
+                        if item.endswith(".json"):
+                            ids.add(item[:-5])
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return ids
+
+    def _demand_locked(self) -> int:
+        active = {
+            request_id for request_id, req in self._requests.items()
+            if not req.cancelled and not req.done.is_set()
+            and req.result is None and req.error is None
+        }
+        inactive = set(self._requests) - active
+        ids = active | self._disk_request_ids_locked()
+        try:
+            for name in os.listdir(self.cancel_dir):
+                ids.discard(name)
+        except OSError:
+            pass
+        ids.difference_update(inactive)
+        return len(ids)
+
+    def _pending_pilots_locked(self) -> list[_Pilot]:
+        return [pilot for pilot in self._pilots.values()
+                if pilot.conn is None and not pilot.fallback]
+
+    @staticmethod
+    def _conn_ready(conn) -> bool:
+        if conn is None or getattr(conn, "closed", False):
+            return False
+        return bool(getattr(conn, "ready", True))
+
+    def _connected_count_locked(self) -> int:
+        matched = sum(1 for pilot in self._pilots.values()
+                      if self._conn_ready(pilot.conn))
+        fallback = sum(1 for pilot in self._pilots.values() if pilot.fallback)
+        unmatched = sum(1 for conn in self._connections
+                        if self._conn_ready(conn) and conn.record is None)
+        return matched + fallback + unmatched
+
+    def _alive_count_locked(self) -> int:
+        unmatched = sum(1 for conn in self._connections
+                        if self._conn_ready(conn) and conn.record is None)
+        return len(self._pilots) + unmatched
+
+    def _update_release_timer_locked(self, now: float | None = None) -> None:
+        if now is None:
+            now = self._clock()
+        demand = self._demand_locked()
+        if demand > 0:
+            self._first_request_seen = True
+        if not self._first_request_seen:
+            self._release_since = None
+            return
+        target = min(self.settings.max_jobs, demand)
+        allowed_pending = max(0, target - self._connected_count_locked())
+        pending = len(self._pending_pilots_locked())
+        if pending > allowed_pending:
+            if self._release_since is None:
+                self._release_since = now
+        else:
+            self._release_since = None
+
+    def _refresh_release_timer_locked(self) -> None:
+        if not self._closed:
+            self._update_release_timer_locked()
+
     def _has_work_locked(self) -> bool:
-        return (bool(self._pending) or bool(self._requests)
-                or self._count_queue() > 0 or self._count_claimed() > 0)
+        return self._demand_locked() > 0
 
     def register_request(self, *, request_id: str, key: str, directory: Path,
                          request_path: Path, response_path: Path, request: dict,
@@ -587,6 +681,7 @@ class PilotPool:
                 pointer=pointer)
             self._requests[request_id] = req
             self._pending.append(req)
+            self._first_request_seen = True
             if collateral:
                 self._collateral.update(collateral)
             try:
@@ -595,6 +690,7 @@ class PilotPool:
             except OSError as error:
                 logger("lsf").warning(
                     "could not write LSF pilot queue entry %s: %s", request_id, error)
+            self._update_release_timer_locked()
             self._cv.notify_all()
         self._dispatch_pending()
         return req
@@ -613,6 +709,11 @@ class PilotPool:
                     self._pending.remove(req)
                 except ValueError:
                     pass
+                try:
+                    req.queue_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._refresh_release_timer_locked()
             self._cv.notify_all()
 
     def cancel_request(self, request_id: str) -> str:
@@ -639,12 +740,18 @@ class PilotPool:
                 queue_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            with self._lock:
+                self._refresh_release_timer_locked()
             return "removed from queue"
         if (conn is not None and not conn.closed and not conn.closing.is_set()
                 and conn.enqueue("cancel", {"request_id": request_id})):
+            with self._lock:
+                self._refresh_release_timer_locked()
             return "cancel requested"
         try:
             queue_path.unlink()
+            with self._lock:
+                self._refresh_release_timer_locked()
             return "removed from queue"
         except FileNotFoundError:
             pass
@@ -657,6 +764,8 @@ class PilotPool:
             logger("lsf").warning(
                 "could not write cancel file for LSF request %s: %s",
                 request_id, error)
+        with self._lock:
+            self._refresh_release_timer_locked()
         return "cancel requested"
 
     def stats(self) -> PilotStats:
@@ -783,6 +892,21 @@ class PilotPool:
                 and not isinstance(raw_cpus, bool) else 0)
         raw_pid = data.get("pid")
         pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else 0
+        with self._lock:
+            released = bool(job_id and job_id in self._released_job_ids)
+        if released:
+            try:
+                channel.send_message("stop", {})
+            except (OSError, ProtocolError):
+                pass
+            try:
+                channel.close()
+            except OSError:
+                pass
+            logger("lsf").info(
+                "LSF pilots: released pilot job %s connected after release; sent stop",
+                job_id)
+            return
         conn = _Connection(self, channel, address)
         conn.pilot_id = pilot_id
         conn.job_id = job_id
@@ -864,6 +988,7 @@ class PilotPool:
                 "LSF pilots: pilot %s connected from %s (%d cpus, job %s)",
                 conn.pilot_id, conn.host or conn.address, conn.cpus,
                 conn.job_id or "?")
+            self._update_release_timer_locked()
             self._cv.notify_all()
 
     def _connection_writer(self, conn: _Connection) -> None:
@@ -916,6 +1041,7 @@ class PilotPool:
                     req.queue_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            self._refresh_release_timer_locked()
             self._cv.notify_all()
 
     def _on_collateral(self, conn: _Connection, data: dict) -> None:
@@ -1012,6 +1138,7 @@ class PilotPool:
                     requeue.queue_written = True
                 except OSError:
                     pass
+            self._refresh_release_timer_locked()
             self._cv.notify_all()
         conn.closing.set()
         conn.out_queue.put(None)
@@ -1066,6 +1193,7 @@ class PilotPool:
     def _supervisor_tick(self) -> None:
         self._scan_fallbacks()
         self._fill_if_needed()
+        self._maybe_release_pending()
         self._poll_unconnected_pilots()
 
     def _dispatch_pending(self) -> None:
@@ -1119,28 +1247,93 @@ class PilotPool:
                 self._connection_closed(conn, "connection was closed")
 
     def _fill_if_needed(self) -> None:
+        submitted = 0
         while True:
             with self._lock:
                 if self._closed:
                     return
-                active = len(self._pilots)
+                now = self._clock()
+                demand = self._demand_locked()
+                if demand > 0:
+                    self._first_request_seen = True
                 max_jobs = self.settings.max_jobs
+                alive = self._alive_count_locked()
                 if not self._initial_fill_done:
-                    wanted = active < max_jobs
-                    if not wanted:
-                        self._initial_fill_done = True
-                        if self._initial_fill_at is None:
-                            self._initial_fill_at = self._clock()
+                    target = max_jobs
+                    wanted = alive < max_jobs
                 else:
-                    wanted = self._has_work_locked() and active < max_jobs
+                    target = min(max_jobs, demand)
+                    wanted = alive < target
                 if not wanted:
-                    if not self._initial_fill_done and active >= max_jobs:
+                    if not self._initial_fill_done and alive >= max_jobs:
                         self._initial_fill_done = True
                         if self._initial_fill_at is None:
-                            self._initial_fill_at = self._clock()
-                    return
+                            self._initial_fill_at = now
+                    self._update_release_timer_locked(now)
+                    break
             if not self._submit_pilot():
+                break
+            submitted += 1
+        if submitted:
+            with self._lock:
+                demand = self._demand_locked()
+                alive = self._alive_count_locked()
+                self._update_release_timer_locked(self._clock())
+            logger("lsf").info(
+                "LSF pilots: submitted %d for %d queued simulations (%d alive)",
+                submitted, demand, alive)
+
+    def _maybe_release_pending(self) -> None:
+        now = self._clock()
+        released: list[_Pilot] = []
+        demand = 0
+        connected = 0
+        with self._lock:
+            if self._closed:
                 return
+            demand = self._demand_locked()
+            self._update_release_timer_locked(now)
+            if (self._release_since is None
+                    or now - self._release_since < PILOT_RELEASE_GRACE_S):
+                return
+            target = min(self.settings.max_jobs, demand)
+            connected = self._connected_count_locked()
+            pending = sorted(
+                ((index, pilot) for index, pilot in enumerate(self._pilots.values())
+                 if pilot.conn is None and not pilot.fallback),
+                key=lambda item: (item[1].submitted_at,
+                                  item[1].submit_order, item[0]),
+                reverse=True)
+            excess = len(pending) - max(0, target - connected)
+            if excess <= 0:
+                self._release_since = None
+                return
+            released = [pilot for _index, pilot in pending[:excess]]
+            for pilot in released:
+                self._pilots.pop(pilot.job_id, None)
+                if pilot.job_id:
+                    self._released_job_ids.add(pilot.job_id)
+                logger("lsf").debug(
+                    "LSF pilots: pilot %s (job %s) ended (released)",
+                    pilot.name, pilot.job_id)
+            self._release_since = None
+        if not released:
+            return
+        ids = [pilot.job_id for pilot in released]
+        try:
+            cancel_many = getattr(self.scheduler, "cancel_many", None)
+            if callable(cancel_many):
+                cancel_many(ids)
+            else:
+                for job_id in ids:
+                    self.scheduler.cancel(job_id)
+        except Exception as error:  # noqa: BLE001 - release is best effort
+            logger("lsf").warning(
+                "could not release %d pending LSF pilot(s): %s",
+                len(released), error)
+        logger("lsf").info(
+            "LSF pilots: released %d pending pilots (demand %d, %d connected)",
+            len(released), demand, connected)
 
     def _supports_pending_limit(self) -> bool:
         if not self._pending_limit_checked:
@@ -1193,8 +1386,10 @@ class PilotPool:
                 return False
             self._pilots[job_id] = _Pilot(
                 name=name, job_id=job_id, status=PENDING,
-                submitted_at=self._clock())
-            logger("lsf").info("LSF pilots: submitted %s as job %s", name, job_id)
+                submitted_at=self._clock(),
+                submit_order=next(self._submit_counter))
+            logger("lsf").debug(
+                "LSF pilots: submitted %s as job %s", name, job_id)
             self._cv.notify_all()
         return True
 
@@ -1240,6 +1435,7 @@ class PilotPool:
                         pilot.name, pilot.job_id, status)
                 else:
                     pilot.status = status
+            self._refresh_release_timer_locked()
             self._cv.notify_all()
 
     # -- file-fallback status --------------------------------------------------
@@ -1296,6 +1492,7 @@ class PilotPool:
                             "LSF pilots: pilot %s (job %s) ended (file mode)",
                             record.name, record.job_id)
             self._fallbacks = markers
+            self._refresh_release_timer_locked()
             self._cv.notify_all()
 
 

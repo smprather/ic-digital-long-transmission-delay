@@ -2577,11 +2577,12 @@ The Solve tab pauses while an optimization runs and comes back when it ends.
 Solve, Sweep, Optimize and calibrate can run their simulations on an LSF farm.
 It is opt-in and off by default: without an `[execution.lsf]` table (or with
 `enabled = false`) every operation stays local. When enabled, the default is a
-pool of long-lived pilot jobs: one per `max_jobs` slot, holding the slot
-between simulations so a solve or a wave does not pay LSF scheduling and
-dispatch latency for every simulation. `pilot_idle_min` (default `10` minutes,
-`0` disables pilots) is how long a pilot waits for its next request before
-exiting; `0` restores the one-job-per-simulation path byte for byte. A single
+pool of long-lived pilot jobs (warm-filled to `max_jobs` at start, then sized
+to demand up to that cap), holding the slot between simulations so a solve or
+a wave does not pay LSF scheduling and dispatch latency for every simulation.
+`pilot_idle_min` (default `10` minutes, `0` disables pilots) is how long a
+connected pilot waits for its next request before exiting; `0` restores the
+one-job-per-simulation path byte for byte. A single
 solve gets all the configured slots (`max_jobs` on the farm or
 `execution.local_max_jobs`/one per worker locally); a study solve receives
 its share of the same slots. Run `longhaul doctor --config X`
@@ -2625,10 +2626,17 @@ timeout_s = 900                  # per simulation, queue wait included
 Memory values are sent with an explicit `M` suffix, so the cluster's
 `LSF_UNIT_FOR_LIMITS` setting never has to be copied into this file.
 
-With the default `pilot_idle_min > 0`, `[execution.lsf]` keeps up to
-`max_jobs` pilot jobs alive, one per slot, submitted in the background as soon
-as a GUI session loads the config or a CLI `solve`/`sweep`/`optimize` starts,
-so they can land while Liberty and wire setup run. The session runs an
+With the default `pilot_idle_min > 0`, `[execution.lsf]` warm-fills up to
+`max_jobs` pilot jobs in one burst, one per slot, submitted in the background
+as soon as a GUI session loads the config or a CLI
+`solve`/`sweep`/`optimize` starts, so they can land while Liberty and wire
+setup run. After that the pool sizes itself to demand: demand is the requests
+queued or running in the pool (TCP and file-fallback alike; cancelling a
+request removes it from demand at once), and the target is
+`min(max_jobs, demand)`. Missing pilots are submitted in one burst while alive
+pilots (connected plus submitted-not-connected) are below target. The initial
+warm-fill pending pilots are exempt from release until the first request
+arrives. The session runs an
 authenticated TCP server on `pilot_host:pilot_port` (port `0` lets the OS pick;
 a fixed port helps firewalls): it writes `<pool>/endpoint.json`
 `{host, port, nonce}` and `<pool>/secret` (32 random bytes, mode `0600`), and
@@ -2667,9 +2675,18 @@ of the reader's own monotonic clock, never a file time or cross-host wall clock
 comparison. The session serves TCP and file-mode pilots at once and logs one
 WARNING per pilot that fell back, with the reason. A pilot's scheduler wall
 limit is `max(timeout_s, 12 h)`; it exits after `pilot_idle_min` with no work,
-on `stop`, or when the session dies. The pool resubmits to keep `max_jobs`
-pilots while there is queued work; a pilot that exited idle is only replaced
-when work arrives. Cancelling a queued request removes it from the queue;
+on `stop`, or when the session dies. The pool submits to its demand target in
+one burst; connected idle pilots are left alone until they exit after
+`pilot_idle_min`. When pending (submitted-not-connected) pilots exceed
+`max(0, target - connected)` for 30 s (`PILOT_RELEASE_GRACE_S`, fixed), the
+newest-submitted excess is released: cancelled with one batched `bkill`
+(`cancel_many`, 200 ids per call; a scheduler without it gets one `cancel` per
+id), recorded as ended (reason `released`) and never re-counted; a released
+pilot that still connects is sent `stop` and exits. Each burst and release
+logs one INFO line, e.g.
+`LSF pilots: submitted 12 for 15 queued simulations (38 alive)` and
+`LSF pilots: released 9 pending pilots (demand 3, 3 connected)`.
+Cancelling a queued request removes it from the queue;
 cancel reaches a running pilot as a message (or `<pool>/cancel/<request id>` in
 file mode), and the pilot kills its own simulator process group and answers
 cancelled. Closing a GUI session or exiting a CLI command sends `stop` and

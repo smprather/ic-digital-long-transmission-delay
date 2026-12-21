@@ -272,7 +272,10 @@ Levels, most useful first:
            e.g. `seed`, `exhaustive`, `batch`, `restart`, and `wave N (async)`
            for each Q finished async-batch points),
            `cache-from '...': ...` summary,
-           `LSF pilots ... running · ... pending` pool changes
+           `LSF pilots ... running · ... pending` pool changes,
+           `LSF pilots: submitted <n> for <demand> queued simulations
+           (<alive> alive)` bursts and `LSF pilots: released <n> pending
+           pilots (demand <d>, <c> connected)` releases
   DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run
            details; every scheduler call (command + count of ids)
   VERBOSE  per deck: simulator start/finish pairs, tool --version
@@ -400,7 +403,12 @@ Traps that cost agents the most time:
     cache keys or the technology revision.
   * [execution.lsf] enables farm execution for Solve, Sweep, Optimize and
     calibrate. pilot_idle_min (default 10 minutes, 0 = one job per
-    simulation) keeps max_jobs long-lived pilot jobs in `<run>/farm/pool`.
+    simulation) keeps long-lived pilot jobs in `<run>/farm/pool`: the start
+    warm-fills max_jobs in one burst, then the pool sizes to
+    min(max_jobs, queued + running requests), submitting missing pilots in one
+    burst and releasing excess pending pilots (newest first, one batched
+    bkill) after 30 s unneeded; connected idle pilots exit after
+    pilot_idle_min.
     Pilots connect over an authenticated TCP endpoint
     (pilot_host default socket.getfqdn(), pilot_port default 0 =
     OS-chosen; secret in `<pool>/secret`, endpoint in
