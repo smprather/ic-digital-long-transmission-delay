@@ -1,12 +1,14 @@
 """LSF pilot worker: authenticated TCP messages, file-queue fallback.
 
 A pilot is one scheduler job with one slot.  It first tries to connect to the
-session's TCP endpoint (``<pool>/endpoint.json`` + ``<pool>/secret``) and
-authenticate with the challenge-response handshake.  Once connected the
-session pushes work messages carrying the request and every run-root file its
-decks reference; the pilot stages them under its local ``$TMPDIR``, rewrites
-the include paths, runs the request and replies with the measures and the
-small simulator log (full artifacts only for failures).
+session's TCP endpoint, from `--tcp HOST:PORT --nonce N` plus
+`LONGHAUL_PILOT_SECRET` in its environment (the inline scheduler submission),
+or from ``<pool>/endpoint.json`` + ``<pool>/secret`` (the file fallback path,
+which needs a shared pool directory).  Once connected the session pushes work
+messages carrying the request and every run-root file its decks reference;
+the pilot stages them under its local ``$TMPDIR``, rewrites the include paths,
+runs the request and replies with the measures and the small simulator log
+(full artifacts only for failures).
 
 If the endpoint cannot be reached or authenticated within 30 s (3 tries) the
 pilot uses the shared file queue instead.  File heartbeats are monotonic
@@ -57,6 +59,7 @@ __all__ = [
     "HEARTBEAT_TIMEOUT_S",
     "PILOT_HEARTBEAT_S",
     "PILOT_LIFETIME_CAP_S",
+    "PILOT_SECRET_ENV",
     "PILOT_STALE_S",
     "SESSION_HEARTBEAT_STALE_S",
     "CounterWatch",
@@ -77,6 +80,8 @@ SMALL_LOG_CAP_BYTES = 1 * 1024 * 1024
 ENDPOINT_NAME = "endpoint.json"
 SECRET_NAME = "secret"
 FALLBACK_DIR = "fallback"
+# Inline pilot submissions carry the secret only in bsub's environment.
+PILOT_SECRET_ENV = "LONGHAUL_PILOT_SECRET"
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -165,7 +170,17 @@ def _pilot_id() -> str:
     return f"{host}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
-def _read_idle_min(pool_dir: Path) -> float:
+def _read_idle_min(pool_dir: Path | None, explicit: float | None = None) -> float:
+    if explicit is not None:
+        try:
+            value = float(explicit)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if value >= 0.0 and value != float("inf"):
+            return value
+        return 10.0
+    if pool_dir is None:
+        return 10.0
     path = pool_dir / "config.json"
     try:
         doc = json.loads(path.read_text())
@@ -437,7 +452,59 @@ def _handle_work(data: dict, blobs: dict[str, bytes], *, backends=None,
         shutil.rmtree(base, ignore_errors=True)
 
 
-def _read_endpoint(pool_dir: Path) -> tuple[dict | None, str]:
+def _parse_tcp(text: str) -> tuple[str, int] | None:
+    host, separator, port_text = text.rpartition(":")
+    if not separator:
+        return None
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    if not host or not 0 < port < 65536:
+        return None
+    return host, port
+
+
+def _read_secret(value: str | bytes | None) -> tuple[bytes | None, str]:
+    """The pilot secret from an explicit value or LONGHAUL_PILOT_SECRET (hex)."""
+    if isinstance(value, bytes):
+        secret = value
+    else:
+        text = value if value is not None else os.environ.get(PILOT_SECRET_ENV)
+        if not text:
+            return None, f"{PILOT_SECRET_ENV} missing"
+        try:
+            secret = bytes.fromhex(text.strip())
+        except ValueError:
+            return None, f"{PILOT_SECRET_ENV} is not hex"
+    if not secret:
+        return None, f"{PILOT_SECRET_ENV} is empty"
+    return secret, ""
+
+
+def _read_endpoint(pool_dir: Path | None, *, tcp: str | None = None,
+                   nonce: str | None = None,
+                   secret: str | bytes | None = None
+                   ) -> tuple[dict | None, str]:
+    """The endpoint from argv/env, else <pool>/endpoint.json + <pool>/secret."""
+    if tcp is not None or nonce is not None:
+        if not tcp:
+            return None, "--tcp missing"
+        if not nonce:
+            return None, "--nonce missing"
+        address = _parse_tcp(tcp)
+        if address is None:
+            return None, f"malformed --tcp {tcp!r}"
+        secret_bytes, reason = _read_secret(secret)
+        if secret_bytes is None:
+            return None, reason
+        return {"host": address[0], "port": address[1], "nonce": nonce,
+                "secret": secret_bytes}, ""
+    if pool_dir is None:
+        return None, "no pool directory"
     endpoint_path = pool_dir / ENDPOINT_NAME
     try:
         doc = json.loads(endpoint_path.read_text())
@@ -513,9 +580,10 @@ def _path_readable(path: str) -> bool:
         return False
 
 
-def _run_network_session(channel: Channel, pool_dir: Path, pilot_id: str, *,
+def _run_network_session(channel: Channel, pool_dir: Path | None, pilot_id: str, *,
                          backends=None, clock=None,
-                         temp_dir: str | Path | None = None) -> int:
+                         temp_dir: str | Path | None = None,
+                         idle_min: float | None = None) -> int:
     """Serve work messages on an authenticated connection until stopped/idle."""
     if clock is None:
         clock = time.monotonic
@@ -636,7 +704,7 @@ def _run_network_session(channel: Channel, pool_dir: Path, pilot_id: str, *,
         target=heartbeat_sender, daemon=True, name=f"pilot-socket-heartbeat-{pilot_id}")
     reader_thread.start()
     heartbeat_thread.start()
-    idle_timeout_s = _read_idle_min(pool_dir) * 60.0
+    idle_timeout_s = _read_idle_min(pool_dir, idle_min) * 60.0
     last_active = clock()
     try:
         while not lost.is_set() and not closing.is_set():
@@ -912,7 +980,8 @@ def _session_exit_reason(pool_dir: Path, session_watch: CounterWatch) -> str | N
 
 
 def _run_file_pilot(pool_dir: Path, pilot_id: str, *, reason: str, backends=None,
-                    clock=None, sleep=None) -> int:
+                    clock=None, sleep=None,
+                    idle_min: float | None = None) -> int:
     if clock is None:
         clock = time.monotonic
     if sleep is None:
@@ -931,7 +1000,7 @@ def _run_file_pilot(pool_dir: Path, pilot_id: str, *, reason: str, backends=None
     session_watch = CounterWatch(
         pool_dir / "session.heartbeat", timeout_s=SESSION_HEARTBEAT_STALE_S,
         clock=clock, missing_is_stale=True)
-    idle_timeout_s = _read_idle_min(pool_dir) * 60.0
+    idle_timeout_s = _read_idle_min(pool_dir, idle_min) * 60.0
     last_active = clock()
     try:
         while True:
@@ -966,12 +1035,20 @@ def _run_file_pilot(pool_dir: Path, pilot_id: str, *, reason: str, backends=None
     return 0
 
 
-def run_pilot(pool_dir: Path | str, *, backends=None, pilot_id: str | None = None,
-              clock=None, sleep=None,
+def run_pilot(pool_dir: Path | str | None = None, *, backends=None,
+              pilot_id: str | None = None, clock=None, sleep=None,
               connect_timeout_s: float | None = None,
               connect_attempts: int | None = None,
-              temp_dir: str | Path | None = None) -> int:
-    """Serve requests over TCP, or the robust file queue when unreachable."""
+              temp_dir: str | Path | None = None,
+              tcp: str | None = None, nonce: str | None = None,
+              secret: str | bytes | None = None,
+              idle_min: float | None = None) -> int:
+    """Serve requests over TCP, or the robust file queue when unreachable.
+
+    TCP endpoint and secret can come from arguments/environment (an inline
+    scheduler submission); without them they are read from `pool_dir`, which
+    the file queue needs on a shared filesystem.
+    """
     if clock is None:
         clock = time.monotonic
     if sleep is None:
@@ -980,9 +1057,10 @@ def run_pilot(pool_dir: Path | str, *, backends=None, pilot_id: str | None = Non
         connect_timeout_s = PILOT_CONNECT_TIMEOUT_S
     if connect_attempts is None:
         connect_attempts = PILOT_CONNECT_ATTEMPTS
-    pool_dir = Path(pool_dir)
+    pool_dir = Path(pool_dir) if pool_dir is not None else None
     pilot_id = pilot_id or _pilot_id()
-    endpoint, reason = _read_endpoint(pool_dir)
+    endpoint, reason = _read_endpoint(
+        pool_dir, tcp=tcp, nonce=nonce, secret=secret)
     if endpoint is not None:
         channel, connect_reason = _connect_session(
             endpoint, connect_timeout_s=connect_timeout_s,
@@ -990,19 +1068,79 @@ def run_pilot(pool_dir: Path | str, *, backends=None, pilot_id: str | None = Non
         if channel is not None:
             return _run_network_session(
                 channel, pool_dir, pilot_id, backends=backends, clock=clock,
-                temp_dir=temp_dir)
+                temp_dir=temp_dir, idle_min=idle_min)
         reason = f"TCP connect/authenticate failed: {connect_reason}"
+    if pool_dir is None:
+        print(f"longhaul farm pilot: {reason}; no pool directory for the "
+              "file-queue fallback", file=sys.stderr)
+        return 1
     return _run_file_pilot(
         pool_dir, pilot_id, reason=reason, backends=backends, clock=clock,
-        sleep=sleep)
+        sleep=sleep, idle_min=idle_min)
+
+
+_USAGE = ("usage: python -m longhaul.farm_pilot [POOL_DIR] "
+          "[--pool-dir DIR] [--tcp HOST:PORT --nonce NONCE] "
+          "[--idle-min MINUTES]")
+
+
+def _parse_idle_min(text: str) -> float:
+    value = float(text)
+    if not (value >= 0.0 and value != float("inf")):
+        raise ValueError(text)
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1:
-        print("usage: python -m longhaul.farm_pilot POOL_DIR", file=sys.stderr)
+    pool_dir: Path | None = None
+    tcp: str | None = None
+    nonce: str | None = None
+    idle_min: float | None = None
+    position = 0
+    while position < len(args):
+        arg = args[position]
+        if arg in ("-h", "--help"):
+            print(_USAGE, file=sys.stderr)
+            return 0
+        if arg in ("--pool-dir", "--tcp", "--nonce", "--idle-min"):
+            if position + 1 >= len(args):
+                print(f"{arg} needs a value\n{_USAGE}", file=sys.stderr)
+                return 2
+            value = args[position + 1]
+            position += 2
+            if arg == "--pool-dir":
+                if pool_dir is not None:
+                    print(f"pool directory given twice\n{_USAGE}", file=sys.stderr)
+                    return 2
+                pool_dir = Path(value)
+            elif arg == "--tcp":
+                tcp = value
+            elif arg == "--nonce":
+                nonce = value
+            else:
+                try:
+                    idle_min = _parse_idle_min(value)
+                except ValueError:
+                    print(f"invalid --idle-min {value!r}\n{_USAGE}",
+                          file=sys.stderr)
+                    return 2
+            continue
+        if arg.startswith("-"):
+            print(f"unknown option {arg}\n{_USAGE}", file=sys.stderr)
+            return 2
+        if pool_dir is not None:
+            print(f"pool directory given twice\n{_USAGE}", file=sys.stderr)
+            return 2
+        pool_dir = Path(arg)
+        position += 1
+    if pool_dir is None and tcp is None:
+        print(_USAGE, file=sys.stderr)
         return 2
-    return run_pilot(Path(args[0]))
+    if (tcp is None) != (nonce is None):
+        print(f"--tcp and --nonce go together\n{_USAGE}", file=sys.stderr)
+        return 2
+    return run_pilot(pool_dir, tcp=tcp, nonce=nonce, idle_min=idle_min)
 
 
 if __name__ == "__main__":

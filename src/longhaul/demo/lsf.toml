@@ -383,8 +383,9 @@ sigma_max = 6.0
 # "normal". Job staging and the pilot pool land in <run-dir>/farm; probes cache
 # as usual, so a second run submits nothing. Pilots connect to the submit
 # host's TCP endpoint and receive the deck and run-root inputs in the work
-# message, so the run root may be local disk; PDK collateral outside it must be
-# readable on the execution hosts. Try it with:
+# message, so the run root may be local disk; the scheduler log then lands on
+# the execution host, PDK collateral outside it must be readable there, and the
+# file-queue fallback needs a shared pool directory. Try it with:
 #   longhaul check --config src/longhaul/demo/lsf.toml
 #   longhaul solve --config src/longhaul/demo/lsf.toml --set length_um=2000
 #   longhaul sweep --config src/longhaul/demo/lsf.toml --sweep <spec> --out out

@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -17,7 +17,7 @@ from longhaul.ngspice import CancelToken, RunOutput, ToolOutput
 
 
 def spec(**changes) -> JobSpec:
-    base: dict[str, object] = {
+    base: dict[str, Any] = {
         "name": "longhaul-abc-1", "command": ("/bin/sh", "/shared/j/job.sh"),
         "queue": "batch", "project": "proj", "slots": 2, "memory_mb": 1024,
         "memory_limit_mb": 2048, "wall_minutes": 15,
@@ -82,6 +82,14 @@ def test_submit_disables_mail_and_logs_verbosely(caplog):
     assert env.get("PATH") == os.environ["PATH"]
     messages = [r.getMessage() for r in caplog.records if r.levelno == 5]
     assert any("bsub" in m and "exit 0" in m for m in messages)
+
+
+def test_submit_env_values_go_to_the_bsub_process_and_never_argv():
+    runner = Runner(ToolOutput(0, "Job <123> is submitted.\n", "", 0.1))
+    secret = "0123456789abcdef" * 4
+    LsfScheduler(runner).submit(spec(env=(("LONGHAUL_PILOT_SECRET", secret),)))
+    assert runner.kwargs[0]["env"]["LONGHAUL_PILOT_SECRET"] == secret
+    assert all(secret not in argument for argument in runner.calls[0])
 
 
 def test_no_select_keeps_todays_resource_string():
@@ -265,6 +273,17 @@ def test_statuses_reports_a_missing_id_as_gone_without_a_second_call():
     assert got["1"] == ("running", "longhaul-a")
     assert got["2"] == ("gone", "")
     assert len(runner.calls) == 1
+
+
+def test_status_details_reads_the_exit_code_column():
+    runner = Runner(ToolOutput(
+        0, "JOBID STAT JOB_NAME EXIT_CODE\n"
+           "1 EXIT longhaul-a 127\n2 RUN longhaul-b -\n", "", 0.1))
+    got = LsfScheduler(runner).status_details(["1", "2"])
+    assert got == {"1": ("failed", "longhaul-a", 127),
+                   "2": ("running", "longhaul-b", None)}
+    assert runner.calls == [[
+        "bjobs", "-a", "-o", "JOBID STAT JOB_NAME EXIT_CODE", "1", "2"]]
 
 
 def test_scheduler_calls_are_logged_at_debug_with_id_counts(caplog):

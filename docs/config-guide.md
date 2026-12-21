@@ -321,9 +321,15 @@ pilots are exempt from release until the first request arrives. The session
 starts a
 small TCP server on `pilot_host:pilot_port` (port 0 lets the OS choose), writes
 `<pool>/endpoint.json` `{host, port, nonce}` and `<pool>/secret` (32 random
-bytes, mode `0600`) before submitting pilots, and authenticates each pilot with
-a challenge-response HMAC-SHA256 handshake over the secret (never sent on the
-wire). Every message is a length-prefixed JSON header plus binary blobs with an
+bytes, mode `0600`) for the file-queue fallback, and authenticates each pilot
+with a challenge-response HMAC-SHA256 handshake over the secret (never sent on
+the wire). TCP pilot submissions are one inline command
+`/bin/sh -c '<python> -m longhaul.farm_pilot --tcp HOST:PORT --nonce N
+--idle-min M --pool-dir ...'` (properly quoted; the same Python and
+environment allowlist used before, now inline); the secret travels only in
+the environment of the bsub process (`LONGHAUL_PILOT_SECRET`, hex), never in
+argv and never in a file the TCP pilot must read. Every message is a
+length-prefixed JSON header plus binary blobs with an
 HMAC over its bytes, a pool nonce and per-direction sequence numbers; bad MACs,
 wrong nonces, replayed/out-of-order messages and unauthenticated peers are
 refused with a WARNING. The pilot sends a `hello` (pilot id, LSF job id, host,
@@ -346,10 +352,18 @@ them and reports unreadable paths (the session logs a WARNING naming the path;
 doctor reports it as a failure). **The run root can therefore live on local
 disk for TCP pilots** (the probe cache still goes where `--root` /
 `$LONGHAUL_ROOT` says); only the PDK/collateral outside the run root must be
-shared with the execution hosts. A pilot that cannot connect or authenticate
-within 30 s (3 tries) automatically falls back to the file queue: its
-heartbeat is a counter in `<pool>/claimed/<pilot>/heartbeat` and the session's
-in `<pool>/session.heartbeat`, and staleness is that counter unchanged for
+shared with the execution hosts. The inline bootstrap reads no file under the
+run root. `-oo` still points under `<pool>/jobs/<name>/scheduler.log`, which
+LSF creates on the execution host: with a local submit-side run root that log
+is not visible here, and a pilot that exits before connecting is reported by
+the pool with its job id, exit status and that path. The file-queue fallback
+needs `<pool>` (`endpoint.json`, `secret`, `queue/`, `claimed/`, `cancel/` and
+the heartbeat files) at the same absolute path on the execution hosts, so it
+is not available with a local run root. A pilot that cannot connect or
+authenticate within 30 s (3 tries) automatically falls back to the file queue:
+its heartbeat is a counter in `<pool>/claimed/<pilot>/heartbeat` and the
+session's in `<pool>/session.heartbeat`, and staleness is that counter
+unchanged for
 60 s of the reader's own monotonic clock (never file times or cross-host clock
 comparison). File-mode pilots re-open the queue directory every poll and order
 requests by the session's sequence number. The session serves TCP and
@@ -369,8 +383,9 @@ Each burst and release logs one INFO line:
 `LSF pilots: submitted N for D queued simulations (A alive)` and
 `LSF pilots: released N pending pilots (demand D, C connected)`.
 A rejected `bsub` logs one WARNING per distinct scheduler reason with the
-generated pilot job name removed from the comparison; repeats at DEBUG. Each
-burst tries at most one submission per supervisor tick. After 3 consecutive
+generated pilot job name removed from the comparison; repeats at DEBUG. A
+rejected submission ends that burst, so the next attempt is the next
+supervisor tick rather than a tight retry loop. After 3 consecutive
 failures with no connected or pending pilot, the pool stops submitting and
 fails every waiting request at once with `LSF rejected the pilot job 3 times:
 <bsub reason>; check [execution.lsf] queue/project/resources (longhaul
@@ -384,10 +399,14 @@ CLI sends `stop` and `bkill`s every pilot still pending or running.
 
 `bjobs` is called only for the rare case "a submitted pilot vanished before
 connecting" (killed by an admin, `-ptl` expiry, a `bsub` that never queued):
-one batched `bjobs -a -o "JOBID STAT JOB_NAME" id1 id2 ...` (chunks of 200)
-while some submitted pilot is unconnected, at most once per 5 minutes per
-session plus once 30 s after the initial fill, and never while every pilot is
-connected; connected and file-fallback pilots cost zero scheduler calls. The
+one batched `bjobs -a -o "JOBID STAT JOB_NAME EXIT_CODE" id1 id2 ...` (chunks
+of 200) while some submitted pilot is unconnected, at most once per 5 minutes
+per session plus once 30 s after each submission burst, and never while every
+pilot is connected; connected and file-fallback pilots cost zero scheduler
+calls. The first check after a burst waits 30 s; when every unconnected pilot
+has ended and none ever connected, waiting requests fail at once with `LSF
+pilot <id> exited <status> before connecting; ... scheduler log <path>` (an
+exit 127 adds the not-found-on-the-execution-host hint). The
 pending count needs no `bjobs`: pending = submitted − connected − known ended
 (a pilot that connected and later disconnected is ended). When
 `pilot_pending_limit_min > 0` and the LSF supports `-ptl`, pilot submissions
@@ -407,8 +426,13 @@ pilot pool always live under the run's own farm directory,
 `<root>/runs/<run-id>/farm` under the launch umbrella
 (`--root`/`$LONGHAUL_ROOT`, default `<launch-dir>/longhaul`; pilots use its
 `pool/` subdirectory). With pilots (`pilot_idle_min > 0`) the run root can be
-local disk as described above; the file-queue fallback and the one-job path
-still require the farm directory to be on a filesystem mounted at the same
+local disk as described above: the inline bootstrap needs no file under it;
+the scheduler `-oo` log lands on the execution host's local path and the
+submit host cannot read it, while the pool reports a pilot that exits before
+connecting with its job id, exit status and that path. The file-queue fallback
+needs the pool directory at the same absolute path on the execution hosts, and
+the one-job path
+still requires the farm directory to be on a filesystem mounted at the same
 absolute path on the submit and execution hosts. For `pilot_idle_min = 0`,
 staging copies every file a deck references into the job directory, or with
 `stage_inputs = false` nothing is copied and decks point at the originals by

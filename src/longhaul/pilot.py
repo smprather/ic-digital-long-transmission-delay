@@ -1,9 +1,11 @@
 """LSF pilots: the session-side TCP server, file-queue fallback and executor.
 
 A pilot is one long-lived scheduler job per `execution.lsf.max_jobs` slot.
-The session listens on an authenticated TCP endpoint (`<pool>/endpoint.json`
-and `<pool>/secret`) and pushes each request's deck, run-root files and
-metadata to an idle pilot; the pilot runs it under its local `$TMPDIR` and
+The session listens on an authenticated TCP endpoint and submits each pilot
+with the endpoint/nonce inline and the secret only in bsub's environment
+(`LONGHAUL_PILOT_SECRET`); the `endpoint.json`/`secret` files remain for the
+file-queue fallback.  The session pushes each request's deck, run-root files
+and metadata to an idle pilot; the pilot runs it under its local `$TMPDIR` and
 returns the measures and small log, with full artifacts only for failures.
 A pilot that cannot connect within 30 s falls back to the shared file queue,
 whose heartbeats are plain counters (never file times).  The session serves
@@ -47,6 +49,7 @@ from longhaul.farm_pilot import (
     FALLBACK_DIR,
     PILOT_HEARTBEAT_S,
     PILOT_LIFETIME_CAP_S,
+    PILOT_SECRET_ENV,
     PILOT_STALE_S,
     SESSION_HEARTBEAT_STALE_S,
 )
@@ -59,7 +62,7 @@ from longhaul.lsf import (
     PENDING,
     RUNNING,
     job_spec,
-    scheduler_statuses,
+    scheduler_status_details,
     validate_response,
     validate_response_doc,
 )
@@ -87,6 +90,7 @@ __all__ = [
     "PilotExecutor",
     "PilotPool",
     "PilotStats",
+    "pilot_ended_failure",
 ]
 
 # How often the session's daemon thread increments <pool>/session.heartbeat.
@@ -106,8 +110,8 @@ RESPONSE_POLL_S = 0.01
 _REAL_SLEEP = time.sleep
 _REAL_MONOTONIC = time.monotonic
 # bjobs policy: one batched call while a submitted pilot is unconnected, at
-# most once per 5 minutes, plus once 30 s after the initial fill.  Connected
-# and file-fallback pilots cost zero scheduler calls.
+# most once per 5 minutes, plus once 30 s after each submission burst.
+# Connected and file-fallback pilots cost zero scheduler calls.
 BJOB_CHECK_INTERVAL_S = 300.0
 BJOB_INITIAL_DELAY_S = 30.0
 # Server loop pacing.
@@ -158,6 +162,32 @@ def _submit_reason(error: BaseException, name: str) -> str:
         text = text[len(prefix):].lstrip(": ").strip()
     text = text.replace(name, "<pilot job>")
     return text or "bsub rejected the pilot job"
+
+
+def pilot_ended_failure(
+        ended: Sequence[tuple[str, str, str, int | None]],
+        jobs_dir: Path | str | None) -> str:
+    """One SimulationFailed reason for pilots that ended before connecting."""
+    clauses: list[str] = []
+    exit_codes: list[int] = []
+    logs: list[str] = []
+    for job_id, name, status, exit_code in ended:
+        if exit_code is not None:
+            clauses.append(
+                f"LSF pilot {job_id} exited {exit_code} before connecting")
+            exit_codes.append(exit_code)
+        else:
+            clauses.append(
+                f"LSF pilot {job_id} ended ({status}) before connecting")
+        if jobs_dir is not None and name:
+            logs.append(str(Path(jobs_dir) / name / "scheduler.log"))
+    if any(code == 127 for code in exit_codes):
+        clauses.append(
+            "exit 127 usually means the command was not found on the "
+            "execution host")
+    if logs:
+        clauses.append("scheduler log " + ", ".join(dict.fromkeys(logs)))
+    return "; ".join(clauses)
 
 
 @dataclass
@@ -285,12 +315,13 @@ class PilotPool:
         self._endpoint: dict | None = None
         self._session_heartbeat_counter = 0
         self._initial_fill_done = False
-        self._initial_fill_at: float | None = None
+        self._burst_at: float | None = None
+        self._burst_checked = False
         self._first_request_seen = False
         self._release_since: float | None = None
         self._released_job_ids: set[str] = set()
-        self._initial_bjobs_checked = False
         self._last_bjobs_check: float | None = None
+        self._ever_connected = False
         self._started_at: float | None = None
         self._last_logged_snapshot: tuple | None = None
         self._submit_failures = 0
@@ -353,33 +384,9 @@ class PilotPool:
     def _prepare_files(self) -> None:
         _write_json(self.directory / "config.json", {
             "version": 2, "pilot_idle_min": float(self.settings.pilot_idle_min)})
+        # The file-queue fallback still reads these from the shared pool dir;
+        # TCP pilots get the endpoint and secret inline from bsub instead.
         _write_bytes_atomic(self.directory / "secret", self._secret, mode=0o600)
-        env = os.environ
-        lines = [f"{name}={shlex.quote(env[name])}"
-                 for name in self.settings.env if name in env]
-        env_file = self.directory / "pilot-env.sh"
-        env_file.write_text("\n".join(lines) + ("\n" if lines else ""))
-        try:
-            env_file.chmod(0o600)
-        except OSError:
-            pass
-        forwarded = [name for name in dict.fromkeys(
-            ("PATH", "HOME", "PYTHONPATH", "TMPDIR", "LSB_JOBID",
-             *self.settings.env)) if name in env or name in ("LSB_JOBID", "TMPDIR")]
-        assignments = " ".join(f'{name}="${{{name}:-}}"' for name in forwarded)
-        script = self.directory / "pilot.sh"
-        script.write_text("\n".join([
-            "#!/bin/sh",
-            "set -eu",
-            f"cd {shlex.quote(str(self.directory))}",
-            "if [ -f pilot-env.sh ]; then . ./pilot-env.sh; fi",
-            (f"exec env -i {assignments} {shlex.quote(sys.executable)} "
-             f"-m longhaul.farm_pilot {shlex.quote(str(self.directory))}"),
-        ]) + "\n")
-        try:
-            script.chmod(0o700)
-        except OSError:
-            pass
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -1037,6 +1044,7 @@ class PilotPool:
                 conn.record = record
             conn.ready = True
             self._connections.add(conn)
+            self._ever_connected = True
             logger("lsf").info(
                 "LSF pilots: pilot %s connected from %s (%d cpus, job %s)",
                 conn.pilot_id, conn.host or conn.address, conn.cpus,
@@ -1322,8 +1330,6 @@ class PilotPool:
                 if not wanted:
                     if not self._initial_fill_done and alive >= max_jobs:
                         self._initial_fill_done = True
-                        if self._initial_fill_at is None:
-                            self._initial_fill_at = now
                     self._update_release_timer_locked(now)
                     break
             if not self._submit_pilot():
@@ -1333,6 +1339,8 @@ class PilotPool:
             with self._lock:
                 demand = self._demand_locked()
                 alive = self._alive_count_locked()
+                self._burst_at = self._clock()
+                self._burst_checked = False
                 self._update_release_timer_locked(self._clock())
             logger("lsf").info(
                 "LSF pilots: submitted %d for %d queued simulations (%d alive)",
@@ -1401,6 +1409,30 @@ class PilotPool:
             self._pending_limit_checked = True
         return self._pending_limit_supported
 
+    def _pilot_command(self) -> tuple[str, ...]:
+        """The inline bootstrap bsub runs; it never reads the run root."""
+        args = [sys.executable, "-m", "longhaul.farm_pilot"]
+        endpoint = self._endpoint
+        if endpoint is not None:
+            args.extend([
+                "--tcp", f"{endpoint['host']}:{endpoint['port']}",
+                "--nonce", str(endpoint["nonce"]),
+            ])
+        args.extend([
+            "--idle-min", f"{float(self.settings.pilot_idle_min):g}",
+            "--pool-dir", str(self.directory),
+        ])
+        forwarded = [name for name in dict.fromkeys(
+            ("PATH", "HOME", "PYTHONPATH", "TMPDIR", "LSB_JOBID",
+             PILOT_SECRET_ENV, *self.settings.env))
+            if name == PILOT_SECRET_ENV or name in os.environ
+            or name in ("LSB_JOBID", "TMPDIR")]
+        assignments = " ".join(f'{name}="${{{name}:-}}"' for name in forwarded)
+        inner = (f"exec env -i {assignments} "
+                 + " ".join(shlex.quote(arg) for arg in args))
+        # The outer quote survives bsub's join; the inner shell sees one script.
+        return ("/bin/sh", "-c", shlex.quote(inner))
+
     def _submit_pilot(self) -> bool:
         with self._lock:
             if self._closed:
@@ -1421,10 +1453,11 @@ class PilotPool:
             job_dir.mkdir(parents=True, exist_ok=True)
             spec = job_spec(
                 self.settings, name=name,
-                command=("/bin/sh", str(self.directory / "pilot.sh")),
+                command=self._pilot_command(),
                 directory=job_dir,
                 timeout_s=max(self.settings.timeout_s, PILOT_LIFETIME_CAP_S),
-                pending_limit_min=pending_limit)
+                pending_limit_min=pending_limit,
+                env={PILOT_SECRET_ENV: self._secret.hex()})
             job_id = self.scheduler.submit(spec)
         except Exception as error:  # noqa: BLE001 - retried on the next poll
             reason = _submit_reason(error, name)
@@ -1437,7 +1470,7 @@ class PilotPool:
                     logger("lsf").warning(
                         "could not submit LSF pilot %s: %s", name, reason)
                 self._submit_error = reason
-                if self._alive_count_locked() == 0:
+                if self._alive_count_locked() == 0 and not self._fallbacks:
                     self._submit_failures += 1
                     if self._submit_failures >= SUBMIT_FAILURE_LIMIT:
                         self._submit_blocked = True
@@ -1479,40 +1512,53 @@ class PilotPool:
             if not unconnected:
                 return
             now = self._clock()
-            initial_due = (
-                not self._initial_bjobs_checked
-                and self._initial_fill_at is not None
-                and now - self._initial_fill_at >= BJOB_INITIAL_DELAY_S)
-            if self._last_bjobs_check is not None:
+            burst_due = (
+                not self._burst_checked and self._burst_at is not None
+                and now - self._burst_at >= BJOB_INITIAL_DELAY_S)
+            if self._burst_at is not None and not self._burst_checked:
+                # Wait for this burst's 30 s check before the 5 minute cadence.
+                regular_due = False
+            elif self._last_bjobs_check is not None:
                 regular_due = now - self._last_bjobs_check >= BJOB_CHECK_INTERVAL_S
             else:
                 regular_due = (
                     self._started_at is not None
                     and now - self._started_at >= BJOB_CHECK_INTERVAL_S)
-            if not (initial_due or regular_due):
+            if not (burst_due or regular_due):
                 return
             ids = [pilot.job_id for pilot in unconnected]
             self._last_bjobs_check = now
-            self._initial_bjobs_checked = True
+            self._burst_checked = True
         try:
-            statuses = scheduler_statuses(self.scheduler, ids)
+            statuses = scheduler_status_details(self.scheduler, ids)
         except Exception as error:  # noqa: BLE001 - transient scheduler issue
             logger("lsf").debug(
                 "LSF pilot status check of %d unconnected pilot(s) failed: %s",
                 len(ids), error)
             return
+        ended: list[tuple[str, str, str, int | None]] = []
         with self._lock:
-            for job_id, (status, _reported) in statuses.items():
+            for job_id, (status, _reported, exit_code) in statuses.items():
                 pilot = self._pilots.get(job_id)
                 if pilot is None or pilot.conn is not None or pilot.fallback:
                     continue
                 if status in (DONE, GONE, FAILED):
                     self._pilots.pop(job_id, None)
+                    ended.append((pilot.job_id, pilot.name, status, exit_code))
                     logger("lsf").info(
-                        "LSF pilots: pilot %s (job %s) ended (%s)",
-                        pilot.name, pilot.job_id, status)
+                        "LSF pilots: pilot %s (job %s) ended (%s%s)",
+                        pilot.name, pilot.job_id, status,
+                        "" if exit_code is None else f", exit {exit_code}")
                 else:
                     pilot.status = status
+            if (ended and not self._pilots and not self._connections
+                    and not self._fallbacks and not self._ever_connected):
+                message = pilot_ended_failure(ended, self.jobs_dir)
+                failed = self._fail_waiting_requests_locked(message)
+                if failed:
+                    logger("lsf").warning(
+                        "LSF pilots: failing %d waiting request(s): %s",
+                        failed, message)
             self._refresh_release_timer_locked()
             self._cv.notify_all()
 
@@ -1541,6 +1587,8 @@ class PilotPool:
             reason = doc.get("reason") if isinstance(doc.get("reason"), str) else ""
             markers[pilot_id] = (job_id, reason or "unknown reason")
         with self._lock:
+            if markers:
+                self._ever_connected = True
             for pilot_id, (job_id, reason) in markers.items():
                 if pilot_id not in self._fallback_logged:
                     self._fallback_logged.add(pilot_id)

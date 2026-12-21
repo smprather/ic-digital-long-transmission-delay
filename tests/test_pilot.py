@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +22,7 @@ from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import ProbeJob
 from longhaul.farm_pilot import (
+    PILOT_SECRET_ENV,
     CounterWatch,
     run_pilot,
 )
@@ -204,7 +207,20 @@ def test_tcp_pilot_runs_request_with_low_dispatch_latency_and_small_log(tmp_path
         assert spec.name.startswith("longhaul-pilot-")
         assert spec.queue == settings.queue
         assert spec.memory_mb == settings.memory_mb
-        assert spec.command == ("/bin/sh", str(pool.directory / "pilot.sh"))
+        assert spec.command[:2] == ("/bin/sh", "-c")
+        script = spec.command[2]
+        assert "-m longhaul.farm_pilot" in script
+        assert "--tcp" in script and "--nonce" in script
+        assert f"--idle-min {settings.pilot_idle_min:g}" in script
+        assert f"--pool-dir {pool.directory}" in script
+        inner = shlex.split(script)
+        assert len(inner) == 1 and inner[0].startswith("exec env -i ")
+        subprocess.run(["/bin/sh", "-n", "-c", inner[0]], check=True)
+        argv_text = " ".join(submit_argv(spec))
+        assert "pilot.sh" not in argv_text
+        assert "pilot-env.sh" not in argv_text
+        assert pool._secret.hex() not in argv_text
+        assert dict(spec.env)[PILOT_SECRET_ENV] == pool._secret.hex()
         assert spec.wall_minutes == max(1, int(PILOT_LIFETIME_CAP_S / 60))
         assert spec.env_names == settings.env
         assert spec.log_path.parent.parent == pool.jobs_dir
@@ -663,7 +679,7 @@ def test_bjobs_policy_checks_only_unconnected_pilots_on_fake_clock(tmp_path):
         # A 10-minute fake-clock session with all pilots connected: zero calls.
         pool._started = True
         pool._initial_fill_done = True
-        pool._initial_fill_at = 0.0
+        pool._burst_at = 0.0
         pool._started_at = 0.0
         for index in range(3):
             job_id = str(index + 1)
@@ -696,20 +712,19 @@ def pilot_module_pilot(name, job_id, *, conn=None, fallback=False):
 
 
 def test_pilot_environment_is_a_private_allowlist(tmp_path, monkeypatch):
-    monkeypatch.setenv("LONGHAUL_PILOT_SECRET", "hunter2 with spaces")
+    monkeypatch.setenv("LONGHAUL_TEST_SECRET", "hunter2 with spaces")
     monkeypatch.setenv("UNRELATED_PILOT_SECRET", "nope")
-    settings = _settings(max_jobs=1, env=("LONGHAUL_PILOT_SECRET",))
+    settings = _settings(max_jobs=1, env=("LONGHAUL_TEST_SECRET",))
     pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
     try:
-        script = (pool.directory / "pilot.sh").read_text()
-        env_file = pool.directory / "pilot-env.sh"
-        assert "hunter2" not in script
-        assert "env -i" in script
-        assert "LONGHAUL_PILOT_SECRET=" in script
-        assert "UNRELATED_PILOT_SECRET" not in script
-        assert env_file.read_text() == "LONGHAUL_PILOT_SECRET='hunter2 with spaces'\n"
-        assert env_file.stat().st_mode & 0o777 == 0o600
-        subprocess.run(["/bin/sh", "-n", str(pool.directory / "pilot.sh")], check=True)
+        command = " ".join(pool._pilot_command())
+        assert "hunter2" not in command
+        assert "env -i" in command
+        assert 'LONGHAUL_TEST_SECRET="${LONGHAUL_TEST_SECRET:-}"' in command
+        assert f'{PILOT_SECRET_ENV}="${{{PILOT_SECRET_ENV}:-}}"' in command
+        assert "UNRELATED_PILOT_SECRET" not in command
+        assert pool._secret.hex() not in command
+        assert "pilot.sh" not in command and "pilot-env.sh" not in command
     finally:
         pool.close()
 
@@ -891,8 +906,7 @@ def _fake_clock_pool(tmp_path, settings, scheduler, now):
 
 def _no_bjobs_due(pool, now=0.0):
     pool._initial_fill_done = True
-    pool._initial_fill_at = now
-    pool._initial_bjobs_checked = True
+    pool._burst_checked = True
     pool._last_bjobs_check = now
 
 
@@ -998,7 +1012,7 @@ def test_initial_warm_fill_waits_for_first_request_then_releases_after_grace(tmp
     try:
         pool._fill_if_needed()
         assert len(sched.submitted) == 4
-        pool._initial_bjobs_checked = True
+        pool._burst_checked = True
         pool._last_bjobs_check = 0.0
         now[0] = 100.0
         pool._supervisor_tick()
@@ -1199,10 +1213,135 @@ def test_a_failed_pool_stays_idle_until_new_demand_retries_one_submission(tmp_pa
         pool.close()
 
 
+# --- inline pilot bootstrap and fail-fast status (issue #85) -----------------
+
+
+class Exit127Scheduler(RecordingScheduler):
+    """A scheduler whose submitted pilots all exit 127 before connecting."""
+
+    def status_details(self, job_ids):
+        with self.lock:
+            self.statuses_calls.append(list(job_ids))
+            names = {job_id: spec.name for job_id, spec in self.submitted}
+        return {job_id: ("failed", names.get(job_id, ""), 127)
+                for job_id in job_ids}
+
+
+def test_farm_pilot_connects_from_argv_and_env_without_the_pool_dir(
+        tmp_path, monkeypatch):
+    settings = _settings(max_jobs=1)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    missing_pool = tmp_path / "not-shared" / "pool"
+    pilot_thread = None
+    try:
+        pool.start()
+        endpoint = pool._endpoint
+        assert endpoint is not None
+        monkeypatch.setenv(PILOT_SECRET_ENV, pool._secret.hex())
+        pilot_thread = threading.Thread(
+            target=run_pilot, kwargs={
+                "pool_dir": missing_pool,
+                "tcp": f"{endpoint['host']}:{endpoint['port']}",
+                "nonce": endpoint["nonce"],
+                "idle_min": 10.0,
+                "pilot_id": "argv-env-pilot",
+                "backends": {"ngspice": (_fake_run(), lambda: "ngspice-test")},
+            }, daemon=True)
+        pilot_thread.start()
+        _wait_until(lambda: pool.stats().running == 1)
+        assert not missing_pool.exists()
+
+        ex = _executor(pool, settings)
+        work = tmp_path / "work"
+        work.mkdir()
+        outcome = ex.run_probe(_job("argv-env"), work)
+        assert outcome.edges["cycle"].output.values == {"delay": 1.5}
+    finally:
+        if pilot_thread is not None:
+            _stop_pilot_thread(pool, pilot_thread)
+        else:
+            pool.close()
+
+
+def test_farm_pilot_main_parses_inline_submission_options(monkeypatch):
+    from longhaul import farm_pilot
+
+    seen = {}
+
+    def fake_run_pilot(pool_dir=None, **kwargs):
+        seen["pool_dir"] = pool_dir
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(farm_pilot, "run_pilot", fake_run_pilot)
+    assert farm_pilot.main([
+        "--tcp", "127.0.0.1:1234", "--nonce", "N1", "--idle-min", "2.5"]) == 0
+    assert seen["pool_dir"] is None
+    assert seen["tcp"] == "127.0.0.1:1234"
+    assert seen["nonce"] == "N1"
+    assert seen["idle_min"] == 2.5
+    assert farm_pilot.main(["--tcp", "127.0.0.1:1234"]) == 2
+
+
+def test_exit_127_pilots_fail_waiting_requests_after_the_burst_poll(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=1)
+    sched = Exit127Scheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        request = _register_requests(pool, 1, "exit127")[0]
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 1
+        job_id, spec = sched.submitted[0]
+        now[0] = 29.9
+        pool._poll_unconnected_pilots()
+        assert not request.done.is_set()
+        assert sched.statuses_calls == []
+
+        now[0] = 30.0
+        pool._poll_unconnected_pilots()
+        assert request.done.is_set()
+        message = request.error or ""
+        assert f"LSF pilot {job_id} exited 127 before connecting" in message
+        assert "exit 127 usually means the command was not found on the " \
+               "execution host" in message
+        assert f"scheduler log {pool.jobs_dir / spec.name / 'scheduler.log'}" in message
+        assert pool._pilots == {}
+    finally:
+        pool.close()
+
+
+def test_each_burst_gets_its_own_30s_first_bjobs_check(tmp_path):
+    now = [0.0]
+    settings = _settings(max_jobs=2)
+    sched = RecordingScheduler()
+    pool = _fake_clock_pool(tmp_path, settings, sched, now)
+    try:
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 2
+        now[0] = 30.0
+        pool._poll_unconnected_pilots()
+        assert len(sched.statuses_calls) == 1
+
+        pool._pilots.clear()
+        _register_requests(pool, 1, "later")
+        now[0] = 100.0
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 3
+        now[0] = 129.9
+        pool._poll_unconnected_pilots()
+        assert len(sched.statuses_calls) == 1
+        now[0] = 130.0
+        pool._poll_unconnected_pilots()
+        assert len(sched.statuses_calls) == 2
+    finally:
+        pool.close()
+
+
 # --- lsf-emulator integration -------------------------------------------------
 
 
-def _emulated_env(tmp_path, monkeypatch):
+def _emulated_env(tmp_path, monkeypatch, *, hidden=(), queue_users=None):
     import shutil
 
     bindir = Path(sys.executable).parent
@@ -1214,16 +1353,32 @@ def _emulated_env(tmp_path, monkeypatch):
     root = tmp_path / "lsfem-root"
     conf = root / "conf"
     conf.mkdir(parents=True)
+    hidden_text = "()" if not hidden else "(" + " ".join(
+        str(Path(path).resolve()) for path in hidden) + ")"
     (conf / "lsb.hosts").write_text(
         "Begin Host\n"
         "HOST_NAME MXJ EMULATED TYPE NCPUS MAXMEM RESOURCES HIDDEN_PATHS\n"
-        "exec01 4 Y X86_64 4 8192 () ()\n"
+        f"exec01 4 Y X86_64 4 8192 () {hidden_text}\n"
         "End Host\n")
+    users = f"USERS = {queue_users}\n" if queue_users is not None else ""
     (conf / "lsb.queues").write_text(
-        "Begin Queue\nQUEUE_NAME = normal\nHOSTS = exec01\nEnd Queue\n")
+        "Begin Queue\nQUEUE_NAME = normal\nHOSTS = exec01\n"
+        f"{users}End Queue\n")
     monkeypatch.setenv("LSF_EMULATOR_ROOT", str(root))
     monkeypatch.setenv("PATH", str(bindir) + ":" + os.environ["PATH"])
     return bindir
+
+
+def _emulator_ready(bindir):
+    """Start/check the emulator daemon, skipping when namespaces are unavailable."""
+    try:
+        out = subprocess.run(
+            [str(bindir / "bqueues")], capture_output=True, text=True,
+            timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        pytest.skip(f"emulator daemon unavailable: {error}")
+    if out.returncode != 0:
+        pytest.skip(f"emulator daemon unavailable: {out.stderr.strip()}")
 
 
 def _stop_emulator(bindir):
@@ -1380,6 +1535,66 @@ def test_emulator_elastic_pool_submits_two_pilots_after_idling_out(
         pool.close()
         for thread in threads:
             thread.join(timeout=1.0)
+    try:
+        _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_emulator_rejected_queue_fails_waiting_requests(tmp_path, monkeypatch):
+    bindir = _emulated_env(
+        tmp_path, monkeypatch,
+        queue_users="longhaul-no-such-user-" + uuid.uuid4().hex[:8])
+    _emulator_ready(bindir)
+    sched = LsfScheduler()
+    settings = _settings(max_jobs=1, timeout_s=30.0, poll_interval_s=0.05)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    try:
+        request = _register_requests(pool, 1, "rejected")[0]
+        pool.start()
+        _wait_until(request.done.is_set, timeout=30.0)
+        message = request.error or ""
+        assert "LSF rejected the pilot job 3 times:" in message
+        assert "Job not submitted." in message
+        assert "queue <normal>" in message
+        assert "[execution.lsf] queue/project/resources (longhaul doctor)" in message
+        attempts = sum(1 for call in sched.calls if call.command == "bsub")
+        assert attempts == 3
+        time.sleep(0.2)
+        assert sum(1 for call in sched.calls if call.command == "bsub") == attempts
+    finally:
+        pool.close()
+    _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_emulator_hidden_run_root_pilot_connects_and_runs_a_probe(
+        tmp_path, monkeypatch):
+    run_root = tmp_path / "run-root"
+    run_root.mkdir()
+    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(run_root,))
+    _emulator_ready(bindir)
+    sched = LsfScheduler()
+    settings = _settings(max_jobs=1, timeout_s=30.0, poll_interval_s=0.1,
+                         pilot_idle_min=0.05, pilot_host="127.0.0.1")
+    pool = PilotPool(settings, run_root / "farm", scheduler=sched,
+                     run_root=run_root)
+    try:
+        pool.start()
+        _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
+        job = _job("emulator-hidden-root", text=_quick_deck(), names=("delay",),
+                   backend="ngspice", simulator="")
+        ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
+                           poll_s=0.01)
+        work = tmp_path / "work"
+        work.mkdir()
+        outcome = ex.run_probe(job, work)
+        assert set(outcome.edges) == {"cycle"}
+        assert outcome.edges["cycle"].output.values["delay"] > 0
+        assert (work / "cycle.log").is_file()
+    finally:
+        pool.close()
     try:
         _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
     finally:

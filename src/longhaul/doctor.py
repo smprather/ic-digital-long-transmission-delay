@@ -34,7 +34,7 @@ from longhaul.lsf import (
     GONE,
     LsfScheduler,
     job_spec,
-    scheduler_statuses,
+    scheduler_status_details,
     stage_inputs,
     submit_argv,
 )
@@ -457,7 +457,9 @@ def run_doctor(config: Path, *, local_only: bool = False,
             if fstype is not None and fstype not in NETWORK_FS:
                 warn(f"farm dir is on a local filesystem ({fstype}); "
                      "execution hosts usually cannot see it",
-                     "launch from a shared filesystem visible to the execution hosts")
+                     "TCP pilots bootstrap inline, so a local run root works, "
+                     "but the scheduler log stays on the execution host and the "
+                     "file-queue fallback needs the pool dir shared")
         for name in farm.env:
             if name not in os.environ:
                 warn(f"environment variable {name} is unset here; "
@@ -607,15 +609,19 @@ def _wait_pilot_start(pool, scheduler, settings, emit, cancel):
         return None
     ids = [job_id for job_id, _name in pilots]
     try:
-        statuses = scheduler_statuses(scheduler, ids)
+        statuses = scheduler_status_details(scheduler, ids)
     except Exception:  # noqa: BLE001 - diagnostics only
         return None
+    ended = []
     for job_id, name in pilots:
-        status, _reported = statuses.get(job_id, ("unknown", ""))
+        status, _reported, exit_code = statuses.get(
+            job_id, ("unknown", "", None))
         if status in (DONE, FAILED, GONE):
-            raise SimulationFailed(
-                f"the LSF pilot job {job_id} ({name}) ended ({status}) "
-                "before connecting")
+            ended.append((job_id, name, status, exit_code))
+    if ended and len(ended) == len(pilots):
+        from longhaul.pilot import pilot_ended_failure
+        raise SimulationFailed(
+            pilot_ended_failure(ended, getattr(pool, "jobs_dir", None)))
     asked = getattr(scheduler, "pending_reason", None)
     if not callable(asked):
         return None

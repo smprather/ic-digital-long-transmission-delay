@@ -801,6 +801,41 @@ def test_doctor_reports_pilot_connect_latency_and_unreadable_collateral(
     assert "TCP connect failed: refused" in warned.text
 
 
+def test_doctor_fails_fast_on_an_exit_127_pilot_with_the_pool_message(tmp_path):
+    from longhaul.doctor import _wait_pilot_start
+    from longhaul.pilot import PilotStats
+
+    jobs_dir = tmp_path / "jobs"
+
+    class Pool:
+        def __init__(self):
+            self.jobs_dir = jobs_dir
+
+        def stats(self):
+            return PilotStats(running=0, total=1, pending=1)
+
+        def unconnected_pilots(self):
+            return [("1234", "longhaul-pilot-dead")]
+
+    class Scheduler:
+        def status_details(self, job_ids):
+            return {"1234": ("failed", "longhaul-pilot-dead", 127)}
+
+        def pending_reason(self, job_id, cancel=None):
+            return None
+
+    pool = Pool()
+    settings = _lsf_settings(timeout_s=0.05)
+    with pytest.raises(SimulationFailed) as caught:
+        _wait_pilot_start(pool, Scheduler(), settings, lambda _m: None, None)
+    text = str(caught.value)
+    assert "LSF pilot 1234 exited 127 before connecting" in text
+    assert "exit 127 usually means the command was not found on the " \
+           "execution host" in text
+    assert f"scheduler log {jobs_dir / 'longhaul-pilot-dead' / 'scheduler.log'}" \
+        in text
+
+
 def test_doctor_farm_executor_uses_one_pilot_pool_when_pilots_are_on(
         pdk, tmp_path, monkeypatch):
     from longhaul.doctor import _Farm, _farm_executor

@@ -137,7 +137,8 @@ load error.
 pilot_idle_min setting alongside the sample bsub line. With pilots on
 the sample is a 1-pilot connect test: it reports TCP connect, round-trip
 latency, any file-queue fallback reason, unreadable collateral paths on
-the execution host, bsub -ptl support, and the scheduler calls made
+the execution host, a pilot that exits before connecting (job id, exit
+status and scheduler log path), bsub -ptl support, and the scheduler calls made
 during the sample. The local sample
 probe never reads or writes the probe cache, so it simulates every time.""",
     "sweep": f"""\
@@ -266,7 +267,8 @@ Levels, most useful first:
            cache-from warning: a pattern matched nothing or nothing attached,
            an unauthenticated pilot peer refused, a pilot that fell back
            to files, an unreadable collateral path, a rejected pilot
-           submission, waiting work failed after 3 rejections)
+           submission, a pilot that exited before connecting, waiting work
+           failed after 3 rejections)
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
            sweep/optimize `wave ...` lines (optimize labels name the phase,
@@ -417,19 +419,30 @@ Traps that cost agents the most time:
     new request retries one submission (a success resets the counter).
     Pilots connect over an authenticated TCP endpoint
     (pilot_host default socket.getfqdn(), pilot_port default 0 =
-    OS-chosen; secret in `<pool>/secret`, endpoint in
-    `<pool>/endpoint.json`), receive the deck and every run-root file in
+    OS-chosen). TCP pilots are submitted inline with
+    `--tcp HOST:PORT --nonce N --idle-min M --pool-dir ...`; the secret
+    travels only in the bsub process environment
+    (`LONGHAUL_PILOT_SECRET`, hex), never argv or a file the pilot must
+    read. `<pool>/endpoint.json` and `<pool>/secret` exist for the
+    file-queue fallback, which needs that pool directory on a shared
+    filesystem. Pilots receive the deck and every run-root file in
     the work message, and return measures plus the small log (full
     artifacts only for failures, capped at 50 MB). PDK/.lib collateral
     outside the run root must be readable at the same absolute path on
     the execution host (pilot reports unreadable paths, logged WARNING
     and doctor FAIL); the run root itself can live on local disk for TCP
-    pilots. A pilot that cannot connect/authenticate in 30 s (3 tries)
+    pilots, though the `-oo` scheduler log then lands on the execution
+    host (LSF behaviour) and a pilot that exits before connecting is
+    reported with its job id, exit status and that path. A pilot that
+    cannot connect/authenticate in 30 s (3 tries)
     falls back to the file queue with counter heartbeats (session and
     pilot heartbeat files, unchanged for 60 s of the reader's own clock).
-    bjobs is rare: one batched call only while some submitted pilot is
-    unconnected, at most once per 5 minutes plus once 30 s after initial
-    fill; never while all are connected. pilot_pending_limit_min (default
+    bjobs is rare: one batched call (`JOBID STAT JOB_NAME EXIT_CODE`)
+    only while some submitted pilot is unconnected, at most once per
+    5 minutes plus a first check 30 s after each submission burst; never
+    while all are connected. When all submitted pilots end without ever
+    connecting, waiting requests fail at once, naming the job ids and
+    exit statuses. pilot_pending_limit_min (default
     0 = off) passes bsub -ptl for pilots when supported (doctor reports
     support). session close/CLI exit sends stop and bkills them. The GUI
     status bar shows `LSF pilots R/M running · P pending` (appending

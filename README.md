@@ -1284,8 +1284,9 @@ progress bar (`doctor` calls `load_tech` without passing one).
   the PATH, that the run's farm directory
   (`<root>/runs/<run-id>/farm`) is writable (with a warning when its
   filesystem looks local, which execution hosts usually cannot see — the run
-  root itself may still be local disk for TCP pilots, only outside collateral
-  and the fallback/one-job paths need sharing), and that
+  root itself may still be local disk for TCP pilots, whose bootstrap is
+  inline; the scheduler log then lands on the execution host, and only outside
+  collateral plus the fallback/one-job paths need sharing), and that
   every configured `env` name is set here, then runs the same sample probe on
   the farm and prints its job id, execution host, queue wait and run time
   beside the local values: `match` when every value is within 0.1% of local,
@@ -1293,8 +1294,10 @@ progress bar (`doctor` calls `load_tech` without passing one).
   0`) the sample is a 1-pilot pool: doctor reports the bsub `-ptl` support and
   whether `pilot_pending_limit_min` is applied, the pilot TCP connect result,
   round-trip latency, any file-queue fallback reason, unreadable collateral
-  paths on the execution host (FAIL, naming the path), and the scheduler calls
-  made during the sample. It also prints the exact `bsub`
+  paths on the execution host (FAIL, naming the path), and a pilot job that
+  exits before connecting (FAIL with its job id, exit status and scheduler log
+  path, the same message the pool gives). It also reports the scheduler calls
+  made during the sample and prints the exact `bsub`
   line a probe job would use, says whether inputs are staged into each job or
   read in place (`stage_inputs = false`, one-job path only), reports how long
   the response took to become visible after the scheduler said DONE (a warning,
@@ -2641,9 +2644,16 @@ warm-fill pending pilots are exempt from release until the first request
 arrives. The session runs an
 authenticated TCP server on `pilot_host:pilot_port` (port `0` lets the OS pick;
 a fixed port helps firewalls): it writes `<pool>/endpoint.json`
-`{host, port, nonce}` and `<pool>/secret` (32 random bytes, mode `0600`), and
-each pilot connects and proves it knows the secret with an HMAC-SHA256
-challenge-response handshake. Messages are length-prefixed JSON plus binary
+`{host, port, nonce}` and `<pool>/secret` (32 random bytes, mode `0600`) for
+the file-queue fallback, and each pilot connects and proves it knows the
+secret with an HMAC-SHA256 challenge-response handshake. TCP pilot
+submissions are one inline command:
+`/bin/sh -c '<python> -m longhaul.farm_pilot --tcp HOST:PORT --nonce N
+--idle-min M --pool-dir ...'` (properly quoted; the same Python and
+environment allowlist used before, now inline), and the secret travels
+only in the environment of the bsub process (`LONGHAUL_PILOT_SECRET`, hex),
+never in argv and never in a file the TCP pilot must read. Messages are
+length-prefixed JSON plus binary
 blobs with an HMAC over their bytes, the pool nonce and per-direction sequence
 numbers; peers that fail authentication or replay a message are refused with a
 WARNING. After a pilot sends `hello` (pilot id, LSF job id, host, cpus), the
@@ -2665,7 +2675,15 @@ same absolute path on the execution host, which each pilot checks and reports
 (one WARNING naming the path per unreadable path; doctor reports them as
 FAIL). **For TCP pilots the run root can therefore live on local disk** — the
 probe cache still goes where `--root`/`$LONGHAUL_ROOT` says — and only the PDK
-collateral outside it must be visible to the execution hosts.
+collateral outside it must be visible to the execution hosts. The inline
+bootstrap needs no file under the run root. `-oo` still names
+`<pool>/jobs/<name>/scheduler.log`; LSF creates it under the execution host's
+own path, so with a local run root the submit host has no scheduler log (LSF
+behaviour), and a pilot that exits before connecting is reported with its job
+id, exit status and that path instead of hanging. The file-queue fallback is
+different: it needs `<pool>` (`endpoint.json`, `secret`, `queue/`, `claimed/`,
+`cancel/` and the heartbeat files) on a filesystem mounted at the same absolute
+path on the execution hosts.
 
 A pilot that cannot connect or authenticate within 30 s (3 tries) falls back to
 the file queue automatically: it claims requests from `<pool>/queue/` by atomic
@@ -2689,8 +2707,9 @@ logs one INFO line, e.g.
 `LSF pilots: submitted 12 for 15 queued simulations (38 alive)` and
 `LSF pilots: released 9 pending pilots (demand 3, 3 connected)`.
 A rejected `bsub` logs one WARNING per distinct scheduler reason with the
-generated pilot job name removed from the comparison; repeats at DEBUG. Each
-burst tries at most one submission per supervisor tick. After 3 consecutive
+generated pilot job name removed from the comparison; repeats at DEBUG. A
+rejected submission ends that burst, so the next attempt is the next
+supervisor tick rather than a tight retry loop. After 3 consecutive
 failures with no connected or pending pilot, the pool stops submitting and
 fails every waiting request at once with `LSF rejected the pilot job 3 times:
 <bsub reason>; check [execution.lsf] queue/project/resources (longhaul
@@ -2704,10 +2723,14 @@ cancelled. Closing a GUI session or exiting a CLI command sends `stop` and
 
 `bjobs` is used only for the rare case "a submitted pilot vanished before
 connecting" (killed by an admin, `-ptl` expiry, a `bsub` that never queued):
-one batched `bjobs -a -o "JOBID STAT JOB_NAME" id1 id2 ...` (chunks of 200)
-while some submitted pilot is unconnected, at most once per 5 minutes per
-session plus once 30 s after the initial fill, and never while every pilot is
-connected; connected and file-fallback pilots cost zero scheduler calls.
+one batched `bjobs -a -o "JOBID STAT JOB_NAME EXIT_CODE" id1 id2 ...` (chunks
+of 200) while some submitted pilot is unconnected, at most once per 5 minutes
+per session plus once 30 s after each submission burst, and never while every
+pilot is connected; connected and file-fallback pilots cost zero scheduler
+calls. The first check after a burst waits 30 s; when every unconnected pilot
+has ended and none ever connected, waiting requests fail at once with `LSF
+pilot <id> exited <status> before connecting; ... scheduler log <path>` (an
+exit 127 adds the not-found-on-the-execution-host hint).
 Pending needs no `bjobs`: pending = submitted − connected − known ended (a
 pilot that connected and later disconnected is ended). When
 `pilot_pending_limit_min > 0` and the LSF supports `-ptl`, pilot submissions
@@ -2755,12 +2778,17 @@ pilot pool always live under the run's own farm directory,
 (`--root`/`$LONGHAUL_ROOT`, default `<launch-dir>/longhaul`; pilots use its
 `pool/` subdirectory) — there is no configurable staging directory any
 more (naming one in `[execution.lsf]` is a config error). With TCP pilots
-(`pilot_idle_min > 0`) the run root may be on local disk: request payloads
-travel over the socket and PDK/collateral outside the run root must be
-readable at the same absolute path on the execution hosts — `longhaul doctor`
-checks that with its 1-pilot sample, including unreadable collateral paths.
-The file-queue fallback and the one-job path (`pilot_idle_min = 0`) still
-launch from a directory on a shared filesystem mounted at the same absolute
+(`pilot_idle_min > 0`) the run root may be on local disk: the bootstrap is
+inline (no file under the run root is read), request payloads travel over the
+socket and PDK/collateral outside the run root must be readable at the same
+absolute path on the execution hosts — `longhaul doctor` checks that with its
+1-pilot sample, including unreadable collateral paths. The scheduler `-oo` log
+then lands on the execution host's local path, so the submit host cannot read
+it; the pool reports a pilot that exits before connecting with its job id,
+exit status and that path. The file-queue fallback needs the pool directory at
+the same absolute path on the execution hosts; the one-job path
+(`pilot_idle_min = 0`) likewise
+launches from a directory on a shared filesystem mounted at the same absolute
 path on the submit and execution hosts: the request points the worker at
 staged input files by their absolute paths under that farm directory. For the
 one-job path, staging
@@ -2781,10 +2809,12 @@ quarantine under `probes/failed/`, and the error lists the logs after the
 scheduler log.
 
 Only the variables named by `env` (plus `PATH`, `HOME`, `PYTHONPATH`, `TMPDIR`
-and `LSB_JOBID`) reach the worker: the job script execs it through `env -i`,
-and the values are read from a private (`0600`) file, never written into the
-job spec or its log. A site whose LSF records the submission environment as
-well should restrict that in its own LSF policy.
+and `LSB_JOBID`) reach the worker: the one-job script and the pilot's inline
+bootstrap both exec through `env -i`. The one-job path reads the configured
+values from a private (`0600`) file; a pilot reads them from bsub's environment
+(which also carries `LONGHAUL_PILOT_SECRET` for that job), never from argv and
+never from the job spec or its log. A site whose LSF records the submission
+environment as well should restrict that in its own LSF policy.
 
 Ordinary CI needs none of that: the tests drive a fake scheduler. A real smoke
 test (one probe, then a short study) is an opt-in check for a site with a farm

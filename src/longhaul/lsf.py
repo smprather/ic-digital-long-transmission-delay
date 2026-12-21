@@ -95,6 +95,7 @@ class JobSpec:
     env_names: tuple[str, ...] = ()  # forwarded names; never their values
     select: str | None = None  # bare resource expression: the -R select[...] term
     pending_limit_min: float | None = None  # bsub -ptl: pending time limit (minutes)
+    env: tuple[tuple[str, str], ...] = ()  # submit-process env values; never argv
 
 
 @dataclass(frozen=True)
@@ -172,20 +173,25 @@ def parse_status(text: str, job_id: str | None = None) -> tuple[str, str] | None
 
 def _parse_status_fields(text: str, job_id: str) -> tuple[str, str] | None:
     """(status, name) from `bjobs -o` output, indexed by its header row."""
-    fields = _parse_status_fields_many(text)
-    return fields.get(job_id)
+    fields = _parse_status_details_many(text)
+    if job_id not in fields:
+        return None
+    status, name, _exit_code = fields[job_id]
+    return status, name
 
 
-def _parse_status_fields_many(text: str) -> dict[str, tuple[str, str]]:
-    """Every job row of `bjobs -o "JOBID STAT JOB_NAME"` output, by job id."""
+def _parse_status_details_many(
+        text: str) -> dict[str, tuple[str, str, int | None]]:
+    """Every row of `bjobs -o` output, including EXIT_CODE when requested."""
     lines = [line.split() for line in text.splitlines() if line.split()]
     if not lines or "STAT" not in lines[0] or "JOBID" not in lines[0]:
         return {}
     header = lines[0]
     stat_at = header.index("STAT")
     name_at = header.index("JOB_NAME") if "JOB_NAME" in header else None
+    exit_at = header.index("EXIT_CODE") if "EXIT_CODE" in header else None
     job_at = header.index("JOBID")
-    parsed: dict[str, tuple[str, str]] = {}
+    parsed: dict[str, tuple[str, str, int | None]] = {}
     for parts in lines[1:]:
         if len(parts) <= job_at or not parts[job_at].isdigit():
             continue
@@ -193,8 +199,21 @@ def _parse_status_fields_many(text: str) -> dict[str, tuple[str, str]]:
         status = (_STATUS.get(parts[stat_at].upper(), UNKNOWN)
                   if len(parts) > stat_at else UNKNOWN)
         name = parts[name_at] if name_at is not None and len(parts) > name_at else ""
-        parsed[job_id] = (status, name)
+        exit_code: int | None = None
+        if exit_at is not None and len(parts) > exit_at:
+            try:
+                exit_code = int(parts[exit_at])
+            except ValueError:
+                pass
+        parsed[job_id] = (status, name, exit_code)
     return parsed
+
+
+def _parse_status_fields_many(text: str) -> dict[str, tuple[str, str]]:
+    """Every job row of `bjobs -o "JOBID STAT JOB_NAME"` output, by job id."""
+    return {job_id: (status, name)
+            for job_id, (status, name, _exit_code)
+            in _parse_status_details_many(text).items()}
 
 
 class LsfScheduler:
@@ -207,15 +226,20 @@ class LsfScheduler:
         self._pending_limit_supported: bool | None = None
 
     def _call(self, argv: list[str], phase: str, cancel: CancelToken | None = None,
-              timeout_s: float = SCHED_CALL_TIMEOUT_S, *, ids: int = 0) -> ToolOutput:
+              timeout_s: float = SCHED_CALL_TIMEOUT_S, *, ids: int = 0,
+              env_values: Mapping[str, str] | None = None) -> ToolOutput:
         kwargs: dict[str, object] = {
             "timeout_s": timeout_s, "tool": "LSF", "phase": phase}
         if cancel is not None and _accepts_keyword(self.runner, "cancel"):
             kwargs["cancel"] = cancel
         if argv and Path(argv[0]).name == "bsub" \
                 and _accepts_keyword(self.runner, "env"):
-            # LSF must never email job-completion reports about our jobs.
-            kwargs["env"] = {**os.environ, "LSB_JOB_REPORT_MAIL": "N"}
+            # LSF must never email job-completion reports about our jobs; the
+            # pilot secret travels only here, in bsub's environment.
+            env = {**os.environ, "LSB_JOB_REPORT_MAIL": "N"}
+            if env_values:
+                env.update(env_values)
+            kwargs["env"] = env
         command = Path(argv[0]).name if argv else "?"
         with self._calls_lock:
             self.calls.append(SchedulerCall(command, ids))
@@ -264,7 +288,8 @@ class LsfScheduler:
         return self._pending_limit_supported
 
     def submit(self, spec: JobSpec, cancel: CancelToken | None = None) -> str:
-        out = self._call(submit_argv(spec), "submission", cancel=cancel, ids=0)
+        out = self._call(submit_argv(spec), "submission", cancel=cancel, ids=0,
+                         env_values=dict(spec.env))
         job_id = parse_submitted(out.stdout + out.stderr)
         if out.code != 0 or job_id is None:
             detail = (out.stderr or out.stdout).strip()
@@ -303,15 +328,29 @@ class LsfScheduler:
         longer lists is gone.  A scheduler without usable -o output falls back
         to the per-job status path for the ids that did not parse.
         """
+        rows = self._status_rows(job_ids, "JOBID STAT JOB_NAME", cancel=cancel)
+        return {job_id: (status, name)
+                for job_id, (status, name, _exit_code) in rows.items()}
+
+    def status_details(
+            self, job_ids: Sequence[str],
+            cancel: CancelToken | None = None) -> dict[str, tuple[str, str, int | None]]:
+        """`statuses` plus the scheduler's EXIT_CODE for ended jobs."""
+        return self._status_rows(
+            job_ids, "JOBID STAT JOB_NAME EXIT_CODE", cancel=cancel)
+
+    def _status_rows(self, job_ids: Sequence[str], fields: str,
+                     cancel: CancelToken | None = None
+                     ) -> dict[str, tuple[str, str, int | None]]:
         requested = list(dict.fromkeys(str(job_id) for job_id in job_ids))
-        results: dict[str, tuple[str, str]] = {}
+        results: dict[str, tuple[str, str, int | None]] = {}
         for start in range(0, len(requested), 200):
             chunk = requested[start:start + 200]
             out = self._call(
-                ["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", *chunk], "status",
+                ["bjobs", "-a", "-o", fields, *chunk], "status",
                 cancel=cancel, ids=len(chunk))
             text = out.stdout + out.stderr
-            parsed = _parse_status_fields_many(out.stdout) if out.code == 0 else {}
+            parsed = _parse_status_details_many(out.stdout) if out.code == 0 else {}
             for job_id, value in parsed.items():
                 if job_id in chunk:
                     results[job_id] = value
@@ -320,14 +359,15 @@ class LsfScheduler:
                 continue
             if _NOT_FOUND.search(text):
                 for job_id in missing:
-                    results[job_id] = (GONE, "")
+                    results[job_id] = (GONE, "", None)
                 continue
             if out.code == 0 and not parsed:
                 # No header/rows at all on a "successful" call is not enough
                 # to call the jobs gone; consult the per-job fallback.
                 pass
             for job_id in missing:
-                results[job_id] = self.status(job_id, cancel=cancel)
+                status, name = self.status(job_id, cancel=cancel)
+                results[job_id] = (status, name, None)
         return results
 
     def pending_reason(self, job_id: str,
@@ -428,11 +468,13 @@ def wall_minutes(timeout_s: float) -> int:
 
 def job_spec(settings: LsfSettings, *, name: str, command: tuple[str, ...],
              directory: Path, timeout_s: float,
-             pending_limit_min: float | None = None) -> JobSpec:
+             pending_limit_min: float | None = None,
+             env: Mapping[str, str] | None = None) -> JobSpec:
     """The one JobSpec construction, shared by the executor and the doctor.
 
     The doctor prints `submit_argv` of this spec for a sample job, so the
-    bsub line it shows is the line a real submission would use.
+    bsub line it shows is the line a real submission would use.  `env` values
+    go only to the submit process (never argv, never the printed line).
     """
     return JobSpec(
         name=name, command=command, queue=settings.queue, project=settings.project,
@@ -441,7 +483,8 @@ def job_spec(settings: LsfSettings, *, name: str, command: tuple[str, ...],
         wall_minutes=wall_minutes(timeout_s),
         log_path=directory / "scheduler.log", cwd=directory,
         env_names=settings.env, select=settings.select,
-        pending_limit_min=pending_limit_min)
+        pending_limit_min=pending_limit_min,
+        env=tuple(sorted(env.items())) if env else ())
 
 
 def scheduler_statuses(scheduler, job_ids: Sequence[str],
@@ -472,6 +515,43 @@ def scheduler_statuses(scheduler, job_ids: Sequence[str],
         else:
             out[job_id] = fn(job_id)
     return out
+
+
+def scheduler_status_details(
+        scheduler, job_ids: Sequence[str],
+        cancel: CancelToken | None = None
+) -> dict[str, tuple[str, str, int | None]]:
+    """Batched status with EXIT_CODE where the scheduler can provide it.
+
+    A scheduler with `status_details` answers in one batched call; older
+    schedulers and test doubles get `statuses` and their exit code is None.
+    """
+    ids = list(dict.fromkeys(str(job_id) for job_id in job_ids))
+    if not ids:
+        return {}
+    detail = getattr(scheduler, "status_details", None)
+    if callable(detail):
+        if cancel is not None and _accepts_keyword(detail, "cancel"):
+            result = detail(ids, cancel=cancel)
+        else:
+            result = detail(ids)
+        if isinstance(result, Mapping):
+            return {job_id: _status_details_value(result[job_id])
+                    for job_id in ids if job_id in result}
+        return {}
+    pairs = scheduler_statuses(scheduler, ids, cancel)
+    return {job_id: _status_details_value(value)
+            for job_id, value in pairs.items()}
+
+
+def _status_details_value(value) -> tuple[str, str, int | None]:
+    if isinstance(value, (tuple, list)) and len(value) >= 3:
+        status, reported, exit_code = value[:3]
+        return (str(status), str(reported),
+                exit_code if isinstance(exit_code, int)
+                and not isinstance(exit_code, bool) else None)
+    status, reported = value
+    return str(status), str(reported), None
 
 
 def _remove_stale_jobs(work_dir: Path, max_age_s: float = STALE_JOB_S) -> None:

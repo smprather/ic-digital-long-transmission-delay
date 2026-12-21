@@ -26,8 +26,8 @@ grep " INFO " <run-log>                   # the narrative
 
 - WARNING first: failed probes, discarded polarity fixes, refused
   unauthenticated pilot peers, pilots that fell back to files, unreadable
-  collateral paths, rejected pilot submissions, and waiting work failed
-  after 3 bsub rejections.
+  collateral paths, rejected pilot submissions, pilots that exited before
+  connecting, and waiting work failed after 3 bsub rejections.
 - INFO second: `route ...`, `starting at N=...`,
   `N=...: worst ... (limit ...) pass/over`, `done: <status> ...`,
   `coarse search unavailable; searching at configured accuracy: ...` (the
@@ -109,7 +109,8 @@ winner, 1 without), only `cancelled`/Ctrl-C is 130.
 `doctor --local` (adds a 1-stage sample probe) before a full `doctor`
 (adds the farm probe when `[execution.lsf]` is enabled and reports
 `pilot_idle_min`, bsub -ptl support, and for pilots the 1-pilot connect
-test, round-trip latency, fallback reason, unreadable collateral paths
+test, round-trip latency, fallback reason, unreadable collateral paths,
+a pilot that exits before connecting (job id, exit status, scheduler log),
 and the scheduler calls made during the sample). The error
 hint printed under a bad config names the exact `check` command.
 `longhaul help config` lists the traps; `docs/config-guide.md` in the
@@ -128,18 +129,26 @@ request with `LSF rejected the pilot job 3 times: ...; check
 [execution.lsf] queue/project/resources (longhaul doctor)`, and a new
 request retries one submission (a success resets the counter).
 Pilots use an authenticated TCP
-endpoint (`pilot_host`, `pilot_port`, `<pool>/endpoint.json`,
-`<pool>/secret`): the deck and run-root files travel in the work message
-(PDK collateral outside the run root must be readable at the same path
-on the execution host; the run root itself may be local disk), and a
+endpoint (`pilot_host`, `pilot_port`): TCP jobs are submitted inline with
+`--tcp HOST:PORT --nonce N --idle-min M --pool-dir ...` and the secret only in
+the bsub process environment (`LONGHAUL_PILOT_SECRET`, hex), while
+`<pool>/endpoint.json` and `<pool>/secret` are for the file-queue fallback.
+The deck and run-root files travel in the work message (PDK collateral
+outside the run root must be readable at the same path on the execution host;
+the run root itself may be local disk, but the `-oo` scheduler log then lands
+on the execution host and a pilot that exits before connecting is reported
+with its job id, exit status and that path). A
 pilot that cannot connect/authenticate within 30 s falls back to the
 file queue with counter heartbeats (`<pool>/session.heartbeat`,
-`<pool>/claimed/<pilot>/heartbeat`; unchanged for 60 s = dead). The GUI
+`<pool>/claimed/<pilot>/heartbeat`; unchanged for 60 s = dead); that fallback
+needs the pool directory on a shared filesystem. The GUI
 status bar shows `LSF pilots <running>/<max_jobs> running · <pending>
 pending` (plus `· <n> via files` when pilots fell back); CLI exit and
 session close send `stop` and bkill pending/running pilots. `bjobs` is
 batched and rare (only unconnected submitted pilots, at most once per
-5 minutes plus once 30 s after initial fill).
+5 minutes plus a first check 30 s after each burst); when all submitted pilots
+end without ever connecting, waiting requests fail at once with their job ids
+and exit statuses.
 
 ## 6. Rerun expectations
 
