@@ -20,7 +20,7 @@ from pathlib import Path
 
 from longhaul import config_update, outputs
 from longhaul.accurate import AccurateComparison, accurate_solve
-from longhaul.config import ACCURATE_MESH_PIECES
+from longhaul.config import ACCURATE_MESH_PIECES, GUI_THEMES, read_gui_theme
 from longhaul.calibrate import calibrate
 from longhaul.doctor import JOB_NAME_PLACEHOLDER, Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
@@ -1012,7 +1012,12 @@ def _gui(args) -> int:
         isolate_from_desktop()
         app = QApplication([sys.argv[0]])
     assert isinstance(app, QApplication)
-    install_theme(app)
+    theme_override = getattr(args, "theme", None)
+    startup_theme = theme_override
+    if startup_theme is None:
+        config_path = getattr(args, "config", None)
+        startup_theme = read_gui_theme(config_path) if config_path is not None else None
+    install_theme(app, startup_theme)
     # The study files first: a bad one needs no tools. `demo --gui` has none.
     # The loading window shows at once; a failed load exits the app with 1
     # (recorded on the session), which still maps to `_fail`'s exit code.
@@ -1029,7 +1034,8 @@ def _gui(args) -> int:
                          run=getattr(args, "_run", None),
                          log_path=getattr(args, "_log_path", None),
                          resume_state=getattr(args, "_resume_state", None),
-                         cache_from=cache_from or ())
+                         cache_from=cache_from or (),
+                         theme=theme_override)
     echoed_cache_from = False
 
     def echo_cache_from(report) -> None:
@@ -1212,6 +1218,8 @@ def _parser() -> argparse.ArgumentParser:
                            help="refuse a replay whose settings changed")
             p.add_argument("--json", action="store_true", help="print the best design as JSON")
         if name == "gui":
+            p.add_argument("--theme", choices=GUI_THEMES, default=None,
+                           help="desktop color theme for this session (default: [gui] theme, else longhaul)")
             p.add_argument("--resume", type=Path, default=None, metavar="RUN_DIR",
                            help="resume a previous GUI run directory (requires matching version)")
             p.add_argument("--resume-last", action="store_true",

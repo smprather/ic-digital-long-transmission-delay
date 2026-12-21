@@ -33,14 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.gui.desktop import open_with_desktop_handler
-from longhaul.gui.theme import (
-    ACCENT,
-    ERROR,
-    MUTED,
-    SELECTION,
-    WARNING,
-    mono_font,
-)
+from longhaul.gui.theme import current_theme, mono_font
 
 MAX_BLOCKS = 20_000
 MAX_TAIL_READ_BYTES = 16 * 1024 * 1024
@@ -88,30 +81,18 @@ def _fmt(color: str, *, bold: bool = False, bg: str | None = None) -> QTextCharF
     return fmt
 
 
-def _palette_tokens(palette: QPalette) -> dict[str, str]:
-    dark = palette.color(QPalette.ColorRole.Base).lightness() < 128
-    if dark:
-        return {
-            "error": ERROR,
-            "warning": WARNING,
-            "accent": ACCENT,
-            "muted": MUTED,
-            "kv": "#8ec5ff",
-            "match_bg": "#4d4018",
-            "match_fg": "#f9e79f",
-            "current_bg": "#d49b24",
-            "current_fg": "#0c1421",
-        }
+def _palette_tokens(palette: QPalette | None = None) -> dict[str, str]:
+    theme = current_theme()
     return {
-        "error": "#b91c1c",
-        "warning": "#b45309",
-        "accent": "#0f766e",
-        "muted": "#64748b",
-        "kv": "#1d4ed8",
-        "match_bg": "#fef08a",
-        "match_fg": "#1e293b",
-        "current_bg": "#f59e0b",
-        "current_fg": "#111827",
+        "error": theme.error,
+        "warning": theme.warning,
+        "accent": theme.accent,
+        "muted": theme.muted,
+        "kv": theme.log_kv,
+        "match_bg": theme.log_match_bg,
+        "match_fg": theme.log_match_fg,
+        "current_bg": theme.log_current_bg,
+        "current_fg": theme.log_current_fg,
     }
 
 
@@ -712,7 +693,7 @@ class LogViewerWindow(QWidget):
         QShortcut(QKeySequence("Shift+F3"), self, self._find_prev)
 
         # Style highlight hint on invalid selection contrast
-        self.setProperty("selectionColor", SELECTION)
+        self.setProperty("selectionColor", current_theme().selection)
 
     def _focus_search(self) -> None:
         self.search_edit.setFocus()

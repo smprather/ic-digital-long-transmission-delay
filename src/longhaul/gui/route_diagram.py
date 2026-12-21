@@ -37,7 +37,13 @@ from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 from longhaul import outputs
 from longhaul.gui import format as gui_format
-from longhaul.gui.theme import MONO_FONTS, UI_FONTS, install_fonts
+from longhaul.gui.theme import (
+    MONO_FONTS,
+    SchematicColors,
+    UI_FONTS,
+    current_theme,
+    install_fonts,
+)
 from longhaul.model import applied_vdd, wire_geometry
 from longhaul.sides import Aggressor, SideRoutes
 
@@ -117,88 +123,6 @@ class DiagramOmission:
         if self.first == self.last:
             return f"Stage {self.first}"
         return f"Stages {self.first}\u2013{self.last}"
-
-
-@dataclass(frozen=True)
-class SchematicColors:
-    """Theme-aware colors shared by the widget and the PNG/SVG exports."""
-
-    bg: QColor
-    panel: QColor
-    panel_border: QColor
-    victim: QColor
-    neighbor: QColor
-    outer: QColor
-    shield: QColor
-    static0: QColor
-    coupling: QColor
-    outer_coupling: QColor
-    ink: QColor
-    muted: QColor
-    grid: QColor
-    is_dark: bool
-
-    @classmethod
-    def dark(cls) -> SchematicColors:
-        return cls(
-            bg=QColor("#101826"),
-            panel=QColor("#162235"),
-            panel_border=QColor("#73ead3"),
-            victim=QColor("#73ead3"),
-            neighbor=QColor("#7aa2f7"),
-            outer=QColor("#697e9c"),
-            shield=QColor("#8ca2bb"),
-            static0=QColor("#9aa8be"),
-            coupling=QColor("#f2b866"),
-            outer_coupling=QColor("#9e8355"),
-            ink=QColor("#e6edf7"),
-            muted=QColor("#a8bbd2"),
-            grid=QColor("#293a50"),
-            is_dark=True,
-        )
-
-    @classmethod
-    def light(cls) -> SchematicColors:
-        return cls(
-            bg=QColor("#ffffff"),
-            panel=QColor("#f4f7fb"),
-            panel_border=QColor("#0b7a6b"),
-            victim=QColor("#0b7a6b"),
-            neighbor=QColor("#2354b5"),
-            outer=QColor("#718096"),
-            shield=QColor("#526075"),
-            static0=QColor("#5b6b80"),
-            coupling=QColor("#b86206"),
-            outer_coupling=QColor("#9c7844"),
-            ink=QColor("#141e2e"),
-            muted=QColor("#47576e"),
-            grid=QColor("#cbd5e1"),
-            is_dark=False,
-        )
-
-    @classmethod
-    def from_palette(cls, palette: QPalette | None) -> SchematicColors:
-        if palette is None:
-            return cls.dark()
-        surface = palette.color(QPalette.ColorRole.Window)
-        return cls.dark() if surface.lightness() < 128 else cls.light()
-
-    def for_role(self, role: str) -> QColor:
-        if role == "victim":
-            return self.victim
-        if role in ("outer_left", "outer_right", "outer"):
-            return self.outer
-        if role == "shield":
-            return self.shield
-        if role == "static0":
-            return self.static0
-        if role in ("left", "right", "neighbor"):
-            return self.neighbor
-        if role == "coupling":
-            return self.coupling
-        if role == "outer_coupling":
-            return self.outer_coupling
-        return self.ink
 
 
 def _resolved_decap_name(tech, rf, route) -> str:
@@ -2699,7 +2623,7 @@ class RouteDiagramWidget(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        colors = SchematicColors.from_palette(self.palette())
+        colors = current_theme().schematic
         if self._data is None or self._shown is None:
             painter.setPen(colors.muted)
             painter.drawText(QRectF(0, 0, self.width(), self.height()),

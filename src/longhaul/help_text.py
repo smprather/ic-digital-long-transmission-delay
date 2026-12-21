@@ -196,7 +196,10 @@ quit now)`; a second Ctrl-C exits at once with 130, killing in-flight
 work and keeping the journal of finished rows).
 Its default solves include the coarse search. See 'longhaul help studies'.""",
     "gui": f"""\
-Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
+Opens the desktop GUI. --theme NAME (longhaul or racing) chooses the
+session's color theme, overriding [gui] theme without writing the file;
+View > Theme saves [gui] theme and reloads the window like Reload config.
+--resume RUN_DIR reopens a previous GUI run
 (reusing its probe cache; exact version match required) and cannot be
 combined with --root/--solve/--sweep/--opt. --resume-last resumes the
 latest saved GUI session under the workspace runs directory.
@@ -399,7 +402,10 @@ Traps that cost agents the most time:
     divisor, 1-10 ps). Both keys accept scalar or per-layer tables
     ([path.mesh_rc_fraction], [solve.tran_step_divisor]: default plus
     layer names; unknown layers error and suggest check).
-  * [gui] optimize_column_order / optimize_hidden_columns are stable
+  * [gui] theme = "longhaul" (default) or "racing" selects the desktop
+    palette (--theme overrides one session; View > Theme saves [gui] theme
+    and reloads). Unknown names warn naming the valid themes and use the
+    default. [gui] optimize_column_order / optimize_hidden_columns are stable
     Optimize table column ids only (the Optimize tab's Columns button or
     Tools > Configure config.toml > Optimize Table); unknown ids warn once
     and are ignored, check --update removes them, and [gui] never enters

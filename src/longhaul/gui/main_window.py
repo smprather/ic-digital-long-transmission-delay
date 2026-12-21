@@ -24,6 +24,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QAction,
+    QActionGroup,
     QCloseEvent,
     QFont,
     QGuiApplication,
@@ -88,7 +89,7 @@ from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.solve_report import default_report_filename, export_solve_report
 from longhaul.gui.solve_waveform import draw_solve_waveform
 from longhaul.gui.sweep_tab import SweepTab
-from longhaul.gui.theme import PLOT_STYLE
+from longhaul.gui.theme import THEMES, current_theme, install_theme
 from longhaul.gui.widgets import (
     ABOVE_DENSITY_HELP,
     ABOVE_SCALE_HELP,
@@ -338,6 +339,8 @@ class MainWindow(QMainWindow):
         self._reload_loaded = None
         self._reload_error = None
         self._reload_config_notice: str | None = None
+        self._theme_actions: dict[str, QAction] = {}
+        self._theme_group: QActionGroup | None = None
         self.netlist_windows: list[NetlistWindow] = []
         self._reload_panel: LoadProgressPanel | None = None
         self._reload_progress: QtLoadProgress | None = None
@@ -1185,6 +1188,23 @@ class MainWindow(QMainWindow):
         self._reload_action.setEnabled(self.session is not None)
         file_menu.addAction(self._reload_action)
         file_menu.addAction("Quit", self.close)
+        view_menu = menu_bar.addMenu("View")
+        assert view_menu is not None
+        theme_menu = view_menu.addMenu("Theme")
+        assert theme_menu is not None
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        active_theme = current_theme().name
+        for name, theme in THEMES.items():
+            action = QAction(theme.label, self)
+            action.setCheckable(True)
+            action.setChecked(name == active_theme)
+            action.triggered.connect(
+                lambda *_a, chosen=name: self._on_theme_action(chosen))
+            group.addAction(action)
+            theme_menu.addAction(action)
+            self._theme_actions[name] = action
+        self._theme_group = group
         tools_menu = menu_bar.addMenu("Tools")
         assert tools_menu is not None
         tools_menu.addAction("Configure config.toml…", self.open_config_dialog)
@@ -1192,6 +1212,44 @@ class MainWindow(QMainWindow):
         help_menu = menu_bar.addMenu("Help")
         assert help_menu is not None
         help_menu.addAction("About longhaul", self._about)
+
+    def _sync_theme_actions(self) -> None:
+        active = current_theme().name
+        for name, action in self._theme_actions.items():
+            action.setChecked(name == active)
+
+    def _on_theme_action(self, name: str) -> None:
+        """View > Theme: save `[gui] theme` and apply it via the reload path."""
+        if name not in THEMES:
+            return
+        if self._reload_worker is not None or self._closing:
+            self._sync_theme_actions()
+            return
+        if current_theme().name == name:
+            self._sync_theme_actions()
+            return
+        if self.session is None:
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                install_theme(app, name)
+            self._sync_theme_actions()
+            return
+        if not self._confirm_busy_for_reload():
+            self._sync_theme_actions()
+            return
+        try:
+            config_update.update_gui_theme(self.session.config_path, name)
+        except (ConfigError, OSError, ValueError) as error:
+            message = (f"Saving the theme to {self.session.config_path} failed:\n"
+                       f"{error}")
+            if isinstance(error, ConfigError):
+                message += "\n" + config_update.config_hint(self.session.config_path)
+            QMessageBox.warning(self, "Theme", message)
+            self._sync_theme_actions()
+            return
+        self.session.theme_override = None
+        self.session._theme_pending = name
+        self._start_reload()
 
     def _about(self) -> None:
         QMessageBox.about(
@@ -2256,7 +2314,7 @@ class MainWindow(QMainWindow):
         self.panel_scroll.setVisible(False)
         self.summary_metrics.set_rows([])
         self.summary_metrics.setVisible(False)
-        style = PLOT_STYLE
+        style = current_theme().plot
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         ax.set_xticks([])
@@ -2495,7 +2553,7 @@ class MainWindow(QMainWindow):
         deck's own definitions, so this plot and the schematic describe one design."""
         self._wave_state = ("result", (result, tech))
         self.wave_axes, self.side_axes, _has_data = draw_solve_waveform(
-            self.wave_figure, result, tech, PLOT_STYLE)
+            self.wave_figure, result, tech, current_theme().plot)
         self._apply_wave_layout()
 
     def _copy_text(self) -> None:
@@ -2711,6 +2769,17 @@ class MainWindow(QMainWindow):
                 or any(w.isRunning() for w in self._workers)
                 or self.sweep_tab.preview_busy)
 
+    def _confirm_busy_for_reload(self) -> bool:
+        """Ask before stopping running work; a plain reload needs no question."""
+        if not self._busy_for_reload():
+            return True
+        answer = QMessageBox.question(
+            self, "Reload config",
+            "Reloading stops the running jobs. Reload anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Yes and not self._closing
+
     def _on_reload(self) -> None:
         """File > Reload config: re-read through the session, on a worker thread.
 
@@ -2720,14 +2789,14 @@ class MainWindow(QMainWindow):
         """
         if self.session is None or self._reload_worker is not None:
             return
-        if self._busy_for_reload():
-            answer = QMessageBox.question(
-                self, "Reload config",
-                "Reloading stops the running jobs. Reload anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel)
-            if answer != QMessageBox.StandardButton.Yes or self._closing:
-                return
+        if not self._confirm_busy_for_reload():
+            return
+        self._start_reload()
+
+    def _start_reload(self) -> None:
+        """Start the reload worker; the caller has checked and prompted already."""
+        if self.session is None or self._reload_worker is not None:
+            return
         self._reload_action.setEnabled(False)
         self._reload_config_notice = config_update.config_notice_gui(
             self.session.config_path)

@@ -16,7 +16,7 @@ from PyQt6.QtCore import QCoreApplication, Qt, QThread, pyqtSignal
 from longhaul import config_update
 from longhaul.cache import run_settings
 from longhaul.cache_from import attach, resolve_cache_from
-from longhaul.config import load_config
+from longhaul.config import DEFAULT_GUI_THEME, load_config, read_gui_theme
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import LibertyCache
 from longhaul.load_progress import LoadProgress
@@ -61,8 +61,11 @@ class GuiSession:
                  run: RunPaths | None = None,
                  log_path: Path | None = None,
                  resume_state: dict | None = None,
-                 cache_from: Sequence[str] = ()) -> None:
+                 cache_from: Sequence[str] = (),
+                 theme: str | None = None) -> None:
         self.config_path = Path(config_path)
+        self.theme_override = theme
+        self._theme_pending: str | None = None
         self.solve_path = Path(solve_path) if solve_path is not None else None
         self.sweep_path = Path(sweep_path) if sweep_path is not None else None
         self.opt_path = Path(opt_path) if opt_path is not None else None
@@ -237,6 +240,17 @@ class GuiSession:
             self.cache_from_report = None
         return tech, solve_file, sweep, problem
 
+    def _apply_theme(self, name: str | None) -> None:
+        """Install the chosen theme when it differs from the active one."""
+        from PyQt6.QtWidgets import QApplication
+
+        from longhaul.gui.theme import THEMES, current_theme, install_theme
+
+        themed = name if isinstance(name, str) and name in THEMES else DEFAULT_GUI_THEME
+        app = QApplication.instance()
+        if isinstance(app, QApplication) and current_theme().name != themed:
+            install_theme(app, themed)
+
     def open_window(self, loaded: Loaded | None = None, **window_kwargs):
         """Build the window for `loaded` (loading first when not given), preload it."""
         from longhaul.gui.main_window import MainWindow
@@ -253,7 +267,11 @@ class GuiSession:
             tech, solve_file, sweep, problem = loaded
             notice = self._start_config_notice
             self._start_config_notice = None
+        chosen = (self._theme_pending or self.theme_override
+                  or getattr(tech.cfg, "theme", DEFAULT_GUI_THEME))
+        self._apply_theme(chosen)
         window = MainWindow(tech, session=self, **window_kwargs)
+        self._theme_pending = None
         if self._resume_state is not None:
             snapshot, self._resume_state = self._resume_state, None
             window.restore_state(snapshot)
@@ -302,6 +320,7 @@ class GuiSession:
         """
         from longhaul.gui.loading import LoadingWindow, QtLoadProgress
 
+        self._apply_theme(self.theme_override or read_gui_theme(self.config_path))
         self._start_config_notice = config_update.config_notice_gui(self.config_path)
         token = CancelToken()
         progress = QtLoadProgress()

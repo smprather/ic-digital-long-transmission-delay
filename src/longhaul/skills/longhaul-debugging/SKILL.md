@@ -166,6 +166,10 @@ and exit statuses.
   region around the new best without refitting its per-metric surrogates.
   Points already in flight finish. Locks, free knobs, grids and domain cannot
   change during a run.
+- The desktop GUI has two palettes: `longhaul` (default) and the dark navy
+  `racing` theme. `gui --theme NAME` overrides `[gui] theme` for one session;
+  **View > Theme** saves `[gui] theme` (numbered `.bak`) and applies it via
+  the same reload path as File > Reload config.
 - Separate CLI invocations never share probe caches: `cached: 0` on a
   rerun is normal, not a bug. Reuse happens within one run, a GUI
   session, or `gui --resume <run-dir>`. Optimize resume restores rows in

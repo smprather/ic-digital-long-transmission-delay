@@ -68,7 +68,7 @@ from longhaul.gui.labels import (
 )
 from longhaul.gui.session import format_log_link
 from longhaul.gui.side_routes import SideRoutesEditor
-from longhaul.gui.theme import PLOT_STYLE
+from longhaul.gui.theme import current_theme
 from longhaul.gui.widgets import (
     DENSITY_UNSUPPORTED_HELP,
     FOX_DENSITY_HELP,
@@ -915,7 +915,7 @@ class SweepTab(QWidget):
         self._count_timer.setInterval(COUNT_MS)
         self._count_timer.timeout.connect(self._preview_count)
 
-        self.legend_figure = Figure(figsize=(6, 0.8), facecolor=PLOT_STYLE.figure)
+        self.legend_figure = Figure(figsize=(6, 0.8), facecolor=current_theme().plot.figure)
         self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
         self.legend_canvas.installEventFilter(self)
         self.legend_canvas.setFixedHeight(70)
@@ -2201,7 +2201,8 @@ class SweepTab(QWidget):
         for name in wanted:
             canvas = previous.get(name)
             if canvas is None:
-                canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3), facecolor=PLOT_STYLE.figure))
+                canvas = FigureCanvasQTAgg(
+                    Figure(figsize=(4, 3), facecolor=current_theme().plot.figure))
                 canvas.installEventFilter(self)
                 canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
                 canvas.mpl_connect("button_press_event",
@@ -2293,7 +2294,7 @@ class SweepTab(QWidget):
         run = self._shown
         if run is None:
             return
-        style = PLOT_STYLE
+        style = current_theme().plot
         fig.clear()
         draw(fig.add_subplot(), run.plan, run.points, name, style=style)
         if legend:
@@ -2351,7 +2352,7 @@ class SweepTab(QWidget):
             else:
                 self._painted_names.discard(name)
                 self._plots_dirty = True
-        style = PLOT_STYLE
+        style = current_theme().plot
         fig = self.legend_figure
         fig.clear()
         fig.set_facecolor(style.figure)
@@ -2389,7 +2390,7 @@ class SweepTab(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle(outputs.by_name(name).label)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        fig = Figure(figsize=(9, 6), facecolor=PLOT_STYLE.figure)
+        fig = Figure(figsize=(9, 6), facecolor=current_theme().plot.figure)
         canvas = FigureCanvasQTAgg(fig)
         column = QVBoxLayout(dialog)
         column.setContentsMargins(0, 0, 0, 0)

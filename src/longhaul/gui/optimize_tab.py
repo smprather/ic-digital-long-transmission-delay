@@ -106,7 +106,7 @@ from longhaul.gui.table_filter import (
 from longhaul.gui.table_filter import (
     Range as FilterRange,
 )
-from longhaul.gui.theme import BORDER, PLOT_STYLE
+from longhaul.gui.theme import current_theme
 from longhaul.gui.widgets import (
     ABOVE_DENSITY_HELP,
     ABOVE_SCALE_HELP,
@@ -433,7 +433,7 @@ def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
     return f"{rng.min:g}:{rng.max:g}:{rng.step:g}"
 
 
-_PADLOCK_ICONS: dict[bool, QIcon] = {}
+_PADLOCK_ICONS: dict[tuple[str, bool], QIcon] = {}
 
 
 def _padlock_icon(open_: bool) -> QIcon:
@@ -441,7 +441,9 @@ def _padlock_icon(open_: bool) -> QIcon:
     legs sit in the body, the open one's swings clear of it, so the two states
     are unmistakable at button size. Drawn rather than taken from the icon
     theme, whose open/closed pair often differs by a hair (or is missing)."""
-    cached = _PADLOCK_ICONS.get(open_)
+    theme = current_theme()
+    key = (theme.name, open_)
+    cached = _PADLOCK_ICONS.get(key)
     if cached is not None:
         return cached
     pix = QPixmap(48, 48)
@@ -460,27 +462,26 @@ def _padlock_icon(open_: bool) -> QIcon:
             painter.drawLine(15, 16, 15, 25)
             painter.drawLine(33, 16, 33, 25)
 
-    # A light shackle on a dark halo, so its top reads on a dark button face
-    # as well as a light one.
-    halo = QPen(QColor("#10151a"))
+    # A light shackle on a dark halo, so its top reads on the button face.
+    halo = QPen(QColor(theme.padlock_halo))
     halo.setWidthF(7.0)
     halo.setCapStyle(Qt.PenCapStyle.RoundCap)
     draw_shackle(halo)
-    shackle = QPen(QColor("#f5f7f9"))
+    shackle = QPen(QColor(theme.padlock_shackle))
     shackle.setWidthF(4.0)
     shackle.setCapStyle(Qt.PenCapStyle.RoundCap)
     draw_shackle(shackle)
-    body_colour = QColor("#12a594")  # same teal either state; the shackle shows it
-    painter.setPen(QPen(QColor("#10151a"), 2.5))
+    body_colour = QColor(theme.padlock_body)  # same body either state
+    painter.setPen(QPen(QColor(theme.padlock_halo), 2.5))
     painter.setBrush(body_colour)
     painter.drawRoundedRect(QRectF(12, 24, 24, 18), 3, 3)
     painter.setPen(QPen(Qt.PenStyle.NoPen))
-    painter.setBrush(QColor("#10151a"))
+    painter.setBrush(QColor(theme.padlock_halo))
     painter.drawEllipse(QRectF(21, 28, 6, 6))
     painter.drawPolygon(QPoint(23, 32), QPoint(25, 32), QPoint(24, 37))
     painter.end()
     icon = QIcon(pix)
-    _PADLOCK_ICONS[open_] = icon
+    _PADLOCK_ICONS[key] = icon
     return icon
 
 
@@ -1690,7 +1691,8 @@ class OptimizeTab(QWidget):
         overlay.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         overlay.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         overlay.setFrameShape(QFrame.Shape.NoFrame)
-        overlay.setStyleSheet(f"QTableView {{ border: none; border-right: 1px solid {BORDER}; }}")
+        overlay.setStyleSheet(
+            f"QTableView {{ border: none; border-right: 1px solid {current_theme().border}; }}")
         overlay.verticalHeader().setVisible(False)
 
         rank_hdr = overlay.horizontalHeader()
@@ -3946,7 +3948,8 @@ class HoverCard:
     def html(self) -> str:
         """The card as Qt rich text: a title, two tables and a small locked line."""
         e = html.escape
-        muted, accent = PLOT_STYLE.muted, PLOT_STYLE.accent
+        plot = current_theme().plot
+        muted, accent = plot.muted, plot.accent
         tags = "".join(f"&nbsp;&nbsp;<span style='color:{accent}'>{e(t)}</span>"
                        for t in self.tags)
         parts = [f"<div style='font-weight:600'>{e(self.title)}{tags}</div>"]
@@ -3974,7 +3977,7 @@ class HoverCard:
             parts.append(f"<div style='color:{muted}; font-size:8pt; margin-top:5px'>"
                          "Locked: " + "<br>".join(e(line) for line in lines) + "</div>")
         if self.rejections:
-            parts.append(f"<div style='color:{PLOT_STYLE.failed}; margin-top:4px'>"
+            parts.append(f"<div style='color:{plot.failed}; margin-top:4px'>"
                          f"rejected: {e('; '.join(self.rejections))}</div>")
         return "".join(parts)
 
@@ -4082,13 +4085,14 @@ def _colour_points(colour: _Column, points: list[ScoredCandidate]):
     colours, gets a continuous scale; anything else gets one colour per value."""
     if not points:
         return (), None
+    plot = current_theme().plot
     if colour.plot is not None:
         values = [colour.plot(v) for v in points]
         distinct = {value for value in values if value is not None}
-        if colour.heat or len(distinct) > len(PLOT_STYLE.series):
+        if colour.heat or len(distinct) > len(plot.series):
             known = [value for value in values if value is not None and math.isfinite(value)]
             if not known:  # e.g. scores before the reference design is in
-                return (PLOT_STYLE.muted,) * len(points), None
+                return (plot.muted,) * len(points), None
             low, high = min(known), max(known)
             return (tuple(heat_colours(values, low, high)),
                     HeatKey(colour.header, low, high, integer=colour.integer))

@@ -22,6 +22,9 @@ from longhaul.errors import ConfigError
 from longhaul.logging_setup import logger
 from longhaul.run_dir import current_run_paths
 
+DEFAULT_GUI_THEME = "longhaul"
+GUI_THEMES = ("longhaul", "racing")
+
 
 @dataclass(frozen=True)
 class Range:
@@ -263,7 +266,9 @@ class Config:
     reduce_merge_key_params: tuple[str, ...] = ()
     reduce_merge_bucket: int = 0
     reduce_merge_sort_param: str = ""
-    # [gui]: Optimize results table columns; never part of the simulation or keys.
+    # [gui]: desktop theme and Optimize results table columns; never part of
+    # the simulation or keys.
+    theme: str = DEFAULT_GUI_THEME
     optimize_column_order: tuple[str, ...] = ()
     optimize_hidden_columns: tuple[str, ...] = ()
     # Internal mesh overrides (never TOML keys): accurate solve's >=10 pieces
@@ -1142,6 +1147,35 @@ def _gui_columns(root: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return known_order, known_hidden
 
 
+def _gui_theme(root: dict) -> str:
+    """`[gui]` desktop theme name; unknown names warn and use the default."""
+    table = _optional_table(root, "gui")
+    if table is None or "theme" not in table:
+        return DEFAULT_GUI_THEME
+    value = table["theme"]
+    if not isinstance(value, str):
+        raise ConfigError("config key gui.theme must be a string")
+    if value not in GUI_THEMES:
+        logger("config").warning(
+            "config [gui] ignores unknown theme %r (valid themes: %s); using %r",
+            value, ", ".join(GUI_THEMES), DEFAULT_GUI_THEME)
+        return DEFAULT_GUI_THEME
+    return value
+
+
+def read_gui_theme(path: Path) -> str:
+    """The config's `[gui]` theme for pre-Qt startup, silently defaulting."""
+    try:
+        root = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return DEFAULT_GUI_THEME
+    table = root.get("gui")
+    if not isinstance(table, dict):
+        return DEFAULT_GUI_THEME
+    value = table.get("theme")
+    return value if isinstance(value, str) and value in GUI_THEMES else DEFAULT_GUI_THEME
+
+
 def _lef_ignore_layers(root: dict) -> tuple[str, ...]:
     """`lef.ignore_layers`: tech-LEF layer names to drop; absent means none."""
     lef = root.get("lef")
@@ -1550,6 +1584,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
 
     merge_options = parse_reduce_merge_options(_table(root, "spice.lpe.reduce"))
     lsf_table = _optional_table(root, "execution.lsf")
+    theme = _gui_theme(root)
     optimize_column_order, optimize_hidden_columns = _gui_columns(root)
     cfg = Config(
         path=path,
@@ -1657,6 +1692,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         decap_count_max=decap_count_max,
         decap_pin_ohms=decap_pin_ohms,
         decap_neighbors_default=decap_neighbors_default,
+        theme=theme,
         optimize_column_order=optimize_column_order,
         optimize_hidden_columns=optimize_hidden_columns,
     )

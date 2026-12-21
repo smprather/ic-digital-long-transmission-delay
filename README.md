@@ -1164,7 +1164,7 @@ carries the same excerpt beside its log path.
 | `longhaul calibrate` | Find the coarsest per-layer `solve.tran_step_divisor` and `path.mesh_rc_fraction` within a tolerance of a fine reference; writes `calibration.md`/`calibration.json` in the run directory and prints a paste-ready TOML snippet (never edits the config). |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, spacing, shielding, driver, N (and limit); restarts until the domain is exhausted or `--max-minutes` elapses. |
-| `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. `--cache-from PATTERN [PATTERN ...]` (glob, quote it; repeatable) attaches earlier runs' probe caches read-only. |
+| `longhaul gui` | Open the PyQt6 interface. `--theme NAME` (`longhaul` or `racing`) overrides `[gui] theme` for this session (default: config, else `longhaul`). `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. `--cache-from PATTERN [PATTERN ...]` (glob, quote it; repeatable) attaches earlier runs' probe caches read-only. |
 | `longhaul help [TOPIC]` | Topic help: `logs`, `results`, `config`, `studies`, `calibration`, `agents`. No topic lists them. Each subcommand's `--help` epilog states its stdout/stderr contract, exit codes and log location. |
 | `longhaul install-skills [PATH]` | Install the bundled `longhaul-debugging` agent skill (`SKILL.md`) into `PATH/.agents/skills/` and `PATH/.claude/skills/` (default: current directory; `--global` for the home directory). `--list` previews the bundled skills and `--dry-run` prints what would be written, both without writing; a modified existing copy is refused unless `--force`. |
 
@@ -1536,14 +1536,18 @@ See [Sweeps](#sweeps).
 
 ```sh
 uv run longhaul gui --config X [--root PATH]
+uv run longhaul gui --config X --theme racing
 uv run longhaul gui --config X --solve solve.toml --sweep sweep.toml --opt optimize.toml
 uv run longhaul gui --resume ./longhaul/runs/<run-id> [--config X]
 uv run longhaul gui --config X --cache-from 'longhaul/runs/*'
 ```
 
-`--root` chooses the workspace umbrella. `--resume` cannot be combined with
-`--root`, `--solve`, `--sweep` or `--opt`; with `--resume`, `--config` is
-optional when the saved snapshot carries `config_path` (pass it to override).
+`--root` chooses the workspace umbrella. `--theme NAME` chooses `longhaul`
+(the default palette) or `racing` (dark navy, red/yellow/silver) for this
+session only, overriding `[gui] theme` without writing the config. `--resume`
+cannot be combined with `--root`, `--solve`, `--sweep` or `--opt`; with
+`--resume`, `--config` is optional when the saved snapshot carries
+`config_path` (pass it to override).
 
 `--solve` loads a Solve file into the Solve tab at startup, before any
 `--sweep`/`--opt` file, so those tabs' first-open Import sees it. `--sweep`
@@ -1605,7 +1609,15 @@ so `--resume` re-expands them and picks up runs finished since; an explicit
 `--cache-from` on resume replaces the stored patterns.
 
 The menu bar holds **File** (Load…, Save, Save as…, Reload config, Quit),
-**Tools** (Configure config.toml…) and **Help** (About longhaul).
+**View** (Theme → Longhaul / Racing), **Tools** (Configure config.toml…)
+and **Help** (About longhaul). The Theme radio items apply the chosen
+palette immediately by saving `[gui] theme` to the config (keeping the
+usual numbered `.bak`) and rebuilding the window through the same reload
+path as File > Reload config, including its running-jobs prompt. The
+selected theme covers the loading window, dialogs, schematic, waveform,
+Sweep plots, Optimize scatter and log viewer; SVG/PNG schematic and report
+exports keep their fixed dark/light export colors. `--theme` overrides the
+config for one session without saving it.
 **Load…**, **Save** and **Save as…** act on the current tab and use the
 standard Open, Save and Save As shortcuts. Each tab's bottom bar has the same
 Save, Save as... and Load... buttons.

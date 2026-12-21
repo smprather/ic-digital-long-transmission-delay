@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.gui import format as gui_format
-from longhaul.gui import theme
+from longhaul.gui.theme import current_theme
 from longhaul.gui.widgets import SIDE_ROUTES_HELP
 from longhaul.model import TrackGeometry
 from longhaul.sides import (
@@ -143,18 +143,19 @@ class TrackPlanView(QWidget):
             return
         g = self._geometry
         text = plan_text(g)
+        theme = current_theme()
         left_rect, victim_rect, right_rect = self.wire_rects()
         xs = self.track_xs()
         # Track centerlines, dashed, behind the wires.
-        pen = QPen(QColor(theme.BORDER))
+        pen = QPen(QColor(theme.border))
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         for x in xs:
             painter.drawLine(QPointF(x, left_rect.top()), QPointF(x, left_rect.bottom()))
         # The three wires at their true widths.
-        painter.setPen(QPen(QColor(theme.BORDER)))
-        for rect, fill in ((left_rect, theme.SELECTION), (victim_rect, theme.ACCENT),
-                           (right_rect, theme.SELECTION)):
+        painter.setPen(QPen(QColor(theme.border)))
+        for rect, fill in ((left_rect, theme.selection), (victim_rect, theme.accent),
+                           (right_rect, theme.selection)):
             painter.setBrush(QColor(fill))
             painter.drawRect(rect)
         palette = self.palette()

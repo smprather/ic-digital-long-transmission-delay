@@ -27,10 +27,12 @@ from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
 from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
-from longhaul.config import LsfSettings, load_config, load_config_text
+from longhaul.config import GUI_THEMES, LsfSettings, load_config, load_config_text
 from longhaul.errors import ConfigError
 from longhaul.study_update import present_study_obsolete_keys, study_remedy
 
+_GUI_THEME_COMMENT = (
+    'Desktop color theme: "longhaul" (default) or "racing".')
 _GUI_COLUMN_COMMENTS = {
     "optimize_column_order": (
         "Optimize results table column ids, first to last.\n"
@@ -585,6 +587,35 @@ def update_gui_columns(
     original = path.read_text(encoding="utf-8")
     doc = _parse_toml_doc(path, original)
     _write_gui_columns(doc, optimize_column_order, optimize_hidden_columns)
+    _write_validated_config(path, original, tomlkit.dumps(doc))
+
+
+def _write_gui_theme(doc: Any, theme: str) -> None:
+    """Set `[gui] theme`, adding the table/key and its comment when new."""
+    if not isinstance(theme, str) or theme not in GUI_THEMES:
+        raise ConfigError(
+            f"config key gui.theme must be one of {', '.join(GUI_THEMES)}, got {theme!r}")
+    option = Option("gui.theme", theme, _GUI_THEME_COMMENT)
+    if "gui" not in doc:
+        _append_table(doc, ("gui",), [option])
+        return
+    gui = _ensure_toml_table(doc, "gui")
+    if "theme" in gui:
+        _set_key_preserving_comments(gui, "theme", theme)
+    else:
+        _add_key(gui, option)
+
+
+def update_gui_theme(path: Path, theme: str) -> None:
+    """Write `[gui] theme`, keeping comments and a numbered `.bak`."""
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} does not exist")
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"{path} is not writable")
+    original = path.read_text(encoding="utf-8")
+    doc = _parse_toml_doc(path, original)
+    _write_gui_theme(doc, theme)
     _write_validated_config(path, original, tomlkit.dumps(doc))
 
 

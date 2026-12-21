@@ -13,7 +13,7 @@ from matplotlib.transforms import blended_transform_factory
 from longhaul import outputs
 from longhaul.active_deck import CycleTiming
 from longhaul.deck import QUIET_S, delay_target_level, stage_edges
-from longhaul.gui.theme import PLOT_STYLE
+from longhaul.gui.theme import LIGHT_PLOT_STYLE, current_theme, export_plot_style
 from longhaul.model import applied_vdd
 from longhaul.solve import SolveResult
 from longhaul.sweep_plot import PlotStyle, apply_style
@@ -29,19 +29,6 @@ THRESHOLD_ROLES = (
     "midpoint", "A input", "B delay target",
     "rise slew low", "rise slew high",
     "fall slew low", "fall slew high",
-)
-
-# High-contrast light plot style aligned with SchematicColors.light().
-LIGHT_PLOT_STYLE = PlotStyle(
-    figure="#ffffff",
-    surface="#f4f7fb",
-    ink="#141e2e",
-    muted="#47576e",
-    grid="#cbd5e1",
-    accent="#0b7a6b",
-    series=("#0b7a6b", "#c05621", "#2354b5", "#6b46c1", "#b83280",
-            "#2f855a", "#975a16", "#2b6cb0"),
-    failed="#c53030",
 )
 
 
@@ -269,13 +256,17 @@ def draw_solve_waveform(
     figure: Figure,
     result: SolveResult,
     tech,
-    style: PlotStyle = PLOT_STYLE,
+    style: PlotStyle | None = None,
 ) -> tuple[object, object | None, bool]:
     """Draw the Solve waveform onto `figure`.
 
-    Returns `(wave_axes, side_axes, has_data)`. Does not call `draw_idle()` or
-    set the layout engine so hidden Qt canvases can defer layout safely.
+    `style` defaults to the active GUI theme's plot style; exports pass their
+    own fixed style. Returns `(wave_axes, side_axes, has_data)`. Does not call
+    `draw_idle()` or set the layout engine so hidden Qt canvases can defer
+    layout safely.
     """
+    if style is None:
+        style = current_theme().plot
     probe = result.probe
     figure.clear()
     vdd = (result.facts.vdd if result.facts is not None else
@@ -387,7 +378,8 @@ def render_waveform_svg(
     figsize: tuple[float, float] = (10.5, 5.4),
 ) -> str | None:
     """Render the Solve waveform to an SVG string, or None when no waveform exists."""
-    style = LIGHT_PLOT_STYLE if theme_mode == "light" else PLOT_STYLE
+    style = (LIGHT_PLOT_STYLE if theme_mode == "light"
+             else export_plot_style(theme_mode))
     figure = Figure(figsize=figsize, dpi=110)
     FigureCanvasSVG(figure)
     _ax, _side_ax, has_data = draw_solve_waveform(figure, result, tech, style)

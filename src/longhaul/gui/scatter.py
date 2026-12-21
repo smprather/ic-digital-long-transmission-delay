@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
 from pyqtgraph.graphicsItems.ScatterPlotItem import Symbols as PG_SYMBOLS
 
 from longhaul.gui.desktop import is_remote_display
-from longhaul.gui.theme import BORDER, CONTROL, PLOT_STYLE
+from longhaul.gui.theme import THEMES, current_theme
 
 DOT_PX = 8.0  # every dot's diameter when nothing sets the size
 DOT_MIN_PX = 5.0  # the smallest sized dot, so a tiny design stays visible
@@ -45,8 +45,9 @@ FIT_HEADROOM = 0.05  # fit leaves this much of the span above and right of the d
 KEY_WIDTH = 168  # the key column beside the plot
 # Vivid plasma-style ramp (cobalt -> violet -> magenta -> orange -> gold)
 # so min-to-max reads with strong hue and luminance contrast against BASE and
-# never blends into the #73ead3 Pareto front or best-design star.
-HEAT_STOPS = ("#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440")
+# never blends into the Pareto front or best-design star. The default-theme
+# alias stays for callers; painting reads current_theme().heat_stops.
+HEAT_STOPS = THEMES["longhaul"].heat_stops
 HEAT_LEVELS = 64  # heat colours are quantized so a large run shares brushes
 SYMBOL_SHAPES: tuple[str, ...] = ("o", "t1", "s", "d", "x", "+")  # circle, triangle, square, diamond, X, +/other
 LABELLED, UNLABELLED = 1.0, None  # a tick level's spacing tells _Axis to label it
@@ -141,27 +142,37 @@ def _mix(a: str, b: str, t: float) -> str:
                        round(ca.blue() + (cb.blue() - ca.blue()) * t)))
 
 
-def heat_colour(fraction: float) -> str:
+def heat_colour(fraction: float, stops: Sequence[str] | None = None) -> str:
     """The heat scale at `fraction` (0..1), quantized to HEAT_LEVELS steps."""
+    stops = current_theme().heat_stops if stops is None else stops
     t = round(min(1.0, max(0.0, fraction)) * (HEAT_LEVELS - 1)) / (HEAT_LEVELS - 1)
-    span = t * (len(HEAT_STOPS) - 1)
-    i = min(int(span), len(HEAT_STOPS) - 2)
-    return _mix(HEAT_STOPS[i], HEAT_STOPS[i + 1], span - i)
+    span = t * (len(stops) - 1)
+    i = min(int(span), len(stops) - 2)
+    return _mix(stops[i], stops[i + 1], span - i)
 
 
 def heat_colours(values: Sequence[float | None], low: float, high: float,
-                 missing: str = PLOT_STYLE.muted) -> list[str]:
+                 missing: str | None = None) -> list[str]:
     """One heat colour per value over [low, high]; a missing value is `missing`."""
+    theme = current_theme()
+    if missing is None:
+        missing = theme.plot.muted
+    stops = theme.heat_stops
     span = high - low
     return [missing if value is None or not math.isfinite(value)
-            else heat_colour(0.5 if span == 0 else (value - low) / span)
+            else heat_colour(0.5 if span == 0 else (value - low) / span, stops)
             for value in values]
 
 
-def category_colours(categories: Sequence, series: Sequence[str] = PLOT_STYLE.series,
-                     toward: str = PLOT_STYLE.ink) -> dict:
+def category_colours(categories: Sequence, series: Sequence[str] | None = None,
+                     toward: str | None = None) -> dict:
     """One colour per category from the plot palette. Past the palette the colours
     repeat lighter, toward the ink, so they stay visible on the dark surface."""
+    plot = current_theme().plot
+    if series is None:
+        series = plot.series
+    if toward is None:
+        toward = plot.ink
     out = {}
     for i, category in enumerate(categories):
         colour = series[i % len(series)]
@@ -455,16 +466,18 @@ class _ColourBar(QWidget):
         return [text for text, _frac in self._ticks()]
 
     def paintEvent(self, _event):
+        theme = current_theme()
+        stops = theme.heat_stops
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         top, x = 6, 4
         gradient = QLinearGradient(0, top + self.BAR_H, 0, top)
-        for i, stop in enumerate(HEAT_STOPS):
-            gradient.setColorAt(i / (len(HEAT_STOPS) - 1), QColor(stop))
-        painter.setPen(QPen(QColor(BORDER), 1))
+        for i, stop in enumerate(stops):
+            gradient.setColorAt(i / (len(stops) - 1), QColor(stop))
+        painter.setPen(QPen(QColor(theme.border), 1))
         painter.setBrush(gradient)
         painter.drawRect(QRectF(x, top, self.BAR_W, self.BAR_H))
-        painter.setPen(QColor(PLOT_STYLE.ink))
+        painter.setPen(QColor(theme.plot.ink))
         font = QFont(painter.font())
         font.setPointSizeF(max(7.0, font.pointSizeF() - 1))
         painter.setFont(font)
@@ -492,7 +505,8 @@ class _KeyPanel(QScrollArea):
         self._layout.setSpacing(2)
         self.setWidget(self._body)
         self.help = QLabel(NAVIGATION_HELP)
-        self.help.setStyleSheet(f"color: {PLOT_STYLE.muted}; font-size: 8pt;")
+        self.help.setStyleSheet(
+            f"color: {current_theme().plot.muted}; font-size: 8pt;")
         self._texts: list[str] = []
         self._dynamic: list[QWidget] = []
         self._signature: tuple | None = None  # what the shown key displays
@@ -521,6 +535,7 @@ class _KeyPanel(QScrollArea):
             widget.setParent(None)
             widget.deleteLater()
         self._dynamic, self._texts = [], []
+        plot = current_theme().plot
         at = 0
 
         def add(widget: QWidget) -> None:
@@ -561,18 +576,18 @@ class _KeyPanel(QScrollArea):
         if scene.size_key is not None:
             title(f"Size: {scene.size_key.title}")
             for text, diameter in scene.size_key.entries:
-                row(_Swatch("dot", PLOT_STYLE.muted, diameter), text)
+                row(_Swatch("dot", plot.muted, diameter), text)
         if scene.symbol_key is not None:
             title(f"Symbol: {scene.symbol_key.title}")
             for label, sym in scene.symbol_key.entries:
-                row(_Swatch("symbol", PLOT_STYLE.ink, 10.0, symbol=sym), label)
+                row(_Swatch("symbol", plot.ink, 10.0, symbol=sym), label)
         if scene.items:
             title("Marks")
-            row(_Swatch("ring", PLOT_STYLE.ink, 12), "selected row")
+            row(_Swatch("ring", plot.ink, 12), "selected row")
             if scene.best is not None:
-                row(_Swatch("star", PLOT_STYLE.accent, 14), "best design")
+                row(_Swatch("star", plot.accent, 14), "best design")
             if scene.front:
-                row(_Swatch("line", PLOT_STYLE.accent), "front of these two axes")
+                row(_Swatch("line", plot.accent), "front of these two axes")
         if scene.hidden:
             if scene.hidden == 1:
                 text = "1 point at or below zero is not on the log axis."
@@ -580,7 +595,7 @@ class _KeyPanel(QScrollArea):
                 text = f"{scene.hidden} points at or below zero are not on the log axis."
             note = QLabel(text)
             note.setWordWrap(True)
-            note.setStyleSheet(f"color: {PLOT_STYLE.muted}; font-size: 8pt;")
+            note.setStyleSheet(f"color: {plot.muted}; font-size: 8pt;")
             self._texts.append(note.text())
             add(note)
 
@@ -595,9 +610,10 @@ class _HoverCard(QLabel):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setTextFormat(Qt.TextFormat.RichText)
+        theme = current_theme()
         self.setStyleSheet(
-            f"QLabel {{ background: {CONTROL}; color: {PLOT_STYLE.ink};"
-            f" border: 1px solid {BORDER}; border-radius: 4px; padding: 6px 8px; }}")
+            f"QLabel {{ background: {theme.control}; color: {theme.plot.ink};"
+            f" border: 1px solid {theme.border}; border-radius: 4px; padding: 6px 8px; }}")
         self.hide()
 
     def show_beside(self, html: str, anchor: QPoint) -> None:
@@ -647,13 +663,15 @@ class ScatterView(QWidget):
         self.vb = _ViewBox()
         self.vb.setMenuEnabled(False)
         self.vb.disableAutoRange()
-        self.vb.rbScaleBox.setPen(pg.mkPen(PLOT_STYLE.accent, width=1))
-        self.vb.rbScaleBox.setBrush(pg.mkBrush(QColor(PLOT_STYLE.accent).red(),
-                                               QColor(PLOT_STYLE.accent).green(),
-                                               QColor(PLOT_STYLE.accent).blue(), 40))
+        theme = current_theme()
+        style = theme.plot
+        self.vb.rbScaleBox.setPen(pg.mkPen(style.accent, width=1))
+        self.vb.rbScaleBox.setBrush(pg.mkBrush(QColor(style.accent).red(),
+                                               QColor(style.accent).green(),
+                                               QColor(style.accent).blue(), 40))
         self.vb.sigRangeChangedManually.connect(self._on_manual_range)
         self.plot = pg.PlotWidget(viewBox=self.vb, enableMenu=False,
-                                  background=PLOT_STYLE.surface,
+                                  background=style.surface,
                                   axisItems={"left": _Axis("left"),
                                              "bottom": _Axis("bottom")})
         self.plot.setMinimumHeight(220)
@@ -666,8 +684,8 @@ class ScatterView(QWidget):
         tick_font.setPointSizeF(max(7.0, tick_font.pointSizeF() - 1))
         for name in ("left", "bottom"):
             axis = self.plot_item.getAxis(name)
-            axis.setPen(pg.mkPen(PLOT_STYLE.grid))
-            axis.setTextPen(pg.mkPen(PLOT_STYLE.ink))
+            axis.setPen(pg.mkPen(style.grid))
+            axis.setTextPen(pg.mkPen(style.ink))
             axis.enableAutoSIPrefix(False)
             # Major and minor ticks; the finest level crowds a small plot.
             axis.setStyle(tickFont=tick_font, maxTickLevel=1)
@@ -676,24 +694,24 @@ class ScatterView(QWidget):
         for k in range(8):
             line = pg.InfiniteLine(
                 angle=90 if k < 4 else 0, movable=False,
-                pen=pg.mkPen(PLOT_STYLE.grid, width=1))
+                pen=pg.mkPen(style.grid, width=1))
             line.setZValue(-10)
             line.hide()
             self.plot_item.addItem(line)
             self._empty_grid_lines.append((k < 4, line))
 
         self._front = pg.PlotCurveItem(
-            pen=pg.mkPen(PLOT_STYLE.accent, width=1.3, style=Qt.PenStyle.DashLine))
+            pen=pg.mkPen(style.accent, width=1.3, style=Qt.PenStyle.DashLine))
         self._front.setZValue(1)
         self._dots = pg.ScatterPlotItem(pen=None, symbol="o")
         self._dots.setZValue(2)
         self._best = pg.ScatterPlotItem(symbol="star", brush=None,
-                                        pen=pg.mkPen(PLOT_STYLE.accent, width=1.8))
+                                        pen=pg.mkPen(style.accent, width=1.8))
         self._best.setZValue(4)
         self._ring = pg.ScatterPlotItem(symbol="o", brush=None,
-                                        pen=pg.mkPen(PLOT_STYLE.ink, width=2.0))
+                                        pen=pg.mkPen(style.ink, width=2.0))
         self._ring.setZValue(5)
-        self._message = pg.TextItem(color=PLOT_STYLE.muted, anchor=(0.5, 0.5))
+        self._message = pg.TextItem(color=style.muted, anchor=(0.5, 0.5))
         self._message.setZValue(10)
         for item in (self._front, self._dots, self._best, self._ring, self._message):
             self.plot_item.addItem(item)
@@ -728,7 +746,7 @@ class ScatterView(QWidget):
         if view_key != self._view_key:
             self._user_view = False
             self._view_key = view_key
-        label_style = {"color": PLOT_STYLE.ink, "font-size": "9pt"}
+        label_style = {"color": current_theme().plot.ink, "font-size": "9pt"}
         labels = {"bottom": scene.x_label if scene.items else "",
                   "left": scene.y_label if scene.items else ""}
         for name in ("bottom", "left"):
