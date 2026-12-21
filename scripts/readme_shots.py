@@ -83,7 +83,7 @@ def write_manifest(folder: Path) -> None:
                         "width": image.width(), "height": image.height(),
                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     doc = {"longhaul_version": longhaul.__version__,
-           "commit": git("rev-parse", "--short=10", "HEAD"),
+           "commit": head_commit(),
            "source_dirty": dirty,
            "taken": datetime.now(UTC).strftime("%Y-%m-%d"),
            "config": "src/longhaul/demo/demo.toml (packaged demo, real ngspice solves)",
@@ -107,6 +107,20 @@ def write_manifest(folder: Path) -> None:
     (folder / "README.md").write_text("\n".join(lines) + "\n")
     print("wrote", folder / "screenshots.json", flush=True)
 
+
+def head_commit() -> str:
+    """The short commit the shots come from; exits when REPO is no git checkout
+    (e.g. a `git checkout-index` copy), before minutes of solves are spent."""
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short=10", "HEAD"],
+                            capture_output=True, text=True, check=False).stdout.strip()
+    if not commit:
+        sys.exit(f"{REPO} is not a git checkout: the manifest must name the commit the "
+                 "shots come from. Run this script from a clone (a clean one, at the "
+                 "commit to document).")
+    return commit
+
+
+head_commit()
 
 if sys.argv[1:2] == ["--manifest"]:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
