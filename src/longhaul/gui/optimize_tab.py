@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -112,6 +113,7 @@ from longhaul.gui.widgets import (
     ABOVE_SCALE_HELP,
     BELOW_DENSITY_HELP,
     BELOW_SCALE_HELP,
+    COL_VALUE,
     DENSITY_UNSUPPORTED_HELP,
     FOX_DENSITY_HELP,
     LAYER_ABOVE_HELP,
@@ -199,16 +201,18 @@ WEIGHT_LABELS = (("delay", "Late variation delay"),
 
 
 class _WeightSlider(FloatSlider):
-    """Objective-weight slider: 0..1 by 0.01, growing when a larger value is typed."""
+    """Objective-weight slider with a fixed 0–1 range."""
 
-    def __init__(self, label: str, value: float):
+    def __init__(self, label: str, value: float, grid: QGridLayout, row: int):
         super().__init__(label, "", Range(0.0, 0.0, 1.0, 0.01),
-                         grow_to_value=True)
+                         grid, row, editable_max=False, wrap_label=True)
         self.setToolTip(
-            "Objective weight (0 to 1 by 0.01). Typing a value above 1 extends "
-            "the slider's range. Editing changes nothing until Run or Apply new "
-            "weights.")
+            "Objective weight (0 to 1 by 0.01). "
+            "Use Run or Apply new weights to use the edited objective.")
         self.setValue(float(value), preserve_exact=True)
+
+    def setValue(self, value: float, *, preserve_exact: bool = False) -> None:
+        super().setValue(value, preserve_exact=preserve_exact and 0.0 <= value <= 1.0)
 
     # Compatibility with callers that treated the weight as a plain entry.
     def setText(self, text: str) -> None:
@@ -222,6 +226,21 @@ class _WeightSlider(FloatSlider):
 
     def text(self) -> str:
         return format_value(self.value())
+
+
+def _weights_for_sliders(weights: dict[str, float]) -> dict[str, float]:
+    """Fit legacy weights to the slider range using one scale for the set."""
+    scale = max(1.0, max(weights.values(), default=0.0))
+    return {metric: weight / scale for metric, weight in weights.items()}
+
+
+def _objective_for_sliders(problem: Problem) -> Problem:
+    return replace(
+        problem,
+        weights=_weights_for_sliders(problem.weights),
+        weight_changes=tuple(replace(change, weights=_weights_for_sliders(change.weights))
+                             for change in problem.weight_changes),
+    )
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -1116,22 +1135,16 @@ class OptimizeTab(QWidget):
         self._validation_error: str | None = None
 
         # -- objective -------------------------------------------------------------
-        self.weight_delay = _WeightSlider("Late variation delay", 1.0)
-        self.weight_window = _WeightSlider("Arrival window", 0.0)
-        self.weight_energy = _WeightSlider("Energy", 0.0)
-        self.weight_area = _WeightSlider("Area", 0.0)
-        self.weight_um_per_bit = _WeightSlider("Signal pitch (µm/bit)", 0.0)
-        self.weight_sliders = {
-            "delay": self.weight_delay, "window": self.weight_window,
-            "energy": self.weight_energy, "area": self.weight_area,
-            "um_per_bit": self.weight_um_per_bit,
-        }
+        self.weight_sliders: dict[str, _WeightSlider] = {}
         self.weight_share_labels: dict[str, QLabel] = {}
         self.weighted_box = QWidget()
-        weights = QVBoxLayout(self.weighted_box)
+        weights = QGridLayout(self.weighted_box)
         weights.setContentsMargins(0, 0, 0, 0)
-        for metric, label in WEIGHT_LABELS:
-            slider = self.weight_sliders[metric]
+        weights.setSpacing(6)
+        for row, (metric, label) in enumerate(WEIGHT_LABELS):
+            slider = _WeightSlider(label, 1.0 if metric == "delay" else 0.0, weights, row)
+            self.weight_sliders[metric] = slider
+            setattr(self, f"weight_{metric}", slider)
             share = QLabel("")
             share.setMinimumWidth(54)
             share.setAlignment(
@@ -1139,11 +1152,7 @@ class OptimizeTab(QWidget):
             share.setToolTip("Effective share of the objective (weight / sum)")
             self.weight_share_labels[metric] = share
             setattr(self, f"weight_{metric}_share", share)
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.addWidget(slider, 1)
-            row.addWidget(share)
-            weights.addLayout(row)
+            weights.addWidget(share, row, COL_VALUE + 1, alignment=Qt.AlignmentFlag.AlignVCenter)
             slider.valueChanged.connect(self._on_weight_edited)
         self.weight_apply_button = QPushButton("Apply new weights")
         self.weight_apply_button.setEnabled(False)
@@ -2338,6 +2347,7 @@ class OptimizeTab(QWidget):
     def set_problem(self, problem: Problem) -> None:
         """Load a typed problem. It is refused whole, before any control moves."""
         check_problem(problem, self.tech)
+        problem = _objective_for_sliders(problem)
         base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
         self._weight_history_owned = False
         self._study = problem
@@ -3565,9 +3575,11 @@ class OptimizeTab(QWidget):
         # Preserve the starting objective for replay. A new or edited draft
         # carries its own weights and any schedule explicitly loaded with it.
         if (self._weight_history_owned and self._weight_changes and self._problem is not None
-                and problem.weights in (self._problem.weights, self._run_weights)):
-            problem = replace(problem, weights=self._problem.weights,
-                              weight_changes=tuple(self._weight_changes))
+                and problem.weights in (_weights_for_sliders(self._problem.weights),
+                                        _weights_for_sliders(self._run_weights or {}))):
+            problem = _objective_for_sliders(replace(
+                problem, weights=self._problem.weights, weight_changes=tuple(self._weight_changes),
+            ))
         Path(path).write_text(dump_problem(problem))
 
     def load_from(self, path) -> None:

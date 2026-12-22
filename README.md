@@ -2492,21 +2492,21 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   but never searched; Import replaces the route snapshot, side routes included.
   The detail panel has no Cap mult row; its Below/above row shows the density
   and scale together, e.g. `Metal3 (0.3, ×1.2)`.
-- **Weighted Objectives** holds one weight per term; each term is divided by
-  the fixed reference design's value. Each weight is a 0–1 slider (step 0.01)
-  with its entry box and a live effective-share label (`w_i / Σw`) beside it;
-  typing a value above 1 in the entry box (or the Max box) extends the slider's
-  range. Late variation delay starts at 1.0, and the arrival window, energy,
-  area and signal pitch (`µm/bit`) at 0.0. Problem files keep any non-negative
-  weights and are not rescaled on load. All zero shows no shares (`—`) and
-  keeps the existing no-objective error. Dragging or typing while a run is
-  active edits only: the table, search and shares use the weights in force
-  until **Apply new weights** (enabled while running when the edited values
-  differ). Applying reflows the table, best and Pareto scores immediately with
-  the frozen normalisers, rescales the pattern search or resets the async
-  batch trust region around the new incumbent, and never cancels in-flight
-  points. A change is recorded only once a solve point is launched under it
-  (two Applies before the next launch record only the second; Apply then Stop
+- **Weighted Objectives** holds one weight per term. Each term is divided by
+  the fixed reference design's value. Each weight has a fixed 0–1 slider with a
+  0.01 step, an editable value and a live share (`w_i / Σw`). Late variation
+  delay starts at 1.0, and the arrival window, energy, area and signal pitch
+  (`µm/bit`) at 0.0. When a set of weights in a loaded study exceeds the slider
+  range, the GUI divides every weight in the set by its largest value to
+  preserve the relative weights. This also applies to scheduled changes.
+  All zero shows no shares (`—`) and keeps the existing no-objective error.
+  While a run is active, dragging or typing edits the draft and updates the
+  shares. **Apply new weights** becomes available when the draft weights
+  differ from the active weights. Applying reflows the table, best and Pareto
+  scores immediately with the frozen normalisers. It also rescales the pattern
+  search or resets the async batch trust region around the new incumbent while
+  in-flight points continue. A change is recorded once a solve point launches
+  under it (two Applies before the next launch record only the second; Apply then Stop
   before any launch records nothing): the log gets one `weights changed
   at point N` INFO line, the status line shows `weights changed at point N`
   for 10 s, the run state and `optimize.toml` record

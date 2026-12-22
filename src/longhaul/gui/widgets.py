@@ -715,19 +715,24 @@ class _Row:
     def _build_row(self, grid: QGridLayout | None, row: int, label: str,
                    track: _Track, readout: QLabel | QLineEdit,
                    *, unit_label: QLabel | None = None,
-                   label_width: int = NAME_WIDTH) -> QGridLayout:
+                   label_width: int = NAME_WIDTH,
+                   wrap_label: bool = False) -> QGridLayout:
         if grid is None:
             grid = QGridLayout(self)
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setHorizontalSpacing(6)
         grid.setColumnStretch(COL_TRACK, 1)
         name = QLabel(label)
-        name.setMinimumWidth(max(NAME_WIDTH, label_width))
+        name_width = max(NAME_WIDTH, label_width)
+        if wrap_label:
+            name.setWordWrap(True)
+            name.setFixedWidth(name_width)
+        else:
+            name.setMinimumWidth(name_width)
+            name.setFixedHeight(track.slider.sizeHint().height())
         readout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         readout.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        height = track.slider.sizeHint().height()
-        name.setFixedHeight(height)
         top = Qt.AlignmentFlag.AlignTop
         grid.addWidget(name, row, COL_NAME, alignment=top)
         grid.addWidget(track, row, COL_TRACK)
@@ -777,7 +782,7 @@ class FloatSlider(_Row, QWidget):
                  grid: QGridLayout | None = None, row: int = 0, *,
                  editable_max: bool = True,
                  editable_value: bool = True,
-                 grow_to_value: bool = False) -> None:
+                 wrap_label: bool = False) -> None:
         super().__init__()
         self._unit = "× min" if unit == "x min" else unit
         self._step = rng.step
@@ -787,9 +792,7 @@ class FloatSlider(_Row, QWidget):
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
         self._exact: float | None = None  # a delivered value that is off the grid
-        self._editable_max = editable_max
         self._editable_value = editable_value
-        self._grow_to_value = grow_to_value
 
         self.track = _Track()
         self._track = self.track  # kept for the tests that reach into it
@@ -803,30 +806,32 @@ class FloatSlider(_Row, QWidget):
             self._readout.editingFinished.connect(self._on_value_edited)
             if self._unit_label is not None:
                 self._unit_label.setFixedHeight(self._readout.sizeHint().height())
-        self._max_box = QLineEdit()
-        self._max_box.setObjectName("max")
-        self._max_box.setFixedWidth(MAX_BOX_WIDTH)
+        max_box = QLineEdit() if editable_max else None
+        self._max_box = max_box
         if not editable_value:
-            val_h = (self._max_box.sizeHint().height() if editable_max
+            val_h = (max_box.sizeHint().height() if max_box is not None
                      else self._slider.sizeHint().height())
             self._readout.setFixedHeight(val_h)
         grid = self._build_row(grid, row, label, self._track, self._readout,
-                               unit_label=self._unit_label)
+                               unit_label=self._unit_label,
+                               wrap_label=wrap_label)
         self._row_widgets: list[QWidget] = [self._name_label, self._track, self._readout]
         if self._unit_label is not None:
             self._row_widgets.append(self._unit_label)
-        if editable_max:
+        if max_box is not None:
+            max_box.setObjectName("max")
+            max_box.setFixedWidth(MAX_BOX_WIDTH)
             max_label = QLabel("Max")
-            max_label.setFixedHeight(self._max_box.sizeHint().height())
+            max_label.setFixedHeight(max_box.sizeHint().height())
             max_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             top = Qt.AlignmentFlag.AlignTop
             grid.addWidget(max_label, row, COL_MAX_LABEL, alignment=top)
-            grid.addWidget(self._max_box, row, COL_MAX_BOX, alignment=top)
-            self._row_widgets.extend([max_label, self._max_box])
+            grid.addWidget(max_box, row, COL_MAX_BOX, alignment=top)
+            max_box.editingFinished.connect(self._on_max_edited)
+            self._row_widgets.extend([max_label, max_box])
 
         self._slider.valueChanged.connect(self._on_slider)
         self.track.strip.strideChanged.connect(lambda _stride: self._sync_readout_visibility())
-        self._max_box.editingFinished.connect(self._on_max_edited)
         self._refresh()
 
     def setEnabled(self, enabled: bool) -> None:
@@ -866,11 +871,7 @@ class FloatSlider(_Row, QWidget):
         value = float(value)
         if not math.isfinite(value):
             return
-        if self._grow_to_value and value > self.maximum() and value > self.minimum():
-            self._extend_max(value)
         low, high = self._at(self._lo), self._at(self._hi)
-        if self._grow_to_value and not (low <= value <= high):
-            preserve_exact = False
         stepped = min(max(value, low), high)
         index = min(max(self._index(stepped), self._lo), self._hi)
         value = value if preserve_exact else stepped
@@ -902,18 +903,6 @@ class FloatSlider(_Row, QWidget):
         if self.value() != before:
             self.valueChanged.emit(self.value())
 
-    def _extend_max(self, value: float) -> None:
-        """Grow the top of the range to hold an entered value above it."""
-        if not math.isfinite(value):
-            return
-        if value > self._at(self._lo + MAX_STEPS):
-            return
-        index = math.ceil((value - self._anchor) / self._step - 1e-9)
-        if index <= self._hi or index - self._lo > MAX_STEPS:
-            return
-        self._hi = index
-        self._max_box.setText(f"{self.maximum():.{self._d}f}")
-
     # -- internals ----------------------------------------------------------------
 
     def _refresh(self) -> None:
@@ -934,7 +923,8 @@ class FloatSlider(_Row, QWidget):
             self._readout.setText(full)
             self._readout.setToolTip(full)
             self._fit_readout(self._readout, full)
-        self._max_box.setText(f"{self.maximum():.{self._d}f}")
+        if self._max_box is not None:
+            self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
         # Interior labels sit on absolute multiples of the label spacing (0.25,
         # 0.50, ... rather than 0.30, 0.55, ... off a 0.05 minimum). The phase is
@@ -967,12 +957,6 @@ class FloatSlider(_Row, QWidget):
             value = locale_number(text)
         except ValueError:
             value = math.nan
-        if (self._grow_to_value and math.isfinite(value)
-                and value > self.maximum() and value > self.minimum()):
-            self.setValue(value, preserve_exact=True)
-            self._refresh()
-            self._readout.setToolTip("")
-            return
         if self.minimum() <= value <= self.maximum():
             self.setValue(value, preserve_exact=True)
             self._refresh()
@@ -982,8 +966,11 @@ class FloatSlider(_Row, QWidget):
             self._readout.setToolTip(f"Enter a value from {self.minimum():g} to {self.maximum():g}")
 
     def _on_max_edited(self) -> None:
+        box = self._max_box
+        if box is None:
+            return
         try:
-            new_max = locale_number(self._max_box.text())
+            new_max = locale_number(box.text())
         except ValueError:
             new_max = math.nan
         if math.isfinite(new_max):
@@ -992,21 +979,20 @@ class FloatSlider(_Row, QWidget):
             # that to an int aborts the Qt slot.
             if new_max <= self.minimum():
                 # A range that snaps to one value is not a range: say so.
-                self._max_box.setToolTip("range must span at least one step")
+                box.setToolTip("range must span at least one step")
             elif new_max > self._at(self._lo + MAX_STEPS):
-                self._max_box.setToolTip(f"range must span at most {MAX_STEPS} steps")
+                box.setToolTip(f"range must span at most {MAX_STEPS} steps")
             else:
                 high = self._index(new_max)
                 if 0 < high - self._lo <= MAX_STEPS:
                     self.setBounds(self.minimum(), self._at(high))
-                    self._max_box.setToolTip("")
+                    box.setToolTip("")
                     return
                 if high <= self._lo:
-                    self._max_box.setToolTip("range must span at least one step")
+                    box.setToolTip("range must span at least one step")
                 else:
-                    self._max_box.setToolTip(
-                        f"range must span at most {MAX_STEPS} steps")
-        self._max_box.setText(f"{self.maximum():.{self._d}f}")
+                    box.setToolTip(f"range must span at most {MAX_STEPS} steps")
+        box.setText(f"{self.maximum():.{self._d}f}")
 
 
 class ChoiceSlider(_Row, QWidget):

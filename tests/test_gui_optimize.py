@@ -22,7 +22,7 @@ from helpers import (
     settle_layout,
 )
 from PyQt6.QtCore import QItemSelectionModel, QPoint, Qt, QTimer
-from PyQt6.QtWidgets import QApplication, QLabel
+from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit
 from test_gui import _cycle_wave_text, make_fake
 from test_gui_sweep import configure
 
@@ -1432,13 +1432,13 @@ def test_delay_is_the_default_weight_and_every_term_is_visible(win):
     tab = win.optimize_tab
     assert tab.problem().weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
                                       "area": 0.0, "um_per_bit": 0.0}
-    for box in (tab.weight_delay, tab.weight_window, tab.weight_energy,
-                tab.weight_area, tab.weight_um_per_bit):
-        assert box.isVisibleTo(tab)
+    for slider in tab.weight_sliders.values():
+        assert slider._name_label.isVisibleTo(tab)
+        assert slider.track.isVisibleTo(tab)
     tab.weight_delay.setText("0")
-    tab.weight_energy.setText("2")
+    tab.weight_energy.setText("0.75")
     tab.weight_um_per_bit.setText("0.5")
-    assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 2.0,
+    assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 0.75,
                                      "area": 0.0, "um_per_bit": 0.5}
     # Every search setting is visible; there is no tuning drawer.
     for widget in (tab.jobs, tab.max_minutes):
@@ -1692,13 +1692,13 @@ def test_editing_the_draft_keeps_the_accepted_run(win, qtbot):
     views = list(tab.views)
     summary = tab.summary_label.text()
     tab.weight_delay.setText("0")
-    tab.weight_energy.setText("2")
+    tab.weight_energy.setText("0.75")
     tab.knobs["width_factor"].set_mode("Search")
     # The shown result still belongs to the run that produced it.
     assert tab.run_problem is accepted
     assert tab.views == views
     assert tab.summary_label.text() == summary
-    assert tab.problem().weights["energy"] == 2.0
+    assert tab.problem().weights["energy"] == 0.75
 
 
 def test_the_best_summary_shows_units_without_a_base_delta(win, qtbot):
@@ -3687,9 +3687,8 @@ def test_spacing_knob_uses_its_default_grid(win):
 
 # -- live objective weights and the 0..1 weighted-objective sliders -------------
 
-def test_weight_sliders_shares_range_growth_and_all_zero(win):
+def test_weight_sliders_fixed_range_shares_and_all_zero(win):
     from longhaul.gui.widgets import FloatSlider
-    from longhaul.optimize_spec import load_problem
 
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
@@ -3697,47 +3696,51 @@ def test_weight_sliders_shares_range_growth_and_all_zero(win):
         assert isinstance(slider, FloatSlider)
         assert slider.minimum() == 0.0
         assert slider.maximum() == 1.0
-    # Shares update live with slider value changes.
+        assert slider._max_box is None
+    assert not tab.weighted_box.findChildren(QLineEdit, "max")
+    assert not [label for label in tab.weighted_box.findChildren(QLabel)
+                if label.text() == "Max"]
+    # Programmatic values are bounded to 0..1.
     tab.weight_delay.setValue(0.5)
     tab.weight_energy.setValue(1.5)
-    assert tab.weight_energy.value() == 1.5
-    assert tab.weight_energy.maximum() >= 1.5  # >1 extended the range
-    assert tab.weight_energy._readout.text().startswith("1.5")
+    assert tab.weight_energy.value() == 1.0
+    assert tab.weight_energy.maximum() == 1.0
+    assert tab.weight_energy._readout.text() == "1.00"
+    assert tab.weight_share_labels["delay"].text() == "33.3%"
+    assert tab.weight_share_labels["energy"].text() == "66.7%"
+    tab.weight_area.setValue(-0.5)
+    assert tab.weight_area.value() == 0.0
     # Dragging the track updates the entry box, and the entry box updates the track.
     tab.weight_delay._slider.setValue(25)
     assert tab.weight_delay.value() == 0.25
     assert tab.weight_delay._readout.text().startswith("0.25")
+    assert tab.weight_share_labels["delay"].text() == "20.0%"
+    assert tab.weight_share_labels["energy"].text() == "80.0%"
     tab.weight_delay._readout.setText("0.5")
     tab.weight_delay._readout.editingFinished.emit()
     assert tab.weight_delay.value() == 0.5
     assert tab.weight_delay._slider.value() == 50
-    assert tab.weight_share_labels["delay"].text() == "25.0%"
-    assert tab.weight_share_labels["energy"].text() == "75.0%"
+    assert tab.weight_share_labels["delay"].text() == "33.3%"
+    assert tab.weight_share_labels["energy"].text() == "66.7%"
     assert tab.weight_share_labels["area"].text() == "0.0%"
-    assert tab.weight_delay_share.text() == "25.0%"
-    assert tab.weight_share_labels["area"].text() == "0.0%"
-    # Typing above 1 in the entry box also extends the range and updates shares.
-    tab.weight_energy._readout.setText("2")
+    assert tab.weight_delay_share.text() == "33.3%"
+    # The editable current value rejects values above 1 and keeps the old value.
+    tab.weight_energy._readout.setText("0.25")
     tab.weight_energy._readout.editingFinished.emit()
-    assert tab.weight_energy.value() == 2.0
-    assert tab.weight_energy.maximum() >= 2.0
-    assert tab.weight_share_labels["delay"].text() == "20.0%"
-    assert tab.weight_share_labels["energy"].text() == "80.0%"
+    assert tab.weight_energy.value() == 0.25
+    assert tab.weight_share_labels["delay"].text() == "66.7%"
+    assert tab.weight_share_labels["energy"].text() == "33.3%"
+    tab.weight_energy._readout.setText("1.01")
+    tab.weight_energy._readout.editingFinished.emit()
+    assert tab.weight_energy.value() == 0.25
+    assert tab.weight_energy.maximum() == 1.0
+    assert tab.weight_energy._readout.text() == "0.25"
+    assert tab.weight_share_labels["delay"].text() == "66.7%"
+    assert tab.weight_share_labels["energy"].text() == "33.3%"
     tab.weight_energy._readout.setText("1e308")
     tab.weight_energy._readout.editingFinished.emit()
-    assert tab.weight_energy.value() == 2.0  # absurd input clamps, never overflows
-    # The Max box follows the standard slider pattern too.
-    tab.weight_delay._max_box.setText("3")
-    tab.weight_delay._max_box.editingFinished.emit()
-    assert tab.weight_delay.maximum() >= 3.0
-    # A problem's non-negative weights above 1 load without rescaling.
-    p = load_problem(SHIPPED_PROBLEM)
-    p = replace(p, weights={**p.weights, "delay": 0.0, "energy": 2.5})
-    tab.set_problem(p)
-    assert tab.weight_energy.value() == 2.5
-    assert tab.weight_energy.maximum() >= 2.5
-    assert tab.weight_energy._readout.text().startswith("2.5")
-    assert tab.problem().weights["energy"] == 2.5
+    assert tab.weight_energy.value() == 0.25
+    assert tab.weight_energy._readout.text() == "0.25"
     # All zero: shares show no effective split; running keeps the existing error.
     for slider in tab.weight_sliders.values():
         slider.setValue(0.0)
@@ -3746,6 +3749,76 @@ def test_weight_sliders_shares_range_growth_and_all_zero(win):
     tab.run_button.click()
     assert "objective" in tab.status_label.text().lower()
     assert not tab.running
+
+
+def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path):
+    from longhaul.optimize_spec import WeightChange, dump_problem, load_problem
+
+    tab = win.optimize_tab
+    base = load_problem(SHIPPED_PROBLEM)
+    schedule = (
+        WeightChange(2, {"delay": 0.0, "window": 0.0, "energy": 3.0,
+                         "area": 1.0, "um_per_bit": 0.0}),
+        WeightChange(4, {"delay": 0.0, "window": 0.0, "energy": 0.25,
+                         "area": 0.5, "um_per_bit": 0.0}),
+    )
+    legacy = replace(
+        base,
+        weights={"delay": 2.0, "window": 0.0, "energy": 4.0,
+                 "area": 1.0, "um_per_bit": 0.0},
+        weight_changes=schedule,
+    )
+    study_path = tmp_path / "legacy.optimize.toml"
+    study_path.write_text(dump_problem(legacy))
+    tab.load_from(study_path)
+    draft = tab.problem()
+    assert draft.weights == pytest.approx({
+        "delay": 0.5, "window": 0.0, "energy": 1.0,
+        "area": 0.25, "um_per_bit": 0.0})
+    assert tab.weight_delay.value() == 0.5
+    assert tab.weight_energy.value() == 1.0
+    assert tab.weight_energy.maximum() == 1.0
+    assert tab.weight_area.value() == 0.25
+    assert tab.weight_share_labels["delay"].text() == "28.6%"
+    assert tab.weight_share_labels["energy"].text() == "57.1%"
+    assert tab.weight_share_labels["area"].text() == "14.3%"
+    assert [change.after_points for change in draft.weight_changes] == [2, 4]
+    assert draft.weight_changes[0].weights == pytest.approx({
+        "delay": 0.0, "window": 0.0, "energy": 1.0,
+        "area": 1.0 / 3.0, "um_per_bit": 0.0})
+    assert draft.weight_changes[1].weights == schedule[1].weights
+
+    saved_path = tmp_path / "saved.optimize.toml"
+    tab.save_to(saved_path)
+    saved = load_problem(saved_path)
+    assert saved.weights == draft.weights
+    assert saved.weight_changes == draft.weight_changes
+
+
+def test_weight_slider_layout_keeps_labels_and_tracks_aligned(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentWidget(tab)
+    with qtbot.waitExposed(win):
+        win.show()
+
+    delay_label = tab.weight_delay._name_label
+    assert delay_label.wordWrap()
+    full_height = delay_label.heightForWidth(delay_label.width())
+    assert full_height > delay_label.fontMetrics().height()
+    assert delay_label.height() >= full_height
+
+    def assert_aligned_tracks():
+        spans = {(slider._slider.mapTo(tab, QPoint()).x(), slider._slider.width())
+                 for slider in tab.weight_sliders.values()}
+        assert len(spans) == 1, spans
+        assert spans.pop()[1] > 0
+
+    assert_aligned_tracks()
+    before = tab.weight_delay._readout.width()
+    tab.weight_delay.setValue(0.123456, preserve_exact=True)
+    assert tab.weight_delay._readout.width() > before
+    QApplication.processEvents()
+    assert_aligned_tracks()
 
 
 def _live_gui_window(qtbot, pdk, tmp_path, search_fn):
@@ -3812,9 +3885,9 @@ def test_apply_weights_reflows_immediately_and_records_only_on_launch(
     # The initial weights rank the delay-optimal row first.
     first_best = tab.shown_best.identity
     tab.weight_delay.setValue(0.0)
-    tab.weight_energy.setValue(1.2)
+    tab.weight_energy.setValue(0.75)
     assert tab.weight_apply_button.isEnabled()
-    assert tab.weight_energy.maximum() >= 1.2
+    assert tab.weight_energy.maximum() == 1.0
     # Editing alone changes shares, not scoring, the running search or the table.
     scoring_problem = tab._scoring_problem()
     assert scoring_problem is not None
@@ -3827,9 +3900,9 @@ def test_apply_weights_reflows_immediately_and_records_only_on_launch(
     tab.weight_apply_button.click()
     scoring_problem = tab._scoring_problem()
     assert scoring_problem is not None
-    assert scoring_problem.weights["energy"] == 1.2
+    assert scoring_problem.weights["energy"] == 0.75
     assert tab._run_weights["delay"] == 0.0
-    assert tab._live_weights.weights()["energy"] == 1.2
+    assert tab._live_weights.weights()["energy"] == 0.75
     assert not tab.weight_apply_button.isEnabled()
     assert tab.shown_best.row.route.layer == "Metal3"
     assert tab._weight_changes == []  # not yet launched under them
@@ -3949,19 +4022,19 @@ def test_two_applies_before_next_launch_record_only_the_second(
     tab.run_button.click()
     qtbot.waitUntil(started.is_set, timeout=5000)
     tab.weight_delay.setValue(0.0)
-    tab.weight_energy.setValue(1.0)
+    tab.weight_energy.setValue(0.5)
     tab.weight_apply_button.click()
-    tab.weight_energy.setValue(2.0)
+    tab.weight_energy.setValue(0.8)
     tab.weight_apply_button.click()
     assert len(tab._live_weights.changes) == 0
     launch.set()
     qtbot.waitUntil(lambda: len(tab._weight_changes) == 1, timeout=5000)
-    assert tab._weight_changes[0].weights["energy"] == 2.0
+    assert tab._weight_changes[0].weights["energy"] == 0.8
     assert tab._weight_changes[0].after_points == 1
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert len(tab.result.weight_changes) == 1
-    assert tab.result.weight_changes[0].weights["energy"] == 2.0
+    assert tab.result.weight_changes[0].weights["energy"] == 0.8
 
 
 def test_apply_then_cancel_before_any_launch_records_nothing(
@@ -4124,16 +4197,17 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     assert saved_run.final_weights == changed
 
     # The new objective must remain in force when the saved draft runs.
-    tab.weight_delay.setValue(3.0)
+    tab.weight_delay.setValue(0.5)
     edited_file = tmp_path / "edited.optimize.toml"
     tab.save_to(edited_file)
     saved_edited = load_problem(edited_file)
-    assert saved_edited.weights["delay"] == 3.0
+    assert saved_edited.weights["delay"] == 0.5
     assert saved_edited.final_weights == saved_edited.weights
     assert saved_edited.weight_changes == ()
 
-    # A different study loaded into the tab keeps its own objective and has
-    # no reason to inherit the previous run's recorded change.
+    # A different study loaded into the tab keeps its own objective, scaled
+    # into the slider range, and has no reason to inherit the previous run's
+    # recorded change.
     text = SHIPPED_PROBLEM.read_text().replace(
         'name = "delay-example"', 'name = "other"')
     text = re.sub(r"^delay\s*=\s*[0-9.]+", "delay = 7.0", text, count=1,
@@ -4142,16 +4216,17 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     other_path.write_text(text)
     other = load_problem(other_path)
     assert other.weights["delay"] == 7.0 and not other.weight_changes
+    normalized_other = {metric: weight / 7.0 for metric, weight in other.weights.items()}
     tab.load_from(other_path)
-    assert tab.problem().weights == other.weights
+    assert tab.problem().weights == normalized_other
 
     other_file = tmp_path / "saved-other.optimize.toml"
     tab.save_to(other_file)
     saved_other = load_problem(other_file)
     assert saved_other.name == "other"
-    assert saved_other.weights == other.weights
+    assert saved_other.weights == normalized_other
     assert saved_other.weight_changes == ()
-    assert saved_other.final_weights == other.weights
+    assert saved_other.final_weights == normalized_other
     # The displayed run's history is still intact for capture/resume.
     assert len(tab._weight_changes) == 1
 
@@ -4169,7 +4244,7 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     old_file = tmp_path / "old-snapshot.optimize.toml"
     restored.save_to(old_file)
     saved_old = load_problem(old_file)
-    assert saved_old.weights == other.weights
+    assert saved_old.weights == normalized_other
     assert saved_old.weight_changes == ()
     w2.close()
     w.close()
