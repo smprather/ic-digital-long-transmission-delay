@@ -2517,12 +2517,13 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   change live; stop and relaunch for that (the cache makes it cheap).
 - **Search Parameters** lists every non-monotonic knob, **Max transition**,
   **Spacing** (default grid from `[wire.spacing_factor]`) and **Shielded**
-  (`false, true`) included. A padlock leads each knob row: closed locks the
-  knob to one value, open searches it. A numeric search knob has an explicit
-  **Range** (`min`, `max`, `step`) or **List** editor; a categorical knob is a
-  checklist of its choices. The neighbor switching group is editable when
-  `shielded` is free (the `shielded = false` points use it) or locked false,
-  and greyed out when `shielded` is locked true.
+  (`false`, `true`) included. Open a knob's padlock to search it and close it
+  to select a fixed value. Numeric knobs have a **Range** (`min`, `max`,
+  `step`) or **List** editor. Categorical knobs such as **Drive** have a
+  checklist. A Boolean knob such as **Shielded** searches both values when
+  unlocked and uses the value from its dropdown when locked. The neighbor
+  switching group is editable when `shielded` is free or locked false, and
+  greyed out when `shielded` is locked true.
 - **Optimization Settings** holds the search name, **Search** (`Batch` by
   default, or `Pattern`), **Explore fraction** (the async batch global share in
   `[0, 1]`, default `0.1`; pattern search ignores it), **Candidates in flight**

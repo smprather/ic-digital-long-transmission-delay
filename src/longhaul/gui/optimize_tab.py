@@ -498,6 +498,7 @@ class KnobEdit(QWidget):
     A categorical knob (a name or a drive) searches the values ticked in a box of
     its `choices`: all of them the first time it is searched, and after that
     whatever was left ticked, through any number of Locked/Search toggles.
+    A Boolean knob searches both values whenever it is unlocked.
     """
 
     changed = pyqtSignal(str)
@@ -507,6 +508,7 @@ class KnobEdit(QWidget):
         super().__init__()
         self.knob = knob
         self.numeric = knob not in CATEGORICAL
+        self.boolean = bool(choices) and all(isinstance(value, bool) for value in choices)
         self._default_spec = default_spec
         self._sync = False
         self._searched = False  # a categorical knob ticks everything only once
@@ -551,14 +553,15 @@ class KnobEdit(QWidget):
         self.choices.setMouseTracking(True)
         self.choices.viewport().setMouseTracking(True)
         self.choices.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        for value in choices:
+        search_choices = () if self.boolean else choices
+        for value in search_choices:
             item = QListWidgetItem(format_value(value))
             item.setData(Qt.ItemDataRole.UserRole, value)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             self.choices.addItem(item)
-        if choices:
-            shown = min(len(choices), MAX_SHOWN_CHOICES)
+        if search_choices:
+            shown = min(len(search_choices), MAX_SHOWN_CHOICES)
             self.choices.setFixedHeight(shown * self.choices.sizeHintForRow(0)
                                         + 2 * self.choices.frameWidth())
 
@@ -622,7 +625,7 @@ class KnobEdit(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override name
         super().showEvent(event)
-        if not self._prefilled:
+        if not self.boolean and not self._prefilled:
             # The search editors are visible (greyed) while locked, so fill
             # them with the default grid rather than leaving blank boxes.
             # Deferred to first show: the default may consult the Solve tab,
@@ -692,6 +695,17 @@ class KnobEdit(QWidget):
 
     def set_spec(self, spec) -> None:
         """Show a typed free grid (a KnobRange, a tuple or "all")."""
+        if self.boolean:
+            self._loaded = None if spec == "all" else tuple(spec)
+            # A legacy singleton is a lock. Keep an explicit two-value grid's
+            # order since the optimizer uses it when choosing seed candidates.
+            if self._loaded is not None and len(set(self._loaded)) == 1:
+                value = self._loaded[0]
+                self._loaded = None
+                self.set_locked(value)
+                return
+            self.set_mode("Search")
+            return
         self._prefilled = True
         self._sync = True
         try:
@@ -703,6 +717,9 @@ class KnobEdit(QWidget):
 
     def set_spec_text(self, text: str) -> None:
         """Show a grid written in the cells' own syntax."""
+        if self.boolean:
+            self.set_spec(parse_free_spec(self.knob, text))
+            return
         self._prefilled = True
         self._sync = True
         try:
@@ -714,7 +731,7 @@ class KnobEdit(QWidget):
 
     def spec_text(self) -> str:
         if not self.numeric:
-            return format_spec(self.chosen()) if self.ticked() else ""
+            return format_spec(self.chosen()) if self.boolean or self.ticked() else ""
         if self.kind.currentText() == "Range":
             return f"{self.lo.text()}:{self.hi.text()}:{self.step.text()}"
         return self.values.text()
@@ -726,9 +743,12 @@ class KnobEdit(QWidget):
                 if self.choices.item(i).checkState() == Qt.CheckState.Checked]
 
     def chosen(self):
-        """The categorical grid the ticks spell: "all" when every choice is
-        ticked, otherwise the ticked values. A file's list comes back exactly,
-        order included, while its ticks stand."""
+        """The categorical grid: both Boolean values or the ticked choices.
+
+        A file's checklist comes back in its original order while its ticks stand.
+        """
+        if self.boolean:
+            return "all" if self._loaded is None else self._loaded
         ticked = self.ticked()
         if not ticked:
             raise PlanError(f"free.{self.knob}: tick at least one value to search")
@@ -788,7 +808,8 @@ class KnobEdit(QWidget):
         # A numeric knob starts from its default grid on every Search; a
         # categorical one ticks every choice the first time only, and keeps its
         # ticks after that.
-        if not self._sync and name == "Search" and (self.numeric or not self._searched):
+        if (not self.boolean and not self._sync and name == "Search"
+                and (self.numeric or not self._searched)):
             self._sync = True
             try:
                 self._apply_text(self._default_spec(self.knob))
@@ -832,6 +853,9 @@ class KnobEdit(QWidget):
                 else "Locked: click to search")
         else:
             self.locked.setVisible(not free)
+        if self.boolean:
+            self.free_box.hide()
+            return
         # With a padlock the search editors never disappear: locking greys
         # them out in place, so the layout does not jump between modes.
         self.free_box.setVisible(free or self.lock_toggle is not None)

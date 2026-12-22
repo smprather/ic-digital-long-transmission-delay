@@ -3603,36 +3603,76 @@ def test_symbol_combo_categories_overflow_labels_and_state_round_trip(qtbot, pdk
     w.close()
 
 
-def test_shielded_knob_controls_neighbor_panel_enablement(win):
+def test_shielded_knob_controls_neighbor_panel_enablement(win, qtbot):
     from longhaul.optimize_spec import load_problem
 
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     problem = load_problem(SHIPPED_PROBLEM)
     tab.set_problem(problem)
-    # Fixed/locked shielded = false -> switching group editable.
+    with qtbot.waitExposed(win):
+        win.show()
+    row = tab.knobs["shielded"]
+    assert row.free_box.isHidden()
+    assert row.lock_toggle.isVisible() and row.lock_toggle.isChecked()
+    assert row.locked.isVisible() and row.locked.isEnabled()
+    assert [row.locked.itemData(i) for i in range(row.locked.count())] == [False, True]
+    assert tab.problem().locked["shielded"] is False
     assert tab.side_routes.mode_combo.isEnabled()
-    locked_true = replace(problem, locked={**problem.locked, "shielded": True})
-    tab.set_problem(locked_true)
+    row.locked.setCurrentIndex(row.locked.findData(True))
+    assert tab.problem().locked["shielded"] is True
     assert tab.side_routes.shielded_check.isChecked()
     assert not tab.side_routes.mode_combo.isEnabled()
     assert tab.side_routes.mode_combo.isVisibleTo(tab.side_routes)
     assert not tab.side_routes.timing_combo.isEnabled()
     # Shielded free -> editable, because shielded=false points use the settings.
-    tab.knobs["shielded"].set_mode("Search")
+    row.lock_toggle.click()
+    assert row.free_box.isHidden() and row.locked.isVisible() and not row.locked.isEnabled()
+    unlocked = tab.problem()
+    assert "shielded" not in unlocked.locked
+    assert unlocked.free["shielded"] == "all"
+    assert unlocked.grid(tab.tech, "shielded").values == (False, True)
     assert tab.side_routes.mode_combo.isEnabled()
     assert tab.side_routes.phase_spin.isEnabled()
-    # Locking it true again disables the group.
-    tab.knobs["shielded"].set_locked(True)
+    row.lock_toggle.click()
+    assert row.locked.isEnabled() and tab.problem().locked["shielded"] is True
     assert not tab.side_routes.mode_combo.isEnabled()
-    # Locking it false enables it.
-    tab.knobs["shielded"].set_locked(False)
+    row.locked.setCurrentIndex(row.locked.findData(False))
     assert tab.side_routes.mode_combo.isEnabled()
 
 
-def test_spacing_and_shielded_knobs_use_their_default_grids(win):
-    from longhaul.optimize_spec import knob_choices
+@pytest.mark.parametrize("values, locked", [((False,), False), ((True,), True),
+                                            ((True, False), None), ("all", None)])
+def test_loading_an_explicit_shielded_grid_preserves_its_choices(win, tmp_path, values, locked):
+    from longhaul.optimize_spec import load_problem
 
+    tab = win.optimize_tab
+    problem = load_problem(SHIPPED_PROBLEM)
+    locks = {name: value for name, value in problem.locked.items() if name != "shielded"}
+    tab.set_problem(replace(problem, locked=locks, free={**problem.free, "shielded": values}))
+    path = tmp_path / "saved.optimize.toml"
+    tab.save_to(path)
+    saved = load_problem(path)
+    row = tab.knobs["shielded"]
+    if locked is None:
+        assert saved.free["shielded"] == values
+        row.set_locked(False)
+    else:
+        assert saved.locked["shielded"] is locked
+        assert "shielded" not in saved.free
+        row.set_mode("Search")
+
+    tab.load_from(path)
+    assert row.lock_toggle.isChecked() is (locked is not None)
+    assert row.locked.isEnabled() is (locked is not None)
+    assert tab.side_routes.mode_combo.isEnabled() is (locked is not True)
+    if locked is not None:
+        assert row.locked.currentData() is locked
+    else:
+        assert tab.problem().free["shielded"] == values
+
+
+def test_spacing_knob_uses_its_default_grid(win):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     tab._set_free("spacing_factor", True)
@@ -3641,12 +3681,6 @@ def test_spacing_and_shielded_knobs_use_their_default_grids(win):
         f"{rng.min:g}:{rng.max:g}:{rng.step:g}")
     assert tab.problem().free["spacing_factor"] == KnobRange(
         rng.min, rng.max, rng.step)
-    tab._set_free("shielded", True)
-    assert tab.problem().free["shielded"] == "all"
-    assert knob_choices(tab.tech, "shielded") == (False, True)
-    # A list of booleans parses from the cell too.
-    tab._set_cell("shielded", "false")
-    assert tab.problem().free["shielded"] == (False,)
     tab._set_cell("spacing_factor", "1, 2")
     assert tab.problem().free["spacing_factor"] == (1.0, 2.0)
 
