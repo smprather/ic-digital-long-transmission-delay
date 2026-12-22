@@ -2653,7 +2653,7 @@ timeout_s = 900                  # per simulation, queue wait included
 # poll_interval_s = 5.0
 # grace_s = 60.0                 # shared-filesystem visibility after DONE (one-job path)
 # pilot_idle_min = 10.0          # pilot idle exit in minutes; 0 = one job per simulation
-# pilot_host = "submit-host"     # pilot TCP bind/advertise host (default: this machine's FQDN)
+# pilot_host = "submit-host"     # address pilots connect to (default: submit host name)
 # pilot_port = 0                 # 0 = OS-chosen; fixed port for firewalls
 # pilot_pending_limit_min = 0.0  # bsub -ptl minutes when supported; 0 = off
 # env = ["SPICE_LIB_DIR"]        # names forwarded to the job, never their values
@@ -2674,16 +2674,18 @@ request removes it from demand at once), and the target is
 `min(max_jobs, demand)`. Missing pilots are submitted in one burst while alive
 pilots (connected plus submitted-not-connected) are below target. The initial
 warm-fill pending pilots are exempt from release until the first request
-arrives. The session runs an
-authenticated TCP server on `pilot_host:pilot_port` (port `0` lets the OS pick;
-a fixed port helps firewalls): it writes `<pool>/endpoint.json`
+arrives. Pilots connect to the advertised `pilot_host:pilot_port`. The host
+defaults to the submit host's FQDN, or its hostname when the FQDN is a
+localhost alias. A hostname uses a wildcard listener so its local resolver
+entry can differ from the address seen by farm hosts. An IP literal or
+localhost alias binds to that address. Port `0` lets the OS choose. The
+session writes `<pool>/endpoint.json`
 `{host, port, nonce}` and `<pool>/secret` (32 random bytes, mode `0600`) for
 the file-queue fallback, and each pilot connects and proves it knows the
 secret with an HMAC-SHA256 challenge-response handshake. TCP pilot
-submissions are one inline command:
-`/bin/sh -c '<python> -m longhaul.farm_pilot --tcp HOST:PORT --nonce N
---idle-min M --pool-dir ...'` (properly quoted; the same Python and
-environment allowlist used before, now inline), and the secret travels
+submissions pass an inline command to the scheduler shell, which starts
+`<python> -m longhaul.farm_pilot --tcp HOST:PORT --nonce N --idle-min M
+--pool-dir ...` with an allowlisted environment. The secret travels
 only in the environment of the bsub process (`LONGHAUL_PILOT_SECRET`, hex),
 never in argv and never in a file the TCP pilot must read. Messages are
 length-prefixed JSON plus binary

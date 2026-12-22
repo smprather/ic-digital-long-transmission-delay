@@ -647,7 +647,10 @@ def test_lsf_execution_settings_are_optional():
     assert load_config(CONFIG).execution_lsf is None
 
 
-def test_lsf_execution_settings_parse(tmp_path):
+def test_lsf_execution_settings_parse(tmp_path, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getfqdn", lambda: "submit-host.example.test")
     lsf = load_config(_config_with_lsf(tmp_path, _lsf_body())).execution_lsf
     assert lsf is not None
     assert lsf.enabled is True
@@ -657,8 +660,7 @@ def test_lsf_execution_settings_parse(tmp_path):
     assert (lsf.slots, lsf.memory_limit_mb) == (2, None)
     assert (lsf.poll_interval_s, lsf.grace_s, lsf.env) == (5.0, 60.0, ())
     assert lsf.pilot_idle_min == 10.0
-    import socket
-    assert lsf.pilot_host == socket.getfqdn()
+    assert lsf.pilot_host == "submit-host.example.test"
     assert lsf.pilot_port == 0
     assert lsf.pilot_pending_limit_min == 0.0
 

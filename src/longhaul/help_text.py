@@ -137,7 +137,8 @@ load error.
 --local skips the farm section (no LSF job). Without it, an enabled
 [execution.lsf] gets a real sample farm probe and reports the
 pilot_idle_min setting alongside the sample bsub line. With pilots on
-the sample is a 1-pilot connect test: it reports TCP connect, round-trip
+the sample is a 1-pilot connect test against the advertised pilot_host.
+It reports TCP connect, round-trip
 latency, any file-queue fallback reason, unreadable collateral paths on
 the execution host, a pilot that exits before connecting (job id, exit
 status or reason, and scheduler log path), bsub -ptl support, and the scheduler
@@ -428,9 +429,11 @@ Traps that cost agents the most time:
     If three consecutive pilots disconnect before bsub returns without
     producing a result and no other pilot is available or pending, the
     pool fails waiting requests and pauses until a new request arrives.
-    Pilots connect over an authenticated TCP endpoint
-    (pilot_host default socket.getfqdn(), pilot_port default 0 =
-    OS-chosen). TCP pilots are submitted inline with
+    Pilots connect to the advertised, authenticated TCP endpoint.
+    pilot_host defaults to the submit host FQDN, with hostname fallback
+    for a localhost alias. Hostnames listen on wildcard addresses.
+    IP literals and localhost aliases bind their own address.
+    pilot_port defaults to 0 (OS-chosen). TCP pilots are submitted inline with
     `--tcp HOST:PORT --nonce N --idle-min M --pool-dir ...`; the secret
     travels only in the bsub process environment
     (`LONGHAUL_PILOT_SECRET`, hex), never argv or a file the pilot must

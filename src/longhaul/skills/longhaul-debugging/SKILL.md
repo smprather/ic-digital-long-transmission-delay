@@ -133,8 +133,11 @@ If three consecutive pilots connect and exit before `bsub` returns, produce
 no results and leave no pilot available or pending, the pool pauses and
 fails waiting requests. Check the last job ID in the warning and inspect
 its scheduler log. A new request restarts submission.
-Pilots use an authenticated TCP
-endpoint (`pilot_host`, `pilot_port`): TCP jobs are submitted inline with
+Pilots use an authenticated TCP endpoint (`pilot_host`, `pilot_port`). Check
+that execution hosts resolve the advertised `pilot_host`. A hostname uses
+wildcard listening even if the submit host resolves its own name to loopback.
+An IP literal or localhost alias binds to that address. TCP jobs are
+submitted inline with
 `--tcp HOST:PORT --nonce N --idle-min M --pool-dir ...` and the secret only in
 the bsub process environment (`LONGHAUL_PILOT_SECRET`, hex), while
 `<pool>/endpoint.json` and `<pool>/secret` are for the file-queue fallback.

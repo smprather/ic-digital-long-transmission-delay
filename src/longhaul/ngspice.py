@@ -236,12 +236,13 @@ def stderr_excerpt(text: str, limit: int = STDERR_EXCERPT_CHARS) -> str:
 
 
 def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
-                 args: Sequence[str] = ("--version",)) -> str:
+                 args: Sequence[str] = ("--version",), *,
+                 banner: re.Pattern[str] | None = None) -> str:
     """`exe <args>` (a version probe), as a typed failure when the tool cannot be
     started, exits non-zero or does not answer in time.
 
-    A successful probe that prints nothing on stdout is read from stderr, where
-    Spectre 24.1 writes its `-W` line.
+    An optional banner pattern selects the first matching line from stdout or
+    stderr. Otherwise the probe uses stdout, falling back to stderr.
 
     A run token kills the identity subprocess like any other tool run, so a
     cancelled startup never leaves a version probe behind."""
@@ -261,6 +262,12 @@ def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
         raise ConfigError(f"{tool} {joined} exited with status {out.code}: "
                           f"{stderr_excerpt(out.stderr or out.stdout)}; "
                           f"check the {tool} installation on PATH")
+    if banner is not None:
+        for stream in (out.stdout, out.stderr):
+            for line in stream.splitlines():
+                line = line.strip()
+                if banner.match(line):
+                    return line
     return out.stdout.strip() or out.stderr.strip()
 
 
