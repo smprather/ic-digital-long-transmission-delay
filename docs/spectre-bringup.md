@@ -24,7 +24,7 @@ When a step is confirmed, record the Spectre version (`spectre -W`) next to it i
 - **Command:** `spectre.run_spectre_deck` runs `spectre -format psfascii -raw <edge>.raw +log <edge>.spectre.log [*spice.simulator_args] <edge>.sp`; any configured `spice.simulator_args` (`*extra`) are inserted after `+log` and before the deck filename. The deck runs under `spice.deck_timeout_min` (default 10 min; `0` disables the timeout; a timeout names that key), and a non-zero exit status is a failure.
 - **Output:** `<edge>.raw/timeSweep.tran.tran` if it exists, else `<edge>.raw/timeSweep.tran`: the name Spectre gives the first SPICE `.tran`. `psf.read_psf_ascii` reads it.
 - **Measurements:** computed in Python (`measure.evaluate`) from the saved waveforms, with ngspice `meas` semantics: first crossing, linear interpolation, trapezoid integrals.
-- **Identity:** the output of `spectre -W`, the sha256 of the `spectre` on the PATH, and both `spectre_DEFAULTS` and `SPECTRE_DEFAULTS` independently when present (`spectre.spectre_identity`). It is part of every probe key, so cached results never mix Spectre versions or site default options.
+- **Identity:** the `sub-version` banner from `spectre -W` when present, the sha256 of the `spectre` on the PATH, and both `spectre_DEFAULTS` and `SPECTRE_DEFAULTS` independently when present (`spectre.spectre_identity`). It is part of every probe key, so cached results never mix Spectre versions or site default options.
 
 ## Keep proprietary data out of this repository
 
@@ -37,7 +37,7 @@ Foundry models, site wire RC and via data stay in the overlay.
 ## 1. The executable and its identity
 
 - **Check:** run `spectre -W` and `spectre -V`. Find out whether the `spectre` on the PATH is a wrapper script.
-- **Expect:** `-W` prints a stable line that changes with every release and ISR. It returns quickly and checks out no license. Spectre 24.1.0.078 prints that line on stderr and nothing on stdout; `tool_version` reads stderr when stdout is empty.
+- **Expect:** `-W` prints a stable line that changes with every release and ISR. It returns quickly and checks out no license. Spectre 24.1.0.078 can print it on stderr. The identity uses the banner whether it appears on stdout or stderr, so host-local startup warnings do not affect it.
 - **If not:** change `spectre_identity`.
   - If `-W` is slow or takes a license, that is acceptable, because it runs only at startup/run boundaries: `load_tech` calls `spectre_identity()` when constructing the backend, and `refresh_identity()` / `Tech.begin_run` re-identifies it for each logical run. Say so in its docstring.
   - If the wrapper's sha256 never changes between versions, that is fine as long as the `-W` text does.
@@ -144,7 +144,7 @@ Spectre's SPICE mode also accepts HSPICE `.measure` statements. Use them once as
 - **Check:** an LSF run with the Spectre config.
 - **Expect:**
   - `spectre` is on the PATH, and licenses are available, inside LSF jobs;
-  - `spectre -W` on the workers prints the same text as on the submit host.
+  - `spectre -W` on the workers reports the same sub-version as on the submit host.
 
   The submit side refuses results from a different simulator identity, with the error "another simulator".
 - **If not:** set up the job environment, or the module loads, in the LSF config. Do not loosen the identity check.

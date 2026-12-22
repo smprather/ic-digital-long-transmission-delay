@@ -115,8 +115,7 @@ def build_spectre_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
 
 
 def spectre_identity(cancel: CancelToken | None = None) -> str:
-    """Spectre's `-W` output, the sha256 of the PATH executable and the site defaults,
-    for the revision.
+    """Spectre's version banner, executable SHA-256 and site defaults.
 
     Spectre prepends default command-line options to every run from `%S_DEFAULTS`
     (`%S` being the name it runs as, here `spectre`) or else `SPECTRE_DEFAULTS`.
@@ -129,7 +128,9 @@ def spectre_identity(cancel: CancelToken | None = None) -> str:
     exe = shutil.which("spectre")
     if exe is None:
         raise ConfigError("spectre is not on the PATH")
-    version = tool_version(exe, "spectre", cancel=cancel, args=("-W",))
+    # cdnsEnvCheck can print host-local diagnostics before the version banner.
+    version = tool_version(exe, "spectre", cancel=cancel, args=("-W",),
+                           banner=re.compile(r"sub-version[ \t]+\S"))
     digest = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
     parts = [version, f"sha256={digest}"]
     parts += [f"{var}={os.environ[var]}" for var in ("spectre_DEFAULTS", "SPECTRE_DEFAULTS")

@@ -247,15 +247,14 @@ def test_tcp_pilot_runs_request_with_low_dispatch_latency_and_small_log(tmp_path
         assert spec.name.startswith("longhaul-pilot-")
         assert spec.queue == settings.queue
         assert spec.memory_mb == settings.memory_mb
-        assert spec.command[:2] == ("/bin/sh", "-c")
-        script = spec.command[2]
+        assert len(spec.command) == 1
+        script = spec.command[0]
         assert "-m longhaul.farm_pilot" in script
         assert "--tcp" in script and "--nonce" in script
         assert f"--idle-min {settings.pilot_idle_min:g}" in script
         assert f"--pool-dir {pool.directory}" in script
-        inner = shlex.split(script)
-        assert len(inner) == 1 and inner[0].startswith("exec env -i ")
-        subprocess.run(["/bin/sh", "-n", "-c", inner[0]], check=True)
+        assert script.startswith("exec env -i ")
+        subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
         argv_text = " ".join(submit_argv(spec))
         assert "pilot.sh" not in argv_text
         assert "pilot-env.sh" not in argv_text
@@ -757,16 +756,61 @@ def test_pilot_environment_is_a_private_allowlist(tmp_path, monkeypatch):
     settings = _settings(max_jobs=1, env=("LONGHAUL_TEST_SECRET",))
     pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
     try:
-        command = " ".join(pool._pilot_command())
-        assert "hunter2" not in command
-        assert "env -i" in command
-        assert 'LONGHAUL_TEST_SECRET="${LONGHAUL_TEST_SECRET:-}"' in command
-        assert f'{PILOT_SECRET_ENV}="${{{PILOT_SECRET_ENV}:-}}"' in command
-        assert "UNRELATED_PILOT_SECRET" not in command
-        assert pool._secret.hex() not in command
-        assert "pilot.sh" not in command and "pilot-env.sh" not in command
+        command = pool._pilot_command()
+        assert len(command) == 1
+        script = command[0]
+        assert script.startswith("exec env -i ")
+        assert "hunter2" not in script
+        assert 'LONGHAUL_TEST_SECRET="${LONGHAUL_TEST_SECRET:-}"' in script
+        assert f'{PILOT_SECRET_ENV}="${{{PILOT_SECRET_ENV}:-}}"' in script
+        assert "UNRELATED_PILOT_SECRET" not in script
+        assert pool._secret.hex() not in script
+        assert "pilot.sh" not in script and "pilot-env.sh" not in script
     finally:
         pool.close()
+
+
+def test_pilot_command_is_one_bourne_expression_with_quoted_args_and_env(
+        tmp_path, monkeypatch):
+    """The scheduler shell sees one command, with argv and env intact."""
+    import longhaul.pilot as pilot_module
+
+    recorded = tmp_path / "recorded"
+    fake = tmp_path / "fake-pilot"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" > {shlex.quote(str(recorded))}.args\n"
+        f"env > {shlex.quote(str(recorded))}.env\n")
+    fake.chmod(0o700)
+    monkeypatch.setenv("LONGHAUL_TEST_SECRET", "hunter2 with 'quotes' and $dollar")
+    monkeypatch.setenv("UNRELATED_PILOT_SECRET", "nope")
+    monkeypatch.setattr(pilot_module.sys, "executable", str(fake))
+    settings = _settings(max_jobs=1, env=("LONGHAUL_TEST_SECRET",))
+    pool = PilotPool(settings, tmp_path / "farm with spaces",
+                     scheduler=RecordingScheduler())
+    pool._endpoint = {"host": "127.0.0.1", "port": 4567, "nonce": "n once"}
+    secret = "s3cret with 'quotes' and $dollar"
+    try:
+        command = pool._pilot_command()
+        assert len(command) == 1
+        assert "/bin/sh" not in command[0]
+        assert secret not in command[0]
+        subprocess.run(
+            ["/bin/sh", "-c", command[0]], check=True, cwd=tmp_path,
+            env={**os.environ, PILOT_SECRET_ENV: secret})
+    finally:
+        pool.close()
+    assert recorded.with_suffix(".args").read_text().splitlines() == [
+        "-m", "longhaul.farm_pilot", "--tcp", "127.0.0.1:4567",
+        "--nonce", "n once", "--idle-min", "10",
+        "--pool-dir", str(tmp_path / "farm with spaces" / "pool")]
+    child_env = dict(
+        line.split("=", 1)
+        for line in recorded.with_suffix(".env").read_text().splitlines()
+        if "=" in line)
+    assert child_env["LONGHAUL_TEST_SECRET"] == "hunter2 with 'quotes' and $dollar"
+    assert child_env[PILOT_SECRET_ENV] == secret
+    assert "UNRELATED_PILOT_SECRET" not in child_env
 
 
 def test_pilot_idle_min_zero_keeps_the_one_job_path(tmp_path):

@@ -161,7 +161,10 @@ def test_osdi_modules_are_refused_under_spectre(pdk):
 
 _FAKE_SPECTRE = """#!/bin/sh
 for a in "$@"; do
-  if [ "$a" = "-W" ]; then echo "{banner}" {banner_to}; exit 0; fi
+  if [ "$a" = "-W" ]; then
+    {diagnostics}
+    echo "{banner}" {banner_to}; exit 0
+  fi
 done
 {pause}last=""; raw=""; prev=""
 for a in "$@"; do
@@ -178,13 +181,13 @@ exit {code}
 
 def _fake_spectre(tmp_path, monkeypatch, psf, code=0, out_name="timeSweep.tran",
                   banner="sub-version 23.1.0.063.isr8 64bit (fake)", banner_to="",
-                  pause=""):
+                  pause="", diagnostics=""):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "spectre"
     script.write_text(_FAKE_SPECTRE.format(psf=psf, out_name=out_name, code=code,
                                            banner=banner, banner_to=banner_to,
-                                           pause=pause))
+                                           pause=pause, diagnostics=diagnostics))
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     return script
@@ -400,6 +403,29 @@ def test_the_spectre_identity_takes_the_subversion_from_stderr(tmp_path, monkeyp
     _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path),
                   banner="sub-version 24.1.0.078", banner_to=">&2")
     assert spectre_identity().startswith("sub-version 24.1.0.078 sha256=")
+
+
+def test_spectre_identity_ignores_host_local_warnings_before_the_banner(
+        tmp_path, monkeypatch):
+    # cdnsEnvCheck can print host-local warnings on stdout before `-W`'s
+    # sub-version line; they must not change the identity.
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path),
+                  diagnostics='echo "cdnsEnvCheck: warning from this host"')
+    monkeypatch.setenv("SPECTRE_DEFAULTS", "+aps")
+    ident = spectre_identity()
+    assert ident.startswith("sub-version 23.1.0.063.isr8 64bit (fake) sha256=")
+    assert "cdnsEnvCheck" not in ident
+    assert ident.endswith("SPECTRE_DEFAULTS=+aps")
+
+
+def test_spectre_identity_finds_a_stderr_banner_beside_stdout_diagnostics(
+        tmp_path, monkeypatch):
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path),
+                  diagnostics='echo "cdnsEnvCheck: warning from this host"',
+                  banner="sub-version 24.1.0.078", banner_to=">&2")
+    ident = spectre_identity()
+    assert ident.startswith("sub-version 24.1.0.078 sha256=")
+    assert "cdnsEnvCheck" not in ident
 
 
 @pytest.mark.parametrize("var", ["spectre_DEFAULTS", "SPECTRE_DEFAULTS"])
