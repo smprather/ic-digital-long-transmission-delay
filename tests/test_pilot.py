@@ -1842,14 +1842,12 @@ def test_emulator_pending_time_limit_is_reported_and_fails_waiting_requests(
                     timeout=90.0, interval=1.0)
         assert sched.exit_reason(pilot_job_id) == "pending time limit reached"
 
-        # The pool polls at 30 s, then every 5 minutes; advance that timer so
-        # the real one-minute pending limit does not make this a 5 minute test.
-        pool._last_bjobs_check = time.monotonic() - 1000.0
-        pool._burst_checked = True
-        pool._poll_unconnected_pilots()
-
-        # The supervisor can take the forced poll concurrently; wait for its
-        # request notification before reading the recorded reason.
+        # Make the five-minute status poll due and let the supervisor run it.
+        # Calling it from this thread can race the supervisor's next fill.
+        with pool._cv:
+            pool._last_bjobs_check = time.monotonic() - 1000.0
+            pool._burst_checked = True
+            pool._cv.notify_all()
         _wait_until(request.done.is_set, timeout=5.0)
         message = request.error or ""
         assert "was killed before connecting: pending time limit reached" in message
