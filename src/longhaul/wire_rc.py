@@ -38,6 +38,9 @@ class RCPerUm:
     c_below_f_per_um: float | None = None
     c_above_f_per_um: float | None = None
     c_sub_f_per_um: float | None = None
+    # Optional for unequal widths. If omitted, the backend is also queried
+    # at the neighbor's width to get its series resistance.
+    neighbor_r_ohm_per_um: float | None = None
 
     @property
     def c_total_f_per_um(self) -> float:
@@ -349,7 +352,8 @@ class MagicWireRCBackend(WireRCBackend):
 
         sheet_ohm = rules.sheet(corner, cfg.magic_layers[layer]) / 1000.0
         tc = cfg.tc1_ppm_per_k[layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
-        r_per_um = sheet_ohm * (1.0 + tc) / width_um
+        sheet_ohm *= 1.0 + tc
+        r_per_um = sheet_ohm / width_um
 
         cap_kwargs = {}
         if neighbor_width_um is not None:
@@ -374,6 +378,7 @@ class MagicWireRCBackend(WireRCBackend):
         couple = cap.couple_af * scale
         return RCPerUm(
             r_ohm_per_um=r_per_um,
+            neighbor_r_ohm_per_um=sheet_ohm / (neighbor_width_um or width_um),
             c_f_per_um=cap.total_af * scale,
             c_ground_f_per_um=ground,
             c_couple_f_per_um=couple,
@@ -466,6 +471,7 @@ class AnalyticalWireRCBackend(WireRCBackend):
         c_couple = 2 * pair
         return RCPerUm(
             r_ohm_per_um=r_per_um,
+            neighbor_r_ohm_per_um=self._sheet_ohm_per_sq / (neighbor_width_um or width_um),
             c_f_per_um=c_ground + c_couple,
             c_ground_f_per_um=c_ground,
             c_couple_f_per_um=c_couple,

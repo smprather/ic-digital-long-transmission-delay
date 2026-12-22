@@ -295,6 +295,26 @@ def test_cli_set_overrides_the_solve_file(fake_solve_cli):
     assert max_tran_ns == 0.9
 
 
+def test_cli_unshielding_uses_the_files_switching_settings(fake_solve_cli):
+    study = fake_solve_cli.solve_file
+    for flag in ("true", "false"):
+        study.write_text(f"""[solve]
+shielded = {flag}
+[sides]
+period_ns = 5.0
+mode = "same"
+phase_deg = 15.0
+stagger = 0.25
+""")
+        assert main(["solve", "--config", str(CONFIG), "--solve", str(study),
+                     "--set", "shielded=false"]) == 0
+    overridden, direct = (call[0] for call in fake_solve_cli.calls)
+    assert overridden == direct
+    assert not overridden.shielded
+    sides = overridden.sides
+    assert (sides.mode, sides.phase_deg, sides.stagger) == ("same", 15, 0.25)
+
+
 def _rule_cfg(tech, layer="Metal2"):
     """The fake tech's config with relative plane rules on `layer`."""
     tech.cfg = replace(tech.cfg, layer=layer, below_layer="one_below",

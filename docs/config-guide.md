@@ -393,6 +393,10 @@ fails every waiting request at once with `LSF rejected the pilot job 3 times:
 <bsub reason>; check [execution.lsf] queue/project/resources (longhaul
 doctor)`. A new request clears that state and tries one submission again; a
 success resets the counter.
+If a pilot connects before `bsub` returns, the pool matches it by job ID.
+If three consecutive pilots disconnect before `bsub` returns, produce no
+results and leave no other pilot available or pending, the pool stops
+submitting and fails waiting requests. A new request restarts submission.
 Cancelling a queued request removes it from the queue; cancel reaches a
 running pilot as a message (or
 `<pool>/cancel/<request id>` in file mode) so it kills its own simulator
@@ -732,7 +736,9 @@ def make_backend(cfg):
     return SiteWireRC(table, digest=...)
 ```
 
-Remember: `c_f_per_um` must equal `c_ground_f_per_um + c_couple_f_per_um`, where `c_couple_f_per_um` is the total capacitance to **both** same-layer neighbors combined. `neighbor_width_um` is each neighbor's width: the victim's width for signal neighbors, the layer's minimum width for a grounded shield (`route.shielded = true`). A backend that ignores this field treats the neighbors as the victim's width, so its coupling is insensitive to narrower shields; the Magic backend draws each neighbor at its own width.
+`c_f_per_um` must equal `c_ground_f_per_um + c_couple_f_per_um`, where `c_couple_f_per_um` is the total capacitance to **both** same-layer neighbors combined. Signal neighbors have the victim's width. A grounded shield uses the layer's minimum width (`route.shielded = true`). Magic draws the neighbors at `neighbor_width_um`. A backend that ignores that argument cannot account for narrower shields in its coupling.
+
+For unequal widths, return `RCPerUm.neighbor_r_ohm_per_um` to specify the series resistance of each shield between ground taps. If omitted, Longhaul calls `rc_per_um` again with the victim and neighbor widths exchanged and uses the second call's `r_ohm_per_um` for the shields. The two resistances share one cache entry.
 
 ---
 

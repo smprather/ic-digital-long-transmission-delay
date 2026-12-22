@@ -1233,6 +1233,33 @@ def test_a_cancel_during_the_polarity_phase_gives_cancelled(tmp_tech, inv_route,
     assert (r.n_stages, r.probe, r.warnings) == (None, None, ())
 
 
+def test_polarity_fix_keeps_earlier_search_warnings(tmp_tech, inv_route):
+    # N=6 is infeasible between settled N=3 and N=16, so the W-ary search emits
+    # its monotone warning; the odd N=3 answer then takes a restorer.
+    ready = threading.Event()
+    base = fake_polarity(
+        {1: 50, 2: 50, 3: 18, 4: 30, 6: 30, 16: 18}, restorer={3: 15})
+
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None,
+            max_tran_ns=None):
+        probe = base(tech, route, n, cancel, end=end, netlists=netlists,
+                     ledger=ledger, max_tran_ns=max_tran_ns)
+        if n == 6 and (end is None or end.kind != "restorer"):
+            return _infeasible(probe)
+        if n == 16 and (end is None or end.kind != "restorer"):
+            ready.set()
+        if n == 3 and (end is None or end.kind != "restorer"):
+            assert ready.wait(5), "the high-count probe never completed"
+        return probe
+
+    tech = replace_tech(tmp_tech, max_stages=16)
+    r = solve(tech, inv_route, 0.020, simulate_fn=sim, batch=4)
+    assert (r.status, r.n_stages, r.polarity_fix) == ("met", 3, "restorer")
+    warning = next(w for w in r.warnings
+                   if "N=6 did not settle between settled counts" in w)
+    assert warning in r.to_json()["warnings"]
+
+
 def test_a_cancel_seen_only_after_a_cached_candidate_still_gives_cancelled(tmp_tech, inv_route):
     # A cache hit returns normally even after a cancel, so solve re-checks the token.
     token = CancelToken()

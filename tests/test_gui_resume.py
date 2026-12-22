@@ -760,3 +760,64 @@ def test_resume_loads_old_sides_in_the_saved_problem(qtbot, pdk, tmp_path, caplo
                 if r.levelno >= logging.WARNING and "one symmetric setting" in r.getMessage()]
     assert len(warnings) == 1
     w2.close()
+
+
+def test_restore_state_rejects_malformed_optimize_weight_metadata(
+        qtbot, pdk, tmp_path, caplog):
+    """A damaged weight_changes/weights value drops the saved run with a
+    warning instead of escaping the Qt startup slot (review finding 10)."""
+    import logging
+
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    opt = w.optimize_tab
+    opt._set_free("layer", True)
+    opt.below_combo.setCurrentText("one_below")
+    opt.above_combo.setCurrentText("one_above")
+    problem = opt.problem()
+    opt._problem = problem
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    opt.rows = [_row(base, delay=2.1e-9, max_tran_ns=problem.max_tran_ns)]
+    opt._refs = {"delay": 2.1e-9}
+    opt.result = None
+    opt._refresh()
+    snapshot = w.capture_state()
+    assert snapshot["optimize"]["run"] is not None
+    w.close()
+
+    for label, corrupt in (
+        ("weight_changes", [{"after_points": "not-an-int"}]),
+        ("weight_changes", [{"after_points": 1, "weights": {"delay": -1.0}}]),
+        ("weight_changes", [{"after_points": 1, "weights": {"delay": 10 ** 400}}]),
+        ("weights", {"delay": "not-a-float"}),
+        ("weights", {"delay": -2.0}),
+        ("weights", {"delay": float("inf")}),
+        ("weights", {"delay": 10 ** 400}),
+    ):
+        bad = json.loads(json.dumps(snapshot))
+        bad["optimize"]["run"][label] = corrupt
+        w2 = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                        optimize_search_fn=_fake_search)
+        qtbot.addWidget(keep_alive(w2))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="longhaul.gui"):
+            w2.restore_state(bad)  # must not raise
+        restored = w2.optimize_tab
+        assert restored.rows == []
+        assert restored.result is None
+        assert restored._problem is None
+        assert restored._weight_changes == []
+        assert restored._weight_history_owned is False
+        assert any("ignoring invalid optimize run state" in record.message
+                   for record in caplog.records), label
+        w2.close()

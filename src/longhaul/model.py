@@ -83,6 +83,7 @@ class WireModel:
     above_scale: float = 1.0
     c_ground_raw_f_per_um: float = 0.0
     neighbor_width_um: float = 0.0
+    neighbor_r_ohm_per_um: float | None = None
 
 
 @dataclass(frozen=True)
@@ -747,6 +748,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         below_scale=route.below_scale,
         above_scale=route.above_scale,
         c_ground_raw_f_per_um=ground_raw, neighbor_width_um=neighbor_width,
+        neighbor_r_ohm_per_um=sheet_ohm * (1.0 + tc) / neighbor_width,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))
 
@@ -874,6 +876,22 @@ def _accepts_kwarg(fn, keyword: str) -> bool:
 def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
                 rules: MagicRules | None, geometry: RcGeometry,
                 cancel=None) -> RCPerUm:
+    """Resolve both resistances together so planning and simulation share a memo."""
+    rc = _evaluate_rc(cfg, pvt, wire_rc_backend, stack, rules, geometry, cancel)
+    width = geometry.neighbor_width_um
+    if width is None or width == geometry.width_um:
+        return rc
+    if rc.neighbor_r_ohm_per_um is None:
+        # Custom backends need not follow the built-in sheet resistance law.
+        other = replace(geometry, width_um=width, neighbor_width_um=geometry.width_um)
+        neighbor = _evaluate_rc(cfg, pvt, wire_rc_backend, stack, rules, other, cancel)
+        rc = replace(rc, neighbor_r_ohm_per_um=neighbor.r_ohm_per_um)
+    return rc
+
+
+def _evaluate_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
+                 rules: MagicRules | None, geometry: RcGeometry,
+                 cancel=None) -> RCPerUm:
     """One backend evaluation, with the value checks every caller relies on."""
     density_kwargs: dict[str, float] = {}
     if wire_rc_backend.supports_layer_density():
@@ -904,6 +922,9 @@ def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
     bad = []
     if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
         bad.append(f"r={rc.r_ohm_per_um!r}")
+    neighbor_r = rc.neighbor_r_ohm_per_um
+    if neighbor_r is not None and not (math.isfinite(neighbor_r) and neighbor_r > 0):
+        bad.append(f"neighbor_r={neighbor_r!r}")
     if not (math.isfinite(rc.c_f_per_um) and rc.c_f_per_um > 0):
         bad.append(f"c={rc.c_f_per_um!r}")
     for label, value in (("c_ground", rc.c_ground_f_per_um),
@@ -1013,6 +1034,7 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
         above_scale=route.above_scale,
         c_ground_raw_f_per_um=ground_raw,
         neighbor_width_um=neighbor_width_um(stack, route),
+        neighbor_r_ohm_per_um=rc.neighbor_r_ohm_per_um,
         cap=None,
         via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))

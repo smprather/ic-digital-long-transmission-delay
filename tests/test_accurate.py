@@ -4,13 +4,14 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from helpers import canned_result
+from helpers import canned_result, fake_tech
 
 from longhaul import accurate
 from longhaul.errors import Cancelled
-from longhaul.model import default_route
+from longhaul.model import default_route, end_spec, route_facts
 from longhaul.ngspice import CancelToken
 from longhaul.probe import ProbeResult
 
@@ -135,6 +136,89 @@ def test_different_n_adds_current_n_column_with_restorer_end(pdk):
     stages = next(row for row in cmp.rows() if row.name == "n_stages")
     assert stages.cells == ("5", "6", "5")
     assert [_delta(stages, i).abs_text for i in range(2)] == ["+1", "0"]
+
+
+def test_same_n_rebuilds_facts_and_clears_search_only_fields(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, reduce_algorithm="ideal-cell")
+    route = _route(pdk)
+    current = _met(route, 5, 1e-9, polarity_fix="restorer")
+    end = end_spec(tech.cfg, tech.catalog, route, "restorer")
+    stale_wire = tech.wire(route)
+    old_facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, stale_wire,
+                            end, 5, 9999.0)
+    current = replace(
+        current, facts=old_facts, best_n=7, best_worst_tran_s=3e-10,
+        start_n=4, polarity_delay_even_s=5e-9, polarity_delay_restorer_s=6e-9)
+    accurate_facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, stale_wire,
+                                 end_spec(tech.cfg, tech.catalog, route), 6, 1100.0)
+
+    def simulate(tech, route, n, cancel=None, end=None, max_tran_ns=None):
+        return _probe(n, 1.2e-9, tran_s=2e-9)
+
+    cmp = accurate.accurate_solve(
+        tech, route, 1.0,
+        solve_fn=_Solves(current, _met(route, 6, 1.1e-9, facts=accurate_facts)),
+        simulate_fn=simulate)
+    same_n = cmp.accurate_at_current_n
+    assert same_n is not None and same_n.status == "cannot_meet"
+    assert same_n.facts is not None and same_n.facts is not old_facts
+    assert same_n.facts.drive_ohms == 1100.0
+    assert same_n.facts.n_stages == 5 and same_n.facts.end_kind == "restorer"
+    assert same_n.best_n == 5
+    assert same_n.best_worst_tran_s == pytest.approx(2e-9)
+    assert same_n.start_n == 1 and same_n.fast_seed is None
+    assert same_n.polarity_delay_even_s is None
+    assert same_n.polarity_delay_restorer_s is None
+    assert same_n.warnings == () and same_n.failed == ()
+    assert same_n.to_json()["facts"]["drive_ohms"] == 1100.0
+
+
+def test_all_three_phases_share_and_close_the_selected_executor(pdk, monkeypatch):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
+    route = _route(pdk)
+
+    executor = Mock()
+    monkeypatch.setattr(accurate, "run_executor", lambda tech: executor)
+    calls = []
+    results = [_met(route, 5, 1e-9), _met(route, 6, 1.1e-9)]
+
+    def solve(tech, route, max_tran_ns, cancel=None, progress=None, sigma=None,
+              executor=None):
+        calls.append(("solve", executor))
+        return results.pop(0)
+
+    def simulate(tech, route, n, cancel=None, end=None, max_tran_ns=None,
+                 executor=None):
+        calls.append(("simulate", executor))
+        return _probe(n, 1.2e-9)
+
+    cmp = accurate.accurate_solve(tech, route, 1.0, solve_fn=solve,
+                                  simulate_fn=simulate)
+    assert cmp.accurate_at_current_n is not None
+    assert calls == [("solve", executor), ("solve", executor), ("simulate", executor)]
+    executor.close.assert_called_once_with()
+
+
+def test_an_explicit_executor_is_used_and_left_open(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
+    route = _route(pdk)
+
+    executor = Mock()
+    calls = []
+    results = [_met(route, 5, 1e-9), _met(route, 5, 1.1e-9)]
+
+    def solve(tech, route, max_tran_ns, cancel=None, progress=None, sigma=None,
+              executor=None):
+        calls.append(executor)
+        return results.pop(0)
+
+    cmp = accurate.accurate_solve(
+        tech, route, 1.0, solve_fn=solve, simulate_fn=_no_simulate,
+        executor=executor)
+    assert cmp.accurate_at_current_n is None
+    assert calls == [executor, executor]
+    executor.close.assert_not_called()
 
 
 def test_failed_side_still_compares(pdk):

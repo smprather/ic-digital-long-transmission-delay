@@ -17,6 +17,7 @@ from longhaul.lsf import (
     LsfExecutor,
     LsfScheduler,
     Scheduler,
+    _BatchStatusPoller,
     parse_exit_reason,
 )
 from longhaul.ngspice import CancelToken, RunOutput, ToolOutput
@@ -346,6 +347,75 @@ def test_pending_limit_adds_ptl_to_bsub_argv():
     argv = submit_argv(spec(pending_limit_min=12.5))
     assert argv[argv.index("-ptl") + 1] == "12.5"
     assert "-ptl" not in submit_argv(spec())
+
+
+def test_closing_batch_status_poller_wakes_a_queued_waiter():
+    class Scheduler:
+        def statuses(self, job_ids):
+            return {job_id: ("running", "") for job_id in job_ids}
+
+    poller = _BatchStatusPoller(Scheduler(), 3600.0, time.monotonic, time.sleep)
+    assert poller.status("first") == ("running", "")
+    errors = []
+
+    def wait():
+        try:
+            poller.status("second")
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    poller.close()
+    thread.join(1.0)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+
+
+def test_closing_batch_status_poller_fails_an_in_flight_poll():
+    class Scheduler:
+        def __init__(self):
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def statuses(self, job_ids):
+            self.started.set()
+            self.release.wait(2.0)
+            return {job_id: ("running", "") for job_id in job_ids}
+
+    scheduler = Scheduler()
+    poller = _BatchStatusPoller(scheduler, 0.01, time.monotonic, time.sleep)
+    errors = []
+
+    def wait():
+        try:
+            poller.status("job")
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    assert scheduler.started.wait(1.0)
+    poller.close()
+    scheduler.release.set()
+    thread.join(1.0)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+
+
+def test_batch_status_wait_respects_the_deadline():
+    class Scheduler:
+        def statuses(self, job_ids):
+            return {job_id: ("pending", "") for job_id in job_ids}
+
+    poller = _BatchStatusPoller(Scheduler(), 1.0, time.monotonic, time.sleep)
+    assert poller.status("first") == ("pending", "")
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        poller.status("second", deadline=started + 0.05)
+    assert time.monotonic() - started < 0.5
+    poller.close()
 
 
 def test_executor_batches_concurrent_job_statuses(tmp_path):
@@ -1055,6 +1125,24 @@ def test_timeout_kills_the_job(tmp_path):
     with pytest.raises(SimulationFailed, match="timed out"):
         executor(tmp_path, sched, timeout_s=0.08).run_probe(
             probe_job(), work_dir(tmp_path))
+    assert sched.cancelled == ["100"]
+
+
+def test_pending_timeout_does_not_sleep_past_the_deadline(tmp_path):
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += float(seconds)
+
+    sched = FakeScheduler(["pending"] * 1000)
+    ex = executor(tmp_path, sched, timeout_s=0.1, poll_interval_s=5.0,
+                  clock=lambda: clock[0], sleep=sleep)
+    try:
+        with pytest.raises(SimulationFailed, match="timed out"):
+            ex.run_probe(probe_job(), work_dir(tmp_path))
+    finally:
+        ex.close()
+    assert clock[0] <= 0.5
     assert sched.cancelled == ["100"]
 
 

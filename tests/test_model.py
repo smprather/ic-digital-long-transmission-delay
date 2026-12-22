@@ -502,28 +502,30 @@ def test_wire_model_carries_neighbor_width_and_cap_geometry(pdk):
 
 
 def test_wire_from_backend_passes_neighbor_width_to_custom_backends(pdk):
-    seen = {}
+    seen = []
 
     class NeighborBackend(SiteWireRCBackend):
         def rc_per_um(self, *args, neighbor_width_um=None, **kwargs):
-            seen["neighbor_width_um"] = neighbor_width_um
-            return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
+            seen.append((kwargs["width_um"], neighbor_width_um))
+            return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16, neighbor_r_ohm_per_um=0.16)
 
     r = replace(route(pdk, layer="Metal4", width_factor=2.0, shielded=True),
                 below_layer="FOX", above_layer="none")
-    wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
-                      NeighborBackend(), r)
-    assert seen["neighbor_width_um"] == pytest.approx(0.2)
+    wire = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                             NeighborBackend(), r)
+    assert seen == [(0.4, 0.2)]
+    assert wire.neighbor_r_ohm_per_um == 0.16
 
-    # A backend that ignores the field still resolves (it gets equal-width behavior).
+    # Older backends can have a nonlinear width dependence.
     class IgnoringBackend(SiteWireRCBackend):
         def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer,
                       above_layer, below_density=1.0, above_density=1.0,
                       rules=None, stack=None, cancel=None, neighbor_width_um=None):
-            return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
+            return RCPerUm(0.05 / width_um ** 2, 2e-16, 1.2e-16, 0.8e-16)
 
-    wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
-                      IgnoringBackend(), r)
+    wire = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                             IgnoringBackend(), r)
+    assert wire.neighbor_r_ohm_per_um == pytest.approx(4 * wire.r_ohm_per_um)
 
 
 def test_the_base_neighbor_width_is_the_victim_width_for_signals(pdk):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -382,13 +383,46 @@ def weight_change_to_json(change: WeightChange) -> dict[str, Any]:
                         for metric in METRICS}}
 
 
+def weight_values_from_json(
+    data: Mapping[str, Any], name: str, *, fill: bool = False,
+) -> dict[str, float]:
+    """Finite, non-negative objective weights from a state mapping.
+
+    Missing metrics are omitted (or 0 when `fill`); a weights set that is
+    empty is fine, but one that is all zero or whose sum overflows is refused.
+    """
+    weights: dict[str, float] = {}
+    for metric in METRICS:
+        if metric in data:
+            weights[metric] = _weight_number(data[metric], f"{name}.{metric}")
+        elif fill:
+            weights[metric] = 0.0
+    if weights and (not any(weights.values())
+                    or not math.isfinite(sum(weights.values()))):
+        raise ValueError(
+            f"{name}: weights must be finite, non-negative, and not all 0")
+    return weights
+
+
+def _weight_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{name} must be finite") from None
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{name} must be a finite number at least 0")
+    return number
+
+
 def weight_change_from_json(data: Mapping[str, Any]) -> WeightChange:
     data = _as_mapping(data, "weight_change")
     after = data.get("after_points")
     if isinstance(after, bool) or not isinstance(after, int) or after < 0:
         raise TypeError("weight_change.after_points must be a non-negative int")
     raw = _as_mapping(data.get("weights"), "weight_change.weights")
-    weights = {metric: float(raw.get(metric, 0.0)) for metric in METRICS}
+    weights = weight_values_from_json(raw, "weight_change.weights", fill=True)
     return WeightChange(after_points=after, weights=weights)
 
 
@@ -441,7 +475,8 @@ def optimize_result_from_json(
     weights = None
     if raw_weights is not None:
         mapping = _as_mapping(raw_weights, "optimize_result.weights")
-        weights = {metric: float(mapping.get(metric, 0.0)) for metric in METRICS}
+        weights = weight_values_from_json(
+            mapping, "optimize_result.weights", fill=True)
     raw_changes = data.get("weight_changes") or ()
     if not isinstance(raw_changes, (list, tuple)):
         raise TypeError("optimize_result.weight_changes must be a sequence")

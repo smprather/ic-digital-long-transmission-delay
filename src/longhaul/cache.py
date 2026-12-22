@@ -509,6 +509,60 @@ def _deck_file_paths(deck) -> list[Path]:
     return spice_paths + osdi_paths
 
 
+def _deck_digest_and_files(tech: Tech, deck) -> tuple[str, dict[str, str]]:
+    """Canonical deck digest and transitive inputs for probe, drive and seed keys.
+
+    A generated netlist lives under a different cache root in each run.
+    Preserve its relative name and content, resolving asset aliases first.
+    """
+    cache_dir = getattr(tech, "cache_dir", None)
+    cache_prefix = (str(Path(cache_dir).resolve())
+                    if cache_dir is not None else None)
+
+    def cache_token_text(text: str) -> str:
+        if cache_prefix is None:
+            return text
+        return text.replace(cache_prefix + os.sep, "$LONGHAUL_CACHE" + os.sep)
+
+    def cache_token_path(path: str) -> str:
+        if cache_prefix is None:
+            return path
+        if path == cache_prefix:
+            return "$LONGHAUL_CACHE"
+        if path.startswith(cache_prefix + os.sep):
+            return "$LONGHAUL_CACHE" + path[len(cache_prefix):]
+        return path
+
+    cache_text = cache_token_text(dealias_text(deck.text))
+    spice_paths, osdi_paths = _deck_paths(deck)
+    canonical_refs = [dealias_path(path) for path in spice_paths]
+    files: dict[str, str] = {}
+    for path in file_closure(canonical_refs):
+        canonical = dealias_path(path)
+        files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
+            if canonical.is_file() else "missing"
+    for path in osdi_paths:
+        normalized = dealias_path(path.parent.resolve() / path.name)
+        files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
+    files = dict(sorted(files.items()))
+    return deck_digest(cache_text), files
+
+
+def deck_key_inputs(tech: Tech, deck) -> tuple[dict, dict[str, str]]:
+    """Include measurements evaluated outside the simulator, even when
+    their definitions appear only in comments in the rendered deck."""
+    digest, files = _deck_digest_and_files(tech, deck)
+    return {
+        "sha256": digest,
+        "derate": deck.derate,
+        "names": list(deck.names),
+        "optional": list(deck.optional),
+        "tran_step_ps": deck.tran_step_ps,
+        "measures": [measure_to_json(measure) for measure in deck.measures],
+        "waveform": [signal_to_json(signal) for signal in deck.waveform],
+    }, files
+
+
 def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
                     wire: WireModel | None = None,
                     end=None,
@@ -534,26 +588,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     if drive_ohms is None:
         drive_ohms = tech.drive_ohms(tech.catalog.get(route.vth, route.family, route.drive))
     decks: dict[str, dict] = {}
-    spice_references_paths: list[Path] = []
-    osdi_paths: list[Path] = []
-    cache_dir = getattr(tech, "cache_dir", None)
-    cache_prefix = (str(Path(cache_dir).resolve())
-                    if cache_dir is not None else None)
-
-    def cache_token_text(text: str) -> str:
-        if cache_prefix is None:
-            return text
-        return text.replace(cache_prefix, "$LONGHAUL_CACHE")
-
-    def cache_token_path(path: str) -> str:
-        if cache_prefix is None:
-            return path
-        if path == cache_prefix:
-            return "$LONGHAUL_CACHE"
-        if path.startswith(cache_prefix + os.sep):
-            return "$LONGHAUL_CACHE" + path[len(cache_prefix):]
-        return path
-
+    files: dict[str, str] = {}
     edges = ("cycle",)
     for edge in edges:
         # Pin the tech's explicit run while the deck is built, so asset
@@ -564,30 +599,8 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns,
                 drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
-        decks[edge] = {
-            "sha256": deck_digest(cache_token_text(dealias_text(deck.text))),
-            "derate": deck.derate,
-            "names": list(deck.names),
-            "optional": list(deck.optional),
-            "tran_step_ps": deck.tran_step_ps,
-            "measures": [measure_to_json(measure) for measure in deck.measures],
-            "waveform": [signal_to_json(signal) for signal in deck.waveform],
-        }
-        spice_paths, osdi = _deck_paths(deck)
-        spice_references_paths += spice_paths
-        osdi_paths += osdi
-    files: dict[str, str] = {}
-    # Canonicalise aliased references to their real sources before keying:
-    # the alias location carries a per-run id that must not enter the key.
-    canonical_refs = [dealias_path(path) for path in spice_references_paths]
-    for path in file_closure(canonical_refs):
-        canonical = dealias_path(path)
-        files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
-            if canonical.is_file() else "missing"
-    for path in osdi_paths:
-        normalized = dealias_path(path.parent.resolve() / path.name)
-        files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
-    files = dict(sorted(files.items()))
+        decks[edge], inputs = deck_key_inputs(tech, deck)
+        files.update(inputs)
 
     cell_map = {cell.name: cell for cell in tech.cells_for(route, end)}
     for cell, _load_f in stage_sources(tech, route, n_stages, wire, end):
@@ -596,7 +609,9 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     cells = {name: _cell_digest(cell_map[name], revision)
              for name in sorted(cell_map)}
     wire_post = dataclasses.asdict(wire)
-    for name in ("c_below_f_per_um", "c_above_f_per_um", "c_sub_f_per_um",
+    # Shield resistance is already captured by the deck and never used in
+    # post-processing. Keep existing keys for routes whose deck is unchanged.
+    for name in ("neighbor_r_ohm_per_um", "c_below_f_per_um", "c_above_f_per_um", "c_sub_f_per_um",
                  "below_scale", "above_scale"):
         wire_post.pop(name, None)
     route_post = dataclasses.asdict(route)
@@ -646,43 +661,14 @@ def drive_key_parts(tech: Tech, cell, deck, *,
     probe key, so a run under another root or an attached `--cache-from` run
     computes the same key for the same cell and inputs.
     """
-    cache_dir = getattr(tech, "cache_dir", None)
-    cache_prefix = (str(Path(cache_dir).resolve())
-                    if cache_dir is not None else None)
-
-    def cache_token_text(text: str) -> str:
-        if cache_prefix is None:
-            return text
-        return text.replace(cache_prefix, "$LONGHAUL_CACHE")
-
-    def cache_token_path(path: str) -> str:
-        if cache_prefix is None:
-            return path
-        if path == cache_prefix:
-            return "$LONGHAUL_CACHE"
-        if path.startswith(cache_prefix + os.sep):
-            return "$LONGHAUL_CACHE" + path[len(cache_prefix):]
-        return path
-
-    cache_text = cache_token_text(dealias_text(deck.text))
-    spice_paths, osdi_paths = _deck_paths(deck)
-    canonical_refs = [dealias_path(path) for path in spice_paths]
-    files: dict[str, str] = {}
-    for path in file_closure(canonical_refs):
-        canonical = dealias_path(path)
-        files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
-            if canonical.is_file() else "missing"
-    for path in osdi_paths:
-        normalized = dealias_path(path.parent.resolve() / path.name)
-        files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
-    files = dict(sorted(files.items()))
+    digest, files = _deck_digest_and_files(tech, deck)
     revision = getattr(tech, "revision", None)
     return {
         "key_version": DRIVE_KEY_VERSION,
         "longhaul": longhaul.__version__,
         "cell": {"name": cell.name, "digest": _cell_digest(cell, revision)},
         "deck": {
-            "sha256": deck_digest(cache_text),
+            "sha256": digest,
             "edge": deck.edge,
             "names": list(deck.names),
             "optional": list(deck.optional),

@@ -524,6 +524,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     lateral_per_um = couple_half / 2
     cg_plain = wire.c_ground_f_per_um
     cg_both = wire.c_ground_f_per_um + couple_half
+    shield_r = wire.neighbor_r_ohm_per_um if shielded else None
+    if shielded and shield_r is None and wire.neighbor_width_um > 0:
+        # Legacy wire models supply geometry and a single sheet resistance.
+        shield_r = wire.r_ohm_per_um * wire.width_um / wire.neighbor_width_um
     mesh_texts = [
         "Mesh: one R/C chain per wire on the shared mesh breakpoints.",
         (f"Piece of length L: R = {wire.r_ohm_per_um:.4g} ohm/um x L; node ground cap "
@@ -536,6 +540,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         ("the unscaled coupling is split between the two neighbors and the two ends "
          "of the piece."),
     ]
+    if shield_r is not None:
+        mesh_texts.append(f"Shield R = {shield_r:.4g} ohm/um x L between ground taps.")
     for text in mesh_texts:
         elements += _wrap_comment(text)
     mesh_prefixes = ("vw", "lw", "rw") + tuple(
@@ -545,7 +551,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         for prefix in mesh_prefixes:
             a, b = start_node(prefix, j), end_node(prefix, j + 1)
             if not (a == "0" and b == "0"):
-                elements.append(f"R{prefix}{j} {a} {b} {wire.r_ohm_per_um * piece_um:.6g}")
+                r_per_um = (shield_r if prefix != "vw" and shield_r is not None
+                            else wire.r_ohm_per_um)
+                elements.append(f"R{prefix}{j} {a} {b} {r_per_um * piece_um:.6g}")
             if prefix == "vw":
                 ground = wire.c_ground_f_per_um
             elif prefix.endswith("xw"):

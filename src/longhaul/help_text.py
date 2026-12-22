@@ -52,12 +52,14 @@ results'.
 A solve selects the run's executor too: with `[execution.lsf]` enabled Solve
 runs on the farm (pilot jobs by default; `execution.lsf.pilot_idle_min = 0`
 keeps one job per simulation); see 'longhaul help config'.
+--set shielded=false activates the [sides] settings from --solve FILE.
 --accurate solves twice, as configured and with unreduced cell netlists at
 >= 10 mesh pieces per stage (plus the configured N re-simulated accurately
 when the stage counts differ), and prints one comparison table with signed
 abs and rel deltas (* marks a change over 1%). With --json, stdout is the
 comparison document (rows with delta_abs in SI and delta_rel_pct); the
-table goes to stderr. The exit code follows the accurate solve's status.
+table goes to stderr. The extra comparison uses the same executor and
+the unreduced drive resistance. The exit code follows the accurate solve's status.
 Solves first run a coarse W-ary search at the backend's `very_low`
 accuracy and start the configured search at its high end. The width of
 both searches follows the solve's slots (`max(solve.probe_window, allocated
@@ -423,6 +425,9 @@ Traps that cost agents the most time:
     (`LSF rejected the pilot job 3 times: ...; check
     [execution.lsf] queue/project/resources (longhaul doctor)`), and a
     new request retries one submission (a success resets the counter).
+    If three consecutive pilots disconnect before bsub returns without
+    producing a result and no other pilot is available or pending, the
+    pool fails waiting requests and pauses until a new request arrives.
     Pilots connect over an authenticated TCP endpoint
     (pilot_host default socket.getfqdn(), pilot_port default 0 =
     OS-chosen). TCP pilots are submitted inline with
@@ -530,6 +535,7 @@ Solve, sweep and optimize study files
 --solve FILE   route fields + max_tran_ns + sigma under [solve], plus
                neighbor settings under [sides] (see README "Solve file").
                Neighbor settings cannot be set with --set.
+               --set shielded=false uses the file's [sides] settings.
 --sweep FILE   [sweep] x / group_by / below / above / outputs, fixed
                values under [sweep.fixed], [sides] as above. max_points
                is the route budget (--max-points overrides); plans over

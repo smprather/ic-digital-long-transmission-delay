@@ -1405,22 +1405,24 @@ def _solve_impl(tech: Tech, route: RouteInputs, max_tran_ns: float,
     if chosen is not None and cell.inverting and chosen.n_stages % 2 == 1:
         interrupted = None
         try:
-            (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
-             extra_probes, interrupted) = _fix_polarity(
+            (polarity_fix, chosen, polarity_even, polarity_restorer,
+             polarity_warnings, extra_probes, interrupted) = _fix_polarity(
                 tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done,
                 failures, scope, batch, note, inflight, max_tran_ns=max_tran_ns,
                 sigma_multiplier=sigma_multiplier, stop_on_failure=stop_on_failure,
                 prefetched=polarity_cache)
         except Cancelled:
             interrupted = "cancelled"
+            polarity_warnings = []
         # A cancel can also land while a cached candidate returns normally, so
         # re-check the token: half a polarity phase is not a "met" result.
         if interrupted is None and cancel is not None and cancel.cancelled:
             interrupted = "cancelled"
+        warnings.extend(polarity_warnings)
         if interrupted is not None:
             status, chosen = interrupted, None
             polarity_fix = polarity_even = polarity_restorer = None
-            warnings, extra_probes = [], []
+            extra_probes = []
             if interrupted == "failed" and failures:
                 error, error_logs = _first_failure(failures)
 

@@ -129,6 +129,10 @@ DEBUG); 3 consecutive rejections with no live pilot fail every waiting
 request with `LSF rejected the pilot job 3 times: ...; check
 [execution.lsf] queue/project/resources (longhaul doctor)`, and a new
 request retries one submission (a success resets the counter).
+If three consecutive pilots connect and exit before `bsub` returns, produce
+no results and leave no pilot available or pending, the pool pauses and
+fails waiting requests. Check the last job ID in the warning and inspect
+its scheduler log. A new request restarts submission.
 Pilots use an authenticated TCP
 endpoint (`pilot_host`, `pilot_port`): TCP jobs are submitted inline with
 `--tcp HOST:PORT --nonce N --idle-min M --pool-dir ...` and the secret only in
@@ -187,11 +191,16 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
   losslessly (one summary line at launch, plus a `cache-from: N runs` status-bar
   label). `--resume` re-expands stored patterns; an explicit flag
   replaces them.
+- When checking a shield override, inspect `route.sides` in the Solve JSON.
+  `--set shielded=false` activates the file's switching pattern. A shielded
+  route keeps the period and ignores the other switching settings.
 - Numbers that look off but no error? `longhaul solve --accurate` (the
   Solve tab's Accurate solve button) re-solves with unreduced cell
   netlists and >= 10 mesh pieces per stage and tables every metric with
   abs/rel deltas: a large delta means the fast settings (reduction or
-  mesh spacing) are the cause, not the route.
+  mesh spacing) affect the result. If N changes, compare the extra column
+  at the original N to isolate the settings change. It uses the unreduced
+  drive resistance and the same local or LSF executor as the two solves.
 - Auto transient step (`solve.tran_step = "auto"`, divided by
   `solve.tran_step_divisor`) and auto mesh (`path.mesh = "auto"`, RC <=
   `path.mesh_rc_fraction` of the worst transition) use the coarse pass's

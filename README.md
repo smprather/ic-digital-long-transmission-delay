@@ -622,6 +622,9 @@ larger; an exact fit counts as meeting it. Extraction uses the actual snapped
 space and draws each neighbor at its own width (`neighbor_width_um`);
 a custom wire-RC backend receives `neighbor_width_um` and a backend that
 ignores it gets the equal-width (victim-width neighbor) coupling.
+Between ground taps the deck uses the shield's own series resistance.
+For unequal widths a backend can supply `RCPerUm.neighbor_r_ohm_per_um`
+directly. Otherwise Longhaul queries it again at the shield width.
 
 The output `um_per_bit` ("Signal pitch", `um/bit`) is the routing width one
 bit consumes: unshielded `k * P`; shielded `2 * k_shield * P` (sig | shield |
@@ -1350,7 +1353,10 @@ exits at once with 130 (in-flight work killed; finished rows kept).
 configured, then again with unreduced cell netlists (`[spice.lpe.reduce]
 algorithm = "none"` on the same extractions) and at least 10 mesh pieces per
 stage, everything else unchanged. When the two stage counts differ, the
-configured N is also simulated with the accurate settings. It prints a settings
+configured N is also simulated with the accurate settings. All three
+measurements use the selected executor, including LSF when enabled. The
+extra column retains the configured end arrangement and uses the unreduced
+driver resistance for its Elmore estimate. It prints a settings
 line and one table of every metric: a column per result, then a `Δ abs`
 (accurate − current, in the row's unit) and `Δ rel` (% of current) pair per
 comparison; `*` marks a change over 1%. With `--json`, stdout carries the three
@@ -1400,7 +1406,9 @@ stagger = 0.0
 
 Fields the file omits keep the config defaults. `shielded = true` in `[solve]`
 puts minimum-width grounded shields on both sides. Neighbor settings cannot be
-set with `--set`; they come from a solve, sweep or optimize file. A
+set with `--set`; they come from a solve, sweep or optimize file.
+Overriding a shielded Solve file with `--set shielded=false` activates
+the file's `[sides]` settings, including phase and stagger. A
 `cap_multiplier` key is refused here as it is in Sweep and Optimize files:
 it was removed in 0.10.0 because coupling is never scaled — use
 `below_scale` and `above_scale` for the layers below and above. An
@@ -1589,6 +1597,9 @@ into the own cache. Probes (`cache/probes/<key>/`), coarse search results
 (`cache/seed-probes/`) and the solve journal (`cache/solves.jsonl`, used by
 the Sweep and Optimize cache estimates) are read through; wire-cap, LPE and
 reduced-netlist caches stay per run.
+Coarse probes match across run directories when the generated netlists
+and other inputs match. Editing a referenced SPICE file, including an
+indirect include from `spice.deck_lines`, invalidates the affected probes.
 
 At launch the CLI prints one summary line to stderr and logs it, for example:
 
@@ -2737,6 +2748,10 @@ fails every waiting request at once with `LSF rejected the pilot job 3 times:
 <bsub reason>; check [execution.lsf] queue/project/resources (longhaul
 doctor)`. A new request clears that state and tries one submission again; a
 success resets the counter.
+If a pilot connects before `bsub` returns, the pool matches it by job ID.
+If three consecutive pilots disconnect before `bsub` returns, produce no
+results and leave no other pilot available or pending, the pool stops
+submitting and fails waiting requests. A new request restarts submission.
 Cancelling a queued request removes it from the queue;
 cancel reaches a running pilot as a message (or `<pool>/cancel/<request id>` in
 file mode), and the pilot kills its own simulator process group and answers

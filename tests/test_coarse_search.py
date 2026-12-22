@@ -206,6 +206,43 @@ def test_a_coarse_spectre_job_round_trips_through_the_farm_as_its_coarse_backend
     assert request["simulator"] == "sp-1"
 
 
+def test_seed_key_tracks_crossings_measured_from_saved_waveforms(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.deck import Deck
+    from longhaul.measure import Crossing, Measure, Signal
+
+    tech = fake_tech(pdk, tmp_path)
+    crossing = Crossing(Signal("v", "in"), 0.5, "rise")
+    measure = Measure("a_rise", "when", targ=crossing)
+    deck = Deck(text="* search\n.probe tran v(in)\n.end\n", edge="n1",
+                n_stages=1, tstop_s=1e-9, names=("a_rise",), derate=1.0,
+                measures=(measure,))
+    later = dataclasses.replace(measure, targ=dataclasses.replace(crossing, after_s=1e-10))
+    changed = dataclasses.replace(deck, measures=(later,))
+    assert seed_key(tech, deck, ()) != seed_key(tech, changed, ())
+
+
+def test_seed_key_tracks_extra_includes_and_their_dependencies(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.deck import Deck
+
+    tech = fake_tech(pdk, tmp_path / "cache")
+    extra = tmp_path / "extra.spice"
+    nested = tmp_path / "options.spice"
+    extra.write_text('.include "options.spice"\n')
+    nested.write_text(".option TEMP=25\n")
+    deck = Deck(text=f'* search\n.include "{extra}"\n.end\n', edge="n1",
+                n_stages=1, tstop_s=1e-9, names=(), derate=1.0)
+    key = seed_key(tech, deck, ())
+    nested.write_text(".option TEMP=85\n")
+    changed = seed_key(tech, deck, ())
+    assert changed != key
+    extra.write_text(".option TEMP=105\n")
+    assert seed_key(tech, deck, ()) not in (key, changed)
+
+
 def test_attached_caches_are_read_for_coarse_seeds_without_writing(
         pdk, tmp_path):
     import json
@@ -220,16 +257,21 @@ def test_attached_caches_are_read_for_coarse_seeds_without_writing(
     tech.compute = ComputeBudget(local=2)
     tech.client = lambda: tech.compute.default_client
     tech.revision = "rev-test"
-    tech.cell_netlists = lambda cells, cancel=None, ideal_cell=False: {
-        cell.name: pdk.cfg.netlists[0] for cell in cells}
-
     route = dataclasses.replace(_route(tech), length_um=3456.789)
     limit_ns, max_stages = 0.020, 12
     cell = tech.catalog.get(route.vth, route.family, route.drive)
     wire = tech.wire(route)
     end = end_spec(tech.cfg, tech.catalog, route)
-    netlists = tech.cell_netlists(tech.cells_for(route, end), ideal_cell=True)
     attached_cache = tmp_path / "attached" / "cache"
+    # Each run produces the same netlist in its own cache directory.
+    for directory in (tech.cache_dir, attached_cache):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "reduced.spice").write_text("* identical cell\n")
+    tech.cell_netlists = lambda cells, cancel=None, ideal_cell=False: {
+        cell.name: tech.cache_dir / "reduced.spice" for cell in cells}
+    own_cache = tech.cache_dir
+    tech.cache_dir = attached_cache
+    netlists = tech.cell_netlists(tech.cells_for(route, end), ideal_cell=True)
     seed_dir = attached_cache / "seed-probes"
     seed_dir.mkdir(parents=True)
     # The monotone coarse curve passes from N=3 on; any W-ary probe is cached.
@@ -241,6 +283,7 @@ def test_attached_caches_are_read_for_coarse_seeds_without_writing(
         (seed_dir / f"{key}.json").write_text(
             json.dumps({"values": cycle_values(deck, transition_s)}))
     before = {path.name: path.read_bytes() for path in seed_dir.iterdir()}
+    tech.cache_dir = own_cache
     tech.cache_from = (attached_cache,)
 
     class Failing:

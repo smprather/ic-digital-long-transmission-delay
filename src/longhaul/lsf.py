@@ -995,10 +995,11 @@ def validate_response_doc(job: ProbeJob, request: dict, response: object, *,
 
 
 class _StatusWaiter:
-    __slots__ = ("error", "event", "job_id", "result")
+    __slots__ = ("deadline", "error", "event", "job_id", "result")
 
-    def __init__(self, job_id: str) -> None:
+    def __init__(self, job_id: str, deadline: float | None = None) -> None:
         self.job_id = job_id
+        self.deadline = deadline
         self.event = threading.Event()
         self.result: tuple[str, str] | None = None
         self.error: BaseException | None = None
@@ -1029,13 +1030,19 @@ class _BatchStatusPoller:
     def close(self) -> None:
         with self._cv:
             self._closed = True
+            for waiter in self._waiters:
+                if not waiter.event.is_set():
+                    waiter.error = RuntimeError("the LSF executor is closed")
+                    waiter.event.set()
+            self._waiters.clear()
             self._cv.notify_all()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
 
-    def status(self, job_id: str, cancel: CancelToken | None = None) -> tuple[str, str]:
-        waiter = _StatusWaiter(job_id)
+    def status(self, job_id: str, cancel: CancelToken | None = None, *,
+               deadline: float | None = None) -> tuple[str, str]:
+        waiter = _StatusWaiter(job_id, deadline)
         with self._cv:
             if self._closed:
                 raise RuntimeError("the LSF executor is closed")
@@ -1045,15 +1052,22 @@ class _BatchStatusPoller:
                     target=self._loop, daemon=True,name="lsf-status-poller")
                 self._thread.start()
             self._cv.notify_all()
-            while not waiter.event.is_set():
-                if cancel is not None and cancel.cancelled:
-                    try:
-                        self._waiters.remove(waiter)
-                    except ValueError:
-                        pass
+            try:
+                while not waiter.event.is_set():
+                    # The waiter may already be in a blocked bjobs call.
+                    if self._closed:
+                        raise RuntimeError("the LSF executor is closed")
+                    raise_if_cancelled(cancel)
+                    timeout = 0.02
+                    if deadline is not None:
+                        timeout = min(timeout, deadline - self._clock())
+                        if timeout <= 0:
+                            raise TimeoutError("timed out waiting for the LSF status poll")
+                    self._cv.wait(timeout)
+            finally:
+                if not waiter.event.is_set() and waiter in self._waiters:
+                    self._waiters.remove(waiter)
                     self._cv.notify_all()
-                    raise Cancelled("cancelled")
-                self._cv.wait(0.02)
         if waiter.error is not None:
             raise waiter.error
         return waiter.result if waiter.result is not None else (UNKNOWN, "")
@@ -1069,23 +1083,39 @@ class _BatchStatusPoller:
                     self._cv.wait(0.2)
                     continue
                 now = self._clock()
+                expired = [
+                    waiter for waiter in self._waiters
+                    if waiter.deadline is not None and waiter.deadline <= now]
+                if expired:
+                    for waiter in expired:
+                        if not waiter.event.is_set():
+                            waiter.error = TimeoutError(
+                                "timed out waiting for the LSF status poll")
+                            waiter.event.set()
+                    self._waiters = [
+                        waiter for waiter in self._waiters
+                        if waiter.deadline is None or waiter.deadline > now]
+                    self._cv.notify_all()
+                    continue
                 wait_s = 0.0
                 if self._last_poll is not None and self._interval > 0:
                     due = self._last_poll + self._interval
                     if now < due:
                         wait_s = due - now
                 if wait_s > 0:
+                    deadlines = [
+                        waiter.deadline for waiter in self._waiters
+                        if waiter.deadline is not None]
+                    if deadlines:
+                        wait_s = min(wait_s, min(deadlines) - now)
                     if real_clock:
                         self._cv.wait(timeout=min(wait_s, 0.2))
                         continue
                 else:
-                    batch = [w for w in self._waiters if not w.event.is_set()]
-                    self._waiters = [w for w in self._waiters if w.event.is_set()]
+                    batch, self._waiters = self._waiters, []
                     poll_time = now
             if wait_s > 0:
                 self._sleep(wait_s)
-                continue
-            if not batch:
                 continue
             ids = list(dict.fromkeys(w.job_id for w in batch))
             try:
@@ -1099,12 +1129,15 @@ class _BatchStatusPoller:
                 for waiter in batch:
                     if waiter.event.is_set():
                         continue
-                    value = results.get(waiter.job_id)
-                    if value is None:
-                        waiter.error = SimulationFailed(
-                            f"bjobs gave no status for job {waiter.job_id}")
+                    if self._closed:
+                        waiter.error = RuntimeError("the LSF executor is closed")
                     else:
-                        waiter.result = value
+                        value = results.get(waiter.job_id)
+                        if value is None:
+                            waiter.error = SimulationFailed(
+                                f"bjobs gave no status for job {waiter.job_id}")
+                        else:
+                            waiter.result = value
                     waiter.event.set()
             with self._cv:
                 self._last_poll = poll_time
@@ -1274,19 +1307,33 @@ class LsfExecutor(ProbeExecutor):
             purged = False
             pending_reason_text = None
             pending_asked_at = None
+
+            def timeout_failure() -> SimulationFailed:
+                still_pending = (
+                    f" still pending: {pending_reason_text}"
+                    if last_status == PENDING and pending_reason_text else "")
+                return SimulationFailed(
+                    f"LSF job {job_id} timed out after {timeout_s:g} s "
+                    f"(queue wait included){still_pending}; "
+                    f"see {directory / 'scheduler.log'}")
+
             while True:
                 if cancel is not None and cancel.cancelled:
                     raise Cancelled("cancelled")
+                if self.clock() >= deadline:
+                    raise timeout_failure()
                 try:
-                    status, reported = self._status(job_id, cancel)
+                    status, reported = self._status(job_id, cancel, deadline=deadline)
                 except Cancelled:
                     raise
+                except TimeoutError:
+                    raise timeout_failure() from None
                 except SimulationFailed as error:
                     if self.clock() >= deadline:
                         raise SimulationFailed(
                             f"LSF job {job_id}: status could not be read before the "
                             f"deadline: {error}") from None
-                    self._wait_poll(cancel)
+                    self._wait_poll(cancel, max_s=deadline - self.clock())
                     continue
                 if reported:
                     reported_name = reported
@@ -1326,14 +1373,8 @@ class LsfExecutor(ProbeExecutor):
                         f"LSF job {job_id} ended with status {status}; "
                         f"see {directory / 'scheduler.log'}")
                 if self.clock() >= deadline:
-                    still_pending = (
-                        f" still pending: {pending_reason_text}"
-                        if last_status == PENDING and pending_reason_text else "")
-                    raise SimulationFailed(
-                        f"LSF job {job_id} timed out after {timeout_s:g} s "
-                        f"(queue wait included){still_pending}; "
-                        f"see {directory / 'scheduler.log'}")
-                self._wait_poll(cancel)
+                    raise timeout_failure()
+                self._wait_poll(cancel, max_s=deadline - self.clock())
 
         except BaseException:
             if owned_live:
@@ -1353,7 +1394,7 @@ class LsfExecutor(ProbeExecutor):
                 raise SimulationFailed(
                     f"LSF job {job_id} {how} after {self.settings.grace_s:g} s; "
                     f"see {directory / 'scheduler.log'}")
-            self._wait_poll(cancel)
+            self._wait_poll(cancel, max_s=grace_end - self.clock())
         edges, host = self._validate(job, request, response_path)
         try:
             self._copy_back(directory / "result", work_dir)
@@ -1470,8 +1511,9 @@ class LsfExecutor(ProbeExecutor):
         return fn(job_id)
 
     def _status(self, job_id: str,
-                cancel: CancelToken | None = None) -> tuple[str, str]:
-        return self._status_poller.status(job_id, cancel=cancel)
+                cancel: CancelToken | None = None,
+                *, deadline: float | None = None) -> tuple[str, str]:
+        return self._status_poller.status(job_id, cancel=cancel, deadline=deadline)
 
     def _find(self, name: str, cancel: CancelToken | None = None) -> str | None:
         if cancel is not None and _accepts_keyword(self.scheduler.find, "cancel"):

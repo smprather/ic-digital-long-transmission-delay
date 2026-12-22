@@ -1086,6 +1086,8 @@ class OptimizeTab(QWidget):
         self._live_weights: LiveWeights | None = None
         self._run_weights: dict[str, float] | None = None
         self._weight_changes: list[WeightChange] = []
+        # A displayed run and the draft being saved can belong to different studies.
+        self._weight_history_owned = False
         self._weight_notice: tuple[str, float] | None = None
         self._validation_error: str | None = None
 
@@ -2293,6 +2295,7 @@ class OptimizeTab(QWidget):
         except RouteError as exc:
             self.status_label.setText(gui_error_text(str(exc)))
             return
+        self._weight_history_owned = False
         self._fixed = {name: getattr(route, name) for name in FIXED_FIELDS}
         self._defaults = {knob: getattr(route, knob) for knob in KNOBS
                           if knob != "max_tran_ns"}
@@ -2312,6 +2315,7 @@ class OptimizeTab(QWidget):
         """Load a typed problem. It is refused whole, before any control moves."""
         check_problem(problem, self.tech)
         base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
+        self._weight_history_owned = False
         self._study = problem
         self._set_sides(problem.sides)
         # Keep the raw rule (an explicit lock or the config's inherited default)
@@ -2367,6 +2371,8 @@ class OptimizeTab(QWidget):
 
     def _on_weight_edited(self, *_args) -> None:
         """Live slider/entry feedback: shares and Apply enablement only."""
+        if not self.running:
+            self._weight_history_owned = False
         self._update_weight_shares()
         self._update_weight_apply_button()
 
@@ -2566,6 +2572,7 @@ class OptimizeTab(QWidget):
         self._last_refresh_ms = 0.0
         self._columns_fitted = False
         self._problem = problem
+        self._weight_history_owned = True
         self._run_weights = dict(problem.weights)
         self._weight_changes = []
         self._weight_notice = None
@@ -3531,10 +3538,11 @@ class OptimizeTab(QWidget):
 
     def save_to(self, path) -> None:
         problem = self.problem()
-        if self._weight_changes:
-            initial_weights = (dict(self._problem.weights)
-                               if self._problem is not None else problem.weights)
-            problem = replace(problem, weights=initial_weights,
+        # Preserve the starting objective for replay. A new or edited draft
+        # carries its own weights and any schedule explicitly loaded with it.
+        if (self._weight_history_owned and self._weight_changes and self._problem is not None
+                and problem.weights in (self._problem.weights, self._run_weights)):
+            problem = replace(problem, weights=self._problem.weights,
                               weight_changes=tuple(self._weight_changes))
         Path(path).write_text(dump_problem(problem))
 
@@ -3576,6 +3584,9 @@ class OptimizeTab(QWidget):
                             if self._run_weights is not None else None),
                 "weight_changes": [weight_change_to_json(change)
                                    for change in self._weight_changes],
+                # Whether the draft controls still describe this run, so a
+                # resumed Save applies the run's history only to its own study.
+                "history_owned": bool(self._weight_history_owned),
                 "rows": [candidate_row_to_json(row) for row in self.rows],
                 "refs": dict(self._refs),
                 "result": (optimize_result_to_json(self.result, self.rows)
@@ -3627,6 +3638,7 @@ class OptimizeTab(QWidget):
             column_filter_from_json,
             optimize_result_from_json,
             weight_change_from_json,
+            weight_values_from_json,
         )
         from longhaul.optimize_spec import parse_problem
 
@@ -3742,6 +3754,31 @@ class OptimizeTab(QWidget):
                 if raw_plot is not None and not isinstance(raw_plot, dict):
                     raise TypeError("optimize plot state must be a dict")
                 plot_info = raw_plot or {}
+
+                # All run weight metadata is parsed before any tab state moves,
+                # so one bad value drops the saved run instead of half applying
+                # it or escaping the resume path.
+                raw_changes = run_data.get("weight_changes")
+                if raw_changes is None:
+                    changes = tuple(problem.weight_changes)
+                elif isinstance(raw_changes, (list, tuple)):
+                    changes = tuple(weight_change_from_json(item)
+                                    for item in raw_changes)
+                else:
+                    raise TypeError("optimize weight_changes must be a list or tuple")
+                # Replay recorded changes from the initial weights: each change
+                # replaces the objective weights in force, the last one winning.
+                replay_weights = dict(problem.weights)
+                for change in changes:
+                    replay_weights = dict(change.weights)
+                raw_weights = run_data.get("weights")
+                if raw_weights is not None:
+                    if not isinstance(raw_weights, dict):
+                        raise TypeError("optimize weights must be a dict")
+                    parsed_weights = weight_values_from_json(
+                        raw_weights, "optimize.weights")
+                    if parsed_weights:
+                        replay_weights = parsed_weights
             except (
                 tomllib.TOMLDecodeError,
                 ConfigError,
@@ -3755,27 +3792,11 @@ class OptimizeTab(QWidget):
                 return
 
             self._problem = problem
-            raw_changes = run_data.get("weight_changes")
-            if isinstance(raw_changes, (list, tuple)):
-                changes = tuple(weight_change_from_json(item)
-                                for item in raw_changes)
-            else:
-                changes = tuple(problem.weight_changes)
+            # Only an explicit True owns the history: a snapshot without the
+            # field (or with any other value) never applies the old run's
+            # weights to the loaded study.
+            self._weight_history_owned = run_data.get("history_owned") is True
             self._weight_changes = list(changes)
-            # Replay recorded changes from the initial weights: each change
-            # replaces the objective weights in force, the last one winning.
-            replay_weights = dict(problem.weights)
-            for change in self._weight_changes:
-                replay_weights = dict(change.weights)
-            raw_weights = run_data.get("weights")
-            if isinstance(raw_weights, dict):
-                parsed_weights = {}
-                for metric in METRICS:
-                    value = raw_weights.get(metric)
-                    if value is not None:
-                        parsed_weights[metric] = float(value)
-                if parsed_weights:
-                    replay_weights = parsed_weights
             self._run_weights = replay_weights
             self._live_weights = None
             self._weight_notice = None

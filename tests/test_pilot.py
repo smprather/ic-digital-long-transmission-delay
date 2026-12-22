@@ -14,6 +14,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -33,6 +34,7 @@ from longhaul.pilot import (
     MAX_REASON_LOOKUPS,
     PilotExecutor,
     PilotPool,
+    _Connection,
     pilot_ended_reasons,
 )
 
@@ -140,6 +142,39 @@ class NoBatchScheduler(RecordingScheduler):
     """A scheduler that only provides the single-job cancel call."""
 
     cancel_many = None
+
+
+class _EarlyScheduler(RecordingScheduler):
+    """A scheduler that lets a pilot connect (and optionally end) inside submit()."""
+
+    def __init__(self, *, job_ids=(), close_early=False, finish_request=False):
+        super().__init__()
+        self.job_ids = list(job_ids)
+        self.close_early = close_early
+        self.finish_request = finish_request
+        self.connections = []
+        self.pool: PilotPool
+
+    def submit(self, spec):
+        job_id = self.job_ids.pop(0) if self.job_ids else str(self.next_id)
+        with self.lock:
+            self.next_id += 1
+            self.submitted.append((job_id, spec))
+        conn = _Connection(self.pool, Mock(), ("127.0.0.1", 1))
+        conn.job_id = job_id
+        conn.pilot_id = f"early-{job_id}"
+        conn.host = "exec01"
+        conn.cpus = 1
+        self.connections.append(conn)
+        self.pool._register_connection(conn)
+        if self.finish_request:
+            self.pool._dispatch_pending()
+            req = conn.active_request
+            assert req is not None
+            self.pool._on_result(conn, {"request_id": req.request_id}, {})
+        if self.close_early:
+            self.pool._connection_closed(conn, "ended before submit returned")
+        return job_id
 
 
 class DeadPort:
@@ -1139,6 +1174,108 @@ class FailingSubmitScheduler(RecordingScheduler):
         return super().submit(spec)
 
 
+def test_early_connection_is_reconciled_with_its_submitted_job(tmp_path):
+    settings = _settings(max_jobs=1)
+    sched = _EarlyScheduler(job_ids=("1",))
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    sched.pool = pool
+    try:
+        pool._fill_if_needed()
+        assert [job_id for job_id, _spec in sched.submitted] == ["1"]
+        record = pool._pilots["1"]
+        assert record.conn is sched.connections[0]
+        assert record.status == "running"
+        assert pool.stats().pending == 0
+        assert pool.stats().running == 1
+    finally:
+        pool.close()
+
+
+def test_early_out_of_order_connections_reconcile_by_job_id(tmp_path):
+    settings = _settings(max_jobs=2)
+    sched = _EarlyScheduler(job_ids=("2", "1"))
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    sched.pool = pool
+    try:
+        pool._fill_if_needed()
+        assert set(pool._pilots) == {"1", "2"}
+        assert pool._pilots["1"].conn is sched.connections[1]
+        assert pool._pilots["2"].conn is sched.connections[0]
+        assert pool.stats().pending == 0
+        assert pool.stats().running == 2
+    finally:
+        pool.close()
+
+
+def test_pilot_that_ends_before_submit_returns_is_not_pending(tmp_path):
+    settings = _settings(max_jobs=1)
+    sched = _EarlyScheduler(job_ids=("1",), close_early=True)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    sched.pool = pool
+    try:
+        pool._fill_if_needed()
+        assert pool._pilots == {}
+        assert pool._connections == set()
+        assert pool.stats().pending == 0
+        assert sched.cancelled == []
+    finally:
+        pool.close()
+
+
+def test_repeated_early_pilot_exits_stop_warm_fill_and_allow_recovery(tmp_path):
+    sched = _EarlyScheduler(close_early=True)
+    pool = PilotPool(_settings(max_jobs=1), tmp_path / "farm", scheduler=sched)
+    sched.pool = pool
+    try:
+        for _ in range(6):
+            pool._fill_if_needed()
+        assert len(sched.submitted) == 3
+        waiting, = _register_requests(pool, 1)
+        for _ in range(6):
+            pool._fill_if_needed()
+        assert len(sched.submitted) == 6
+        assert waiting.done.is_set()
+        assert "ended before submission returned" in (waiting.error or "")
+        assert not waiting.queue_path.exists()
+        sched.close_early = False
+        _register_requests(pool, 1, "recovery")
+        pool._fill_if_needed()
+        assert pool.stats().running == 1
+    finally:
+        pool.close()
+
+
+def test_early_pilot_exit_does_not_fail_requests_with_a_live_peer(tmp_path):
+    sched = _EarlyScheduler()
+    pool = PilotPool(_settings(max_jobs=2), tmp_path / "farm", scheduler=sched)
+    sched.pool = pool
+    try:
+        assert pool._submit_pilot()
+        waiting = _register_requests(pool, 2)
+        sched.close_early = True
+        for _ in range(4):
+            pool._fill_if_needed()
+        assert pool.stats().running == 1
+        assert not pool._submit_blocked
+        assert not any(req.done.is_set() for req in waiting)
+    finally:
+        pool.close()
+
+
+def test_pilots_returning_results_before_submit_returns_are_successful(tmp_path):
+    sched = _EarlyScheduler(close_early=True, finish_request=True)
+    pool = PilotPool(_settings(max_jobs=1), tmp_path / "farm", scheduler=sched)
+    sched.pool = pool
+    try:
+        requests = _register_requests(pool, 4)
+        for req in requests:
+            pool._fill_if_needed()
+            assert req.done.is_set() and req.result is not None
+        assert not pool._submit_blocked
+    finally:
+        pool.close()
+
+
 def test_submit_warnings_deduplicate_on_the_scheduler_reason(tmp_path, caplog):
     now = [0.0]
     settings = _settings(max_jobs=1)
@@ -1667,7 +1804,9 @@ def test_emulator_pending_time_limit_is_reported_and_fails_waiting_requests(
         pool._burst_checked = True
         pool._poll_unconnected_pilots()
 
-        assert request.done.is_set()
+        # The supervisor can take the forced poll concurrently; wait for its
+        # request notification before reading the recorded reason.
+        _wait_until(request.done.is_set, timeout=5.0)
         message = request.error or ""
         assert "was killed before connecting: pending time limit reached" in message
         assert "scheduler log" in message

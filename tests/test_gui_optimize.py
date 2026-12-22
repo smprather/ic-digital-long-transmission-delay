@@ -1,5 +1,6 @@
 """The Optimize tab: knobs, weights, the run and Solve best."""
 
+import re
 import threading
 import time
 from dataclasses import replace
@@ -4041,3 +4042,100 @@ def test_resume_replays_recorded_weight_changes(qtbot, pdk, tmp_path):
     assert restored.result is not None
     assert "weights changed at point 1" in restored._finished_summary_text(
         restored.result, 1.0)
+
+
+def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights(
+        qtbot, pdk, tmp_path):
+    """A previous run's live weight history belongs only to that run."""
+    from longhaul.optimize import OptimizeResult
+    from longhaul.optimize_spec import WeightChange, load_problem
+
+    changed = {"delay": 0.0, "window": 0.0, "energy": 1.0, "area": 0.0,
+               "um_per_bit": 0.0}
+
+    def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
+             on_row=None, refs=None, **kwargs):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = CandidateRow(route=base, status="met", max_tran_ns=problem.max_tran_ns,
+                           delay_late_s=1e-9, energy_cycle_j=1e-12, n_stages=3)
+        if refs is not None:
+            refs.update({"delay": 1e-9, "energy": 1e-12})
+        if live_weights is not None:
+            live_weights.note_launch()
+            live_weights.apply(changed)
+            live_weights.note_launch()
+        if on_row is not None:
+            on_row(row)
+        return OptimizeResult(rows=[row], best=row, refs=dict(refs or {}), waves=1,
+                              simulated=1, cached=0, stopped="exhausted",
+                              weights=dict(changed),
+                              weight_changes=(WeightChange(1, dict(changed)),))
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(),
+                   debounce_ms=0, optimize_search_fn=fake)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running and tab.result is not None, timeout=5000)
+    assert len(tab._weight_changes) == 1
+
+    # The run's own file records its initial objective and the live change.
+    run_file = tmp_path / "run.optimize.toml"
+    tab.save_to(run_file)
+    saved_run = load_problem(run_file)
+    assert saved_run.weights["delay"] == 1.0
+    assert saved_run.final_weights == changed
+
+    # The new objective must remain in force when the saved draft runs.
+    tab.weight_delay.setValue(3.0)
+    edited_file = tmp_path / "edited.optimize.toml"
+    tab.save_to(edited_file)
+    saved_edited = load_problem(edited_file)
+    assert saved_edited.weights["delay"] == 3.0
+    assert saved_edited.final_weights == saved_edited.weights
+    assert saved_edited.weight_changes == ()
+
+    # A different study loaded into the tab keeps its own objective and has
+    # no reason to inherit the previous run's recorded change.
+    text = SHIPPED_PROBLEM.read_text().replace(
+        'name = "delay-example"', 'name = "other"')
+    text = re.sub(r"^delay\s*=\s*[0-9.]+", "delay = 7.0", text, count=1,
+                  flags=re.MULTILINE)
+    other_path = tmp_path / "other.optimize.toml"
+    other_path.write_text(text)
+    other = load_problem(other_path)
+    assert other.weights["delay"] == 7.0 and not other.weight_changes
+    tab.load_from(other_path)
+    assert tab.problem().weights == other.weights
+
+    other_file = tmp_path / "saved-other.optimize.toml"
+    tab.save_to(other_file)
+    saved_other = load_problem(other_file)
+    assert saved_other.name == "other"
+    assert saved_other.weights == other.weights
+    assert saved_other.weight_changes == ()
+    assert saved_other.final_weights == other.weights
+    # The displayed run's history is still intact for capture/resume.
+    assert len(tab._weight_changes) == 1
+
+    # A snapshot from before history_owned existed must not apply this run's
+    # changes to the loaded study when restored and saved.
+    snapshot = w.capture_state()["optimize"]
+    assert snapshot["run"]["history_owned"] is False
+    del snapshot["run"]["history_owned"]
+    w2 = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(),
+                    debounce_ms=0, optimize_search_fn=fake)
+    qtbot.addWidget(keep_alive(w2))
+    w2.optimize_tab.restore_state(snapshot)
+    restored = w2.optimize_tab
+    assert restored._weight_history_owned is False
+    old_file = tmp_path / "old-snapshot.optimize.toml"
+    restored.save_to(old_file)
+    saved_old = load_problem(old_file)
+    assert saved_old.weights == other.weights
+    assert saved_old.weight_changes == ()
+    w2.close()
+    w.close()

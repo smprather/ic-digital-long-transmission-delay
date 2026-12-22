@@ -524,6 +524,53 @@ class _Concurrent:
         pass
 
 
+class _WideConcurrent(_Concurrent):
+    max_jobs = 4
+
+
+def _completed_in_order(futures):
+    """Model a slow consumer that starts after every solve has finished."""
+    from concurrent.futures import wait
+
+    done, pending = wait(futures, timeout=5)
+    assert len(done) == 4 and not pending
+    return iter(futures)
+
+
+def test_a_concurrent_cancel_keeps_every_completed_point(pdk, tmp_path, monkeypatch):
+    tech, plan = fake_tech(pdk, tmp_path), _four_point_plan(pdk)
+    monkeypatch.setattr("longhaul.sweep.as_completed", _completed_in_order)
+
+    def fake(tech, route, max_tran_ns, **extra):
+        return canned_result(route, max_tran_ns)
+
+    token = CancelToken()
+    results = run_sweep(tech, plan, "s", cancel=token, solve_fn=fake,
+                        executor=_WideConcurrent())
+    first = next(results)
+    token.cancel()
+    got = [first, *results]
+    assert [item.point.x for item in got] == list(plan.x_values)
+    assert all(item.status == "met" for item in got)
+
+
+def test_a_user_cancelled_exception_drains_completed_points_then_raises(
+        pdk, tmp_path, monkeypatch):
+    tech, plan = fake_tech(pdk, tmp_path), _four_point_plan(pdk)
+    monkeypatch.setattr("longhaul.sweep.as_completed", _completed_in_order)
+
+    def fake(tech, route, max_tran_ns, **extra):
+        if route.length_um == plan.x_values[0]:
+            raise Cancelled("user cancelled")
+        return canned_result(route, max_tran_ns)
+
+    got = []
+    with pytest.raises(Cancelled, match="user cancelled"):
+        got.extend(run_sweep(tech, plan, "s", solve_fn=fake, executor=_WideConcurrent()))
+    assert [item.point.x for item in got] == list(plan.x_values[1:])
+    assert all(item.status == "met" for item in got)
+
+
 def test_abort_on_failure_cancels_concurrent_points(pdk, tmp_path):
     import itertools
 

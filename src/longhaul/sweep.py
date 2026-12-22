@@ -462,8 +462,13 @@ def _check_rules(spec: SweepSpec, stack: LayerStack,
 def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
     """Every fixed value a sweep file may leave out, as plan_sweep fills it."""
     route = default_route(cfg, catalog, stack)
-    return {**{name: getattr(route, name) for name in ROUTE_SCALAR_FIELDS},
-            "max_tran_ns": cfg.default_max_tran_ns}
+    values = {name: getattr(route, name) for name in ROUTE_SCALAR_FIELDS}
+    # default_route normalizes a scale to 1.0 when the config's own plane is
+    # FOX/none. A sweep may resolve that plane to a metal, so carry the raw
+    # configured default until the route's final plane is known.
+    values["below_scale"] = cfg.below_scale.default
+    values["above_scale"] = cfg.above_scale.default
+    return {**values, "max_tran_ns": cfg.default_max_tran_ns}
 
 
 def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack,
@@ -633,7 +638,10 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             _check_fixed_number(cfg, param, fixed[param])
     fixed_tran = fixed.pop("max_tran_ns")
     fixed.pop("sigma")  # not a route field; points carry it (see Point.sigma)
-    base = replace(RouteInputs(**fixed), sides=spec.sides)
+    # Keep the raw fixed values until the per-route layer and plane rules are
+    # resolved: constructing a RouteInputs earlier would normalize a scale to
+    # 1.0 whenever its temporary plane happened to be FOX/none.
+    base_values = fixed
 
     tran_group = next((v for p, v in group_vals if p == "max_tran_ns"), None)
     sigma_group = next((v for p, v in group_vals if p == "sigma"), None)
@@ -674,14 +682,10 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         assigned = dict(zip((p for p, _ in route_groups), combo))
         xs = [None] if xp in ("max_tran_ns", "sigma") else x_values
         for x in xs:
-            values = dict(assigned)
+            values = dict(base_values)
+            values.update(assigned)
             if x is not None:
                 values[xp] = x
-            route = base
-            for k, v in values.items():
-                if k in ("max_tran_ns", "sigma"):
-                    continue
-                route = replace(route, **{k: v})
             if xp == "max_tran_ns":
                 limits = [(v, v) for v in x_values]
             else:
@@ -696,14 +700,19 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
 
             prefix_curve = tuple((p, assigned[p]) for p, _ in route_groups)
 
-            if "layer" in swept and route.layer in rules:
-                rule = rules[route.layer]
+            # Resolve the layer rule and every plane axis while the values are
+            # still raw dict entries; only then build the route. This keeps an
+            # explicit scale when an axis moves its plane (FOX/none included).
+            if "layer" in swept and values["layer"] in rules:
+                rule = rules[values["layer"]]
                 if not rule.usable:
                     skip(prefix_curve, shown_x, rule.reason)
                     continue
-                route = replace(route, **{
-                    **({} if "below_layer" in swept else {"below_layer": rule.below}),
-                    **({} if "above_layer" in swept else {"above_layer": rule.above})})
+                if "below_layer" not in swept:
+                    values["below_layer"] = rule.below
+                if "above_layer" not in swept:
+                    values["above_layer"] = rule.above
+            route = RouteInputs(**values, sides=spec.sides)
 
             if (route.vth, route.family, route.drive) not in catalog.cells:
                 skip(prefix_curve, shown_x, "no such cell")
@@ -937,6 +946,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                                    solve_point, route, point)
                        for route, point, refusal in points if refusal is None]
             stopping = False
+            cancelling = False
+            cancellation: Cancelled | None = None
             for future in as_completed(futures):
                 if stopping:
                     try:
@@ -946,10 +957,16 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                     continue
                 try:
                     done = future.result()
-                except Cancelled:
+                except FuturesCancelledError:
+                    continue
+                except Cancelled as exc:
                     run_token.cancel()
-                    raise
-                if (abort_on_failure and point_failed(done)
+                    cancelling = True
+                    cancellation = exc
+                    for other in futures:
+                        other.cancel()
+                    continue
+                if (not cancelling and abort_on_failure and point_failed(done)
                         and not (cancel is not None and cancel.cancelled)):
                     if run_token is not None:
                         run_token.cancel()
@@ -958,12 +975,22 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                     for other in futures:
                         other.cancel()
                     continue
+                if cancelling:
+                    # Stop outstanding work, then keep every point that had
+                    # already completed successfully instead of discarding it
+                    # during the drain.
+                    if done.status != "cancelled":
+                        yield done
+                    continue
                 yield done
                 if (done.result is not None and done.result.status == "cancelled"
                         or cancel is not None and cancel.cancelled):
-                    stopping = True
+                    run_token.cancel()
+                    cancelling = True
                     for other in futures:
                         other.cancel()
+            if cancellation is not None:
+                raise cancellation
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
     finally:

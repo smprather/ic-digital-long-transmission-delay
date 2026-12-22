@@ -965,6 +965,10 @@ def apply(problem: Problem, stack, route: RouteInputs, rules: dict | None = None
     the config's inherited default, whichever applies. Passing it is what keeps
     a rule such as `top` following the layer instead of freezing the value it
     had for the previous layer. Without it only explicit locks are reapplied."""
+    # Shielded candidates retain only the victim period. Reapply the study's
+    # switching pattern when a search step moves back to an unshielded bus.
+    if route.shielded and changes.get("shielded") is False:
+        changes["sides"] = problem.sides
     out = replace(route, **changes)
     if "layer" in changes:
         source = problem.locked if rules is None else rules

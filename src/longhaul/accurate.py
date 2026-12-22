@@ -20,7 +20,9 @@ from typing import Any
 from longhaul import outputs
 from longhaul.config import ACCURATE_MESH_PIECES, Config
 from longhaul.errors import Cancelled
-from longhaul.model import RouteInputs, end_spec
+from longhaul.execution import ProbeExecutor, run_executor
+from longhaul.logging_setup import logger
+from longhaul.model import RouteInputs, end_spec, route_facts
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.outputs import EM_DASH, Output
 from longhaul.probe import simulate
@@ -238,34 +240,52 @@ def _checked(result: SolveResult, cancel: CancelToken | None) -> SolveResult:
 
 
 def _same_n(acc, route: RouteInputs, max_tran_ns: float, current: SolveResult,
-            accurate: SolveResult, cancel: CancelToken | None, simulate_fn) -> SolveResult:
+            accurate: SolveResult, cancel: CancelToken | None, simulate_fn,
+            executor: ProbeExecutor | None = None) -> SolveResult:
     """The current answer's N and end arrangement, simulated with the accurate tech."""
     assert current.n_stages is not None
     end = end_spec(acc.cfg, acc.catalog, route,
                    "restorer" if current.polarity_fix == "restorer" else None)
-    probe = simulate_fn(acc, route, current.n_stages, cancel, end=end, max_tran_ns=max_tran_ns)
+    extra = {"executor": executor} if executor is not None else {}
+    probe = simulate_fn(acc, route, current.n_stages, cancel, end=end,
+                        max_tran_ns=max_tran_ns, **extra)
     raise_if_cancelled(cancel)
-    met = probe.infeasible is None and probe.worst_tran_s() <= current.max_tran_s
+    feasible = probe.infeasible is None
+    met = feasible and probe.worst_tran_s() <= current.max_tran_s
+    # The unreduced solve already measured this driver. Its stage count and
+    # end cell may differ, so rebuild the wire and load facts for this probe.
+    facts = None
+    if feasible and accurate.facts is not None:
+        wire = acc.wire(route, end_cell=end.cell, cancel=cancel)
+        facts = route_facts(acc.cfg, acc.pvt, acc.catalog, route, wire, end,
+                            probe.n_stages, accurate.facts.drive_ohms)
     return replace(
         current, status="met" if met else "cannot_meet", probe=probe,
-        settings=accurate.settings,
+        best_n=probe.n_stages if feasible else None,
+        best_worst_tran_s=probe.worst_tran_s() if feasible else None,
+        settings=accurate.settings, facts=facts,
         probe_keys=({"n": probe.n_stages, "key": probe.key, "cached": probe.cached},),
         simulated=int(not probe.cached), cached=int(probe.cached),
         ngspice_runs=probe.ngspice_runs if not probe.cached else 0,
-        seconds=probe.seconds, warnings=(), failed=())
+        seconds=probe.seconds, error=None, error_logs=(),
+        warnings=(), failed=(), start_n=1, fast_seed=None,
+        polarity_delay_even_s=None, polarity_delay_restorer_s=None)
 
 
 def accurate_solve(tech, route: RouteInputs, max_tran_ns: float, *,
                    cancel: CancelToken | None = None,
                    progress: Callable[[str], None] | None = None,
                    sigma: float | None = None,
-                   solve_fn=solve, simulate_fn=simulate) -> AccurateComparison:
+                   solve_fn: Callable[..., SolveResult] = solve, simulate_fn=simulate,
+                   executor: ProbeExecutor | None = None) -> AccurateComparison:
     """Solve `route` as configured and with the accurate variant, and compare.
 
     The current solve is normally a cache hit (the Solve tab just ran it). A
     failed or unmet side still compares; a cancel anywhere raises Cancelled.
     The accurate solve keeps the tech's seed: a seed only picks where the
     search starts, and every count it reports comes from accurate decks.
+    All three phases share one executor when one is selected (owned here when
+    not supplied), so the same-N probe runs where the study's probes run.
     """
     say = progress or (lambda _msg: None)
 
@@ -273,16 +293,27 @@ def accurate_solve(tech, route: RouteInputs, max_tran_ns: float, *,
         return lambda message: say(f"{tag}: {message}")
 
     acc = accurate_tech(tech)
-    say("current settings: solving")
-    current = _checked(solve_fn(tech, route, max_tran_ns, cancel=cancel,
-                                progress=tagged("current"), sigma=sigma), cancel)
-    say("accurate settings: solving")
-    accurate = _checked(solve_fn(acc, route, max_tran_ns, cancel=cancel,
-                                 progress=tagged("accurate"), sigma=sigma), cancel)
-    same_n = None
-    if (current.n_stages is not None and accurate.n_stages is not None
-            and current.n_stages != accurate.n_stages):
-        say(f"accurate settings: simulating the current N={current.n_stages}")
-        same_n = _same_n(acc, route, max_tran_ns, current, accurate, cancel, simulate_fn)
-    return AccurateComparison(current, accurate, same_n,
-                              _settings(tech.cfg), _settings(acc.cfg))
+    owned = executor is None
+    selected = run_executor(tech) if owned else executor
+    try:
+        extra = {"executor": selected} if selected is not None else {}
+        say("current settings: solving")
+        current = _checked(solve_fn(tech, route, max_tran_ns, cancel=cancel,
+                                    progress=tagged("current"), sigma=sigma, **extra), cancel)
+        say("accurate settings: solving")
+        accurate = _checked(solve_fn(acc, route, max_tran_ns, cancel=cancel,
+                                     progress=tagged("accurate"), sigma=sigma, **extra), cancel)
+        same_n = None
+        if (current.n_stages is not None and accurate.n_stages is not None
+                and current.n_stages != accurate.n_stages):
+            say(f"accurate settings: simulating the current N={current.n_stages}")
+            same_n = _same_n(acc, route, max_tran_ns, current, accurate, cancel,
+                             simulate_fn, executor=selected)
+        return AccurateComparison(current, accurate, same_n,
+                                  _settings(tech.cfg), _settings(acc.cfg))
+    finally:
+        if owned and selected is not None:
+            try:
+                selected.close()
+            except Exception as error:  # noqa: BLE001 - cleanup must not hide result
+                logger("accurate").warning("closing the executor failed: %s", error)

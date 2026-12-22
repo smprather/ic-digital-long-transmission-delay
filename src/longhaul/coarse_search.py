@@ -1,6 +1,5 @@
 """The coarse pass: a W-ary stage search at the backend's `very_low` accuracy."""
 
-import hashlib
 import json
 import math
 import os
@@ -17,6 +16,7 @@ from longhaul.active_deck import (
     cycle_arrivals,
     transition,
 )
+from longhaul.cache import _digest, deck_key_inputs
 from longhaul.compute import PREPARATION
 from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import (
@@ -89,19 +89,20 @@ def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *,
 
 _SEED_CROSSING = re.compile(r"a_(rise|fall)|(lo|hi|at)\d+_(rise|fall)|pre\d+")
 # Bump when the stored seed values change meaning.
-SEED_CACHE_VERSION = 1
+SEED_CACHE_VERSION = 2  # canonical deck and content hashes of all referenced files
 
 
 def seed_key(tech, deck, args) -> str:
     """The coarse probe's identity: the compiled deck, the technology
     revision and the simulator (with the options it will be run with)."""
     backend = tech.transient_backend
-    parts = {"version": SEED_CACHE_VERSION, "deck": deck.text,
+    inputs, files = deck_key_inputs(tech, deck)
+    parts = {"version": SEED_CACHE_VERSION, "deck": inputs, "files": files,
              "revision": getattr(tech, "revision", None),
              "backend": backend.identity,
              "simulator": getattr(backend, "simulator_identity", ""),
              "args": list(args)}
-    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+    return _digest(parts)
 
 
 def _read_seed(path: Path) -> dict[str, float] | None:

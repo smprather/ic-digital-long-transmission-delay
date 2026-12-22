@@ -14,6 +14,7 @@ from longhaul.optimize import (
     Grid,
     Schedule,
     coarsen,
+    neighbours,
     search,
     seed_candidates,
 )
@@ -1298,6 +1299,22 @@ def _geometric_result(tech_, route, limit, delay):
 
     return replace(result(route, limit, delay),
                    geometry=track_geometry(tech_.stack, route))
+
+
+def test_unshielded_neighbour_matches_the_seed_with_switching_settings(pdk, tmp_path):
+    from longhaul.sides import SideRoutes
+
+    tech = fake_tech(pdk, tmp_path)
+    sides = SideRoutes(period_ns=5, mode="same", phase_deg=15, stagger=0.25)
+    study = problem(free={"shielded": (True, False)}, sides=sides)
+    base = study.base_route(tech.cfg, tech.catalog, tech.stack)
+    seeds = seed_candidates(study, tech, base)
+    shielded = next(c for c in seeds if c.route.shielded)
+    plain = next(c for c in seeds if not c.route.shielded)
+    (unshielded, limit), = neighbours(study, tech, shielded, {})
+    assert unshielded == plain.route
+    assert unshielded.sides == sides
+    assert limit == plain.max_tran_ns
 
 
 def test_spacing_and_shielded_free_exhausts_the_domain(pdk, tmp_path):

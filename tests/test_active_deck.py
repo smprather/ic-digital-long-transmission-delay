@@ -581,6 +581,21 @@ def test_static0_sides_get_no_predriver(pdk):
     assert _element(circuit, "Vrsrc")[1:] == ["rsrc", "0", "0"]
 
 
+@pytest.mark.parametrize("width", [1.0, 4.0])
+def test_shield_mesh_resistance_uses_minimum_width_between_taps(pdk, width):
+    cfg = replace(pdk.cfg, mesh=25.0, shield_tap_um=50.0)
+    circuit, wire = _circuit(pdk, SideRoutes(), cfg=cfg, n=1, length=200,
+                             width_factor=width, shielded=True)
+    victim = float(_parts(circuit, "Rvw0")[0][3])
+    assert victim == pytest.approx(25 * wire.r_ohm_per_um, rel=1e-5)
+    for prefix in ("Rlw", "Rrw"):
+        resistors = _parts(circuit, prefix)
+        assert len(resistors) == 8
+        for _, a, b, resistance in resistors:
+            assert (a == "0") != (b == "0")
+            assert float(resistance) == pytest.approx(width * victim, rel=1e-5)
+
+
 def test_shielded_sides_get_no_predriver(pdk):
     circuit, _wire = _circuit(pdk, SideRoutes(20.0), shielded=True)
     names = [line.split()[0] for line in circuit.elements]

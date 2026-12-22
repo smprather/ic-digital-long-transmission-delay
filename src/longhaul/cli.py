@@ -71,7 +71,7 @@ from longhaul.run_dir import (
     set_run_paths,
 )
 from longhaul.solve import SolveResult, solve
-from longhaul.solve_file import load_solve
+from longhaul.solve_file import SolveFile, load_solve
 from longhaul.sweep import (
     PointResult,
     curve_label,
@@ -483,27 +483,21 @@ def _solve(args) -> int:
                                              and args.max_tran_ns > 0):
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     solve_path = getattr(args, "solve", None)
-    solve_file = load_solve(solve_path) if solve_path is not None else None
+    solve_file = load_solve(solve_path) if solve_path is not None else SolveFile()
     pool_scope = _PilotPoolScope(args.config, getattr(args, "_run", None))
     pool_scope.prestart()
     try:
         tech = _load(args.config, run=getattr(args, "_run", None))
         pool_scope.bind(tech)
         _begin_run(tech)
-        route = default_route(tech.cfg, tech.catalog, tech.stack)
-        sigma = None
+        base = default_route(tech.cfg, tech.catalog, tech.stack)
+        route = solve_file.route(base, **overrides)
+        sigma = solve_file.values.get("sigma")
         max_tran_ns = (args.max_tran_ns if args.max_tran_ns is not None
-                       else tech.cfg.default_max_tran_ns)
-        if solve_file is not None:
-            route = solve_file.route(route)
-            if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
-                max_tran_ns = solve_file.values["max_tran_ns"]
-            sigma = solve_file.values.get("sigma")
-        route = replace(route, **overrides)
-        named = set(overrides) | (set(solve_file.values) if solve_file is not None else set())
+                       else solve_file.values.get("max_tran_ns", tech.cfg.default_max_tran_ns))
+        named = set(overrides) | set(solve_file.values)
         route = resolve_config_planes(route, tech.cfg, tech.stack, named)
-        if ("via_cuts" not in overrides
-                and not (solve_file is not None and "via_cuts" in solve_file.values)):
+        if "via_cuts" not in named:
             route = promote_via_cuts(tech.cfg, tech.stack, route)
         if getattr(args, "accurate", False):
             return _print_accurate(args, *_run_accurate(tech, route, max_tran_ns, sigma=sigma))

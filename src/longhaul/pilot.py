@@ -293,6 +293,7 @@ class _Connection:
         self.pid = 0
         self.record: _Pilot | None = None
         self.active_request: _PoolRequest | None = None
+        self.returned_result = False
         self.last_recv = time.monotonic()
         self.out_queue: queue.Queue = queue.Queue()
         self.writer_thread: threading.Thread | None = None
@@ -355,6 +356,8 @@ class PilotPool:
         self._first_request_seen = False
         self._release_since: float | None = None
         self._released_job_ids: set[str] = set()
+        self._early_exits: dict[str, bool] = {}  # job id -> returned a result
+        self._early_exit_count = 0
         self._last_bjobs_check: float | None = None
         self._started_at: float | None = None
         self._last_logged_snapshot: tuple | None = None
@@ -720,11 +723,12 @@ class PilotPool:
         return self._demand_locked() > 0
 
     def _allow_new_submission_locked(self) -> None:
-        """A new request revives a pool that stopped on repeated bsub failures."""
+        """A new request revives a pool that stopped on repeated startup failures."""
         if not self._submit_blocked:
             return
         self._submit_blocked = False
         self._submit_failures = 0
+        self._early_exit_count = 0
         self._submit_error = None
         logger("lsf").debug(
             "LSF pilots: new demand; retrying pilot submission after failure")
@@ -1066,10 +1070,6 @@ class PilotPool:
                 record = next(
                     (p for p in self._pilots.values()
                      if p.conn is None and not p.fallback), None)
-            if record is None and conn.job_id not in self._pilots:
-                record = next(
-                    (p for p in self._pilots.values()
-                     if p.conn is None and not p.fallback), None)
             if record is not None:
                 record.conn = conn
                 record.status = RUNNING
@@ -1128,6 +1128,7 @@ class PilotPool:
             req = self._requests.pop(request_id, None)
             conn.active_request = None
             if req is not None:
+                conn.returned_result = True
                 req.result = data
                 req.blobs = dict(blobs or {})
                 req.done.set()
@@ -1204,6 +1205,11 @@ class PilotPool:
                 logger("lsf").info(
                     "LSF pilots: pilot %s (job %s) ended (%s)",
                     record.name, record.job_id, reason)
+            elif conn.job_id:
+                # The connection can finish before the scheduler's submit()
+                # returns its job id; remember it so _submit_pilot does not
+                # insert a stale pending record for an already-ended job.
+                self._early_exits[conn.job_id] = conn.returned_result
             req = conn.active_request
             conn.active_request = None
             if req is not None and not req.done.is_set():
@@ -1528,10 +1534,47 @@ class PilotPool:
             self._submit_failures = 0
             self._submit_error = None
             self._submit_blocked = False
-            self._pilots[job_id] = _Pilot(
+            if job_id in self._early_exits:
+                returned_result = self._early_exits.pop(job_id)
+                logger("lsf").info(
+                    "LSF pilots: pilot %s (job %s) ended before its "
+                    "submission registered", name, job_id)
+                # There is no pending record for bjobs to reap. Bound retries
+                # even during warm fill, but never fail a working pool.
+                if returned_result or self._alive_count_locked() or self._fallbacks:
+                    self._early_exit_count = 0
+                else:
+                    self._early_exit_count += 1
+                    if self._early_exit_count >= SUBMIT_FAILURE_LIMIT:
+                        self._submit_blocked = True
+                        message = (
+                            f"{self._early_exit_count} consecutive LSF pilots "
+                            f"ended before submission returned, with no results "
+                            f"(last job {job_id}). Check the pilot logs and run longhaul doctor.")
+                        self._fail_waiting_requests_locked(message)
+                        logger("lsf").warning("%s", message)
+                self._cv.notify_all()
+                return False
+            self._early_exit_count = 0
+            record = _Pilot(
                 name=name, job_id=job_id, status=PENDING,
                 submitted_at=self._clock(),
                 submit_order=next(self._submit_counter))
+            self._pilots[job_id] = record
+            early = next(
+                (conn for conn in self._connections
+                 if conn.job_id == job_id and conn.record is None
+                 and conn.ready and not conn.closed
+                 and not conn.closing.is_set()),
+                None)
+            if early is not None:
+                record.conn = early
+                record.status = RUNNING
+                early.record = record
+                logger("lsf").info(
+                    "LSF pilots: pilot %s connected before its submission "
+                    "registered; attached to job %s",
+                    early.pilot_id, job_id)
             logger("lsf").debug(
                 "LSF pilots: submitted %s as job %s", name, job_id)
             self._cv.notify_all()

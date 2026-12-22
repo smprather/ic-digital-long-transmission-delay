@@ -32,15 +32,16 @@ class SolveFile:
     values: dict[str, Any] = field(default_factory=dict)
     sides: SideRoutes = field(default_factory=SideRoutes)
 
-    def route(self, base: RouteInputs) -> RouteInputs:
+    def route(self, base: RouteInputs, **overrides: Any) -> RouteInputs:
         """`base` with every route field the file names replaced.
 
         `max_tran_ns` and `sigma` are not route fields and stay in `values`.
-        The route applies `sides.effective()`, as every route does.
+        Apply CLI overrides before RouteInputs discards settings that are
+        inactive on the final route, such as switching on a shielded bus.
         """
         route_fields = {f.name for f in dataclasses.fields(RouteInputs)}
         named = {k: v for k, v in self.values.items() if k in route_fields}
-        return replace(base, **named, sides=self.sides)
+        return replace(base, **(named | overrides), sides=self.sides)
 
 
 def parse_solve(doc: dict, path: Path | None = None) -> SolveFile:

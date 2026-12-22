@@ -175,6 +175,94 @@ def test_below_and_above_rules_follow_the_layer(pdk):
         ("Metal3", "none"), ("Metal4", "none")]
 
 
+def test_a_layer_sweep_keeps_an_explicit_below_scale(pdk):
+    # The config starts on FOX (which normalizes any scale to 1.0). The layer
+    # rule must move the plane before the route sees the requested scale.
+    cfg = replace(pdk.cfg, below_layer="FOX")
+    p = plan_sweep(parse_sweep({"sweep": {
+        "name": "scales", "max_points": 6, "below": "one_below",
+        "x": {"param": "layer", "values": ["Metal3", "Metal4"]},
+        "group_by": [{"param": "below_scale", "values": [0.5, 1.5]}]}}),
+        cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert p.skipped == ()
+    for item in p.routes:
+        curve = dict(item.points[0].curve)
+        assert item.route.below_layer == {
+            "Metal3": "Metal2", "Metal4": "Metal3"}[item.route.layer]
+        assert item.route.below_scale == curve["below_scale"]
+
+
+def test_a_layer_sweep_keeps_fixed_scales_after_plane_resolution(pdk):
+    cfg = replace(pdk.cfg, layer="Metal2", below_layer="FOX", above_layer="none")
+    p = plan_sweep(parse_sweep({"sweep": {
+        "max_points": 6, "below": "one_below", "above": "one_above",
+        "x": {"param": "layer", "values": ["Metal2", "Metal3"]},
+        "fixed": {"below_scale": 0.4, "above_scale": 0.6}}}),
+        cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert p.skipped == ()
+    assert all((item.route.below_scale, item.route.above_scale) == (0.4, 0.6)
+               for item in p.routes)
+
+
+def test_a_layer_sweep_keeps_raw_config_scale_defaults(pdk):
+    # default_route would normalize these to 1.0 because the config starts on
+    # FOX/none; the layer sweep resolves both planes to metal, so the raw
+    # configured defaults must survive.
+    cfg = replace(
+        pdk.cfg, below_layer="FOX", above_layer="none",
+        below_scale=replace(pdk.cfg.below_scale, default=0.25),
+        above_scale=replace(pdk.cfg.above_scale, default=0.35))
+    p = plan_sweep(parse_sweep({"sweep": {
+        "max_points": 6, "below": "one_below", "above": "one_above",
+        "x": {"param": "layer", "values": ["Metal2", "Metal3"]}}}),
+        cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert p.skipped == ()
+    assert all((item.route.below_scale, item.route.above_scale) == (0.25, 0.35)
+               for item in p.routes)
+
+
+@pytest.mark.parametrize("scale_is_x", [True, False])
+def test_a_below_plane_axis_keeps_the_scale_in_either_axis_order(pdk, scale_is_x):
+    cfg = replace(pdk.cfg, below_layer="one_below")
+    scale_axis = {"param": "below_scale", "values": [0.5, 1.5]}
+    layer_axis = {"param": "below_layer", "values": ["FOX", "Metal3"]}
+    p = plan_sweep(parse_sweep({"sweep": {
+        "max_points": 6, "fixed": {"layer": "Metal4"},
+        "x": scale_axis if scale_is_x else layer_axis,
+        "group_by": [layer_axis if scale_is_x else scale_axis]}}),
+        cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert p.skipped == ()
+    for item in p.routes:
+        point = item.points[0]
+        curve = dict(point.curve)
+        scale = point.x if scale_is_x else curve["below_scale"]
+        expected_layer = curve["below_layer"] if scale_is_x else point.x
+        assert item.route.below_layer == expected_layer
+        expected = 1.0 if item.route.below_layer == "FOX" else scale
+        assert item.route.below_scale == expected
+
+
+@pytest.mark.parametrize("scale_is_x", [True, False])
+def test_an_above_plane_axis_keeps_the_scale_in_either_axis_order(pdk, scale_is_x):
+    cfg = replace(pdk.cfg, below_layer="one_below", above_layer="one_above")
+    scale_axis = {"param": "above_scale", "values": [0.5, 1.5]}
+    layer_axis = {"param": "above_layer", "values": ["none", "Metal4"]}
+    p = plan_sweep(parse_sweep({"sweep": {
+        "max_points": 6, "fixed": {"layer": "Metal3"},
+        "x": scale_axis if scale_is_x else layer_axis,
+        "group_by": [layer_axis if scale_is_x else scale_axis]}}),
+        cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert p.skipped == ()
+    for item in p.routes:
+        point = item.points[0]
+        curve = dict(point.curve)
+        scale = point.x if scale_is_x else curve["above_scale"]
+        expected_layer = curve["above_layer"] if scale_is_x else point.x
+        assert item.route.above_layer == expected_layer
+        expected = 1.0 if item.route.above_layer == "none" else scale
+        assert item.route.above_scale == expected
+
+
 # --- Task 11: a concrete layer rule must serve every swept layer --------------
 
 LAYER_X = {"param": "layer", "values": ["Metal2", "Metal1", "Metal3"]}
