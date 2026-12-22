@@ -291,7 +291,7 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.lsf.select` | No | `str` | `None` | Bare LSF select expr (`"type==X86_64"`, **no** `select[...]`) | — |
 | `execution.lsf.stage_inputs` | No | `bool` | `true` | One-job path (`pilot_idle_min = 0`): `true` stages inputs under `farm/`; `false` reads in place. Pilots always send run-root files over TCP (external collateral stays in place) | — |
 | `execution.lsf.pilot_idle_min` | No | `float` | `10.0` (`>= 0`) | Minutes a connected pilot waits for its next simulation before exiting; `0` disables pilots (one job per simulation, the pre-pilot path). Pending excess is released after 30 s unneeded | — |
-| `execution.lsf.pilot_host` | No | `str` | `socket.getfqdn()` | Host name/address the pilot TCP server binds and pilots connect to; non-empty | — |
+| `execution.lsf.pilot_host` | No | `str` | Submit host FQDN, with hostname fallback for a localhost alias | Advertised pilot TCP host (non-empty). Hostnames use a wildcard listener. IP literals and localhost aliases keep address-specific binds. | — |
 | `execution.lsf.pilot_port` | No | `int` | `0` (`0..65535`) | Pilot TCP port; `0` lets the OS choose one (written to `<pool>/endpoint.json`), a fixed port helps firewalls | — |
 | `execution.lsf.pilot_pending_limit_min` | No | `float` | `0.0` (`>= 0`) | `bsub -ptl` pending time limit for pilots in minutes; `0` = off. Applied only when this LSF supports `-ptl` (doctor reports support) | — |
 
@@ -320,15 +320,18 @@ requests)` (TCP and file-fallback both; a cancelled request leaves demand at
 once), submitting missing pilots in one burst while alive pilots (connected
 plus submitted-not-connected) are below target. The initial warm-fill pending
 pilots are exempt from release until the first request arrives. The session
-starts a
-small TCP server on `pilot_host:pilot_port` (port 0 lets the OS choose), writes
+advertises `pilot_host:pilot_port` (port 0 lets the OS choose). A normal
+hostname uses a dual-stack wildcard listener where supported, with IPv4
+fallback. This lets a farm host connect using its DNS result even if the
+submit host resolves its own name to loopback. An IP literal or localhost
+alias limits the listener to the configured address. The session writes
 `<pool>/endpoint.json` `{host, port, nonce}` and `<pool>/secret` (32 random
 bytes, mode `0600`) for the file-queue fallback, and authenticates each pilot
 with a challenge-response HMAC-SHA256 handshake over the secret (never sent on
-the wire). TCP pilot submissions are one inline command
-`/bin/sh -c '<python> -m longhaul.farm_pilot --tcp HOST:PORT --nonce N
---idle-min M --pool-dir ...'` (properly quoted; the same Python and
-environment allowlist used before, now inline); the secret travels only in
+the wire). TCP pilot submissions pass an inline command to the scheduler
+shell, which starts `<python> -m longhaul.farm_pilot --tcp HOST:PORT --nonce N
+--idle-min M --pool-dir ...` with an allowlisted environment. The secret
+travels only in
 the environment of the bsub process (`LONGHAUL_PILOT_SECRET`, hex), never in
 argv and never in a file the TCP pilot must read. Every message is a
 length-prefixed JSON header plus binary blobs with an
@@ -682,7 +685,7 @@ select = "type==LINUX64"
 env = ["CDS_LIC_FILE", "SPECTRE_DEFAULTS"]
 stage_inputs = true
 pilot_idle_min = 10.0
-pilot_host = "submit-host.example.com"  # TCP endpoint pilots connect to (default: FQDN)
+pilot_host = "submit-host.example.com"  # TCP endpoint pilots connect to
 pilot_port = 0                          # 0 = OS-chosen; fixed port for firewalls
 pilot_pending_limit_min = 0.0           # bsub -ptl minutes when supported; 0 = off
 ```

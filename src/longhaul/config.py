@@ -84,6 +84,20 @@ def resolve_models(models: Sequence[ModelLib], corner: str,
     return tuple(dict.fromkeys(chosen))
 
 
+def _default_pilot_host() -> str:
+    """The local name pilots should use, avoiding a loopback-only FQDN.
+
+    Some hosts map their FQDN to localhost; the kernel hostname is a better
+    cluster-visible default when it is not itself a localhost name.
+    """
+    fqdn = socket.getfqdn()
+    if fqdn.lower().startswith("localhost"):
+        hostname = socket.gethostname()
+        if hostname and not hostname.lower().startswith("localhost"):
+            return hostname
+    return fqdn
+
+
 @dataclass(frozen=True)
 class LsfSettings:
     """The optional LSF executor's site settings.
@@ -109,7 +123,7 @@ class LsfSettings:
     select: str | None = None  # bare LSF resource expression, e.g. type==X86_64
     stage_inputs: bool = True  # false: jobs read the original files in place
     pilot_idle_min: float = 10.0  # pilot jobs exit after this long without work; 0 = one job per simulation
-    pilot_host: str = field(default_factory=socket.getfqdn)  # address pilots connect to
+    pilot_host: str = field(default_factory=_default_pilot_host)  # address pilots connect to
     pilot_port: int = 0  # 0 = OS-chosen; a fixed port for firewalls
     pilot_pending_limit_min: float = 0.0  # bsub -ptl for pilots; 0 = off
 
@@ -1015,7 +1029,7 @@ def parse_lsf_settings(table: dict) -> LsfSettings:
     stage_inputs = _typed(table.get("stage_inputs", True), "bool", f"{prefix}.stage_inputs")
     pilot_host = table.get("pilot_host")
     if pilot_host is None:
-        pilot_host = socket.getfqdn()
+        pilot_host = _default_pilot_host()
     else:
         pilot_host = _typed(pilot_host, "str", f"{prefix}.pilot_host").strip()
         if not pilot_host:

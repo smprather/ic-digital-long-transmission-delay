@@ -20,6 +20,7 @@ packrat and compute-budget rules as the one-job path.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import itertools
 import json
 import os
@@ -38,7 +39,7 @@ from pathlib import Path
 
 from longhaul import lsf as lsf_module
 from longhaul.compute import FARM, ComputeBudget
-from longhaul.config import LsfSettings
+from longhaul.config import LsfSettings, _default_pilot_host
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import (
     FarmStats,
@@ -129,6 +130,37 @@ def _default_scheduler():
     if LsfScheduler is not _ORIG_LSF_SCHEDULER:
         return LsfScheduler()
     return lsf_module.LsfScheduler()
+
+
+def _is_explicit_bind_host(host: str) -> bool:
+    """An IP literal or localhost binds directly; other hostnames bind wildcards."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return True
+    name = host.rstrip(".").lower()
+    return name == "localhost" or name.startswith("localhost.")
+
+
+def _bind_listener(family: int, socktype: int, proto: int, sockaddr, *,
+                   dual_stack: bool = False) -> socket.socket:
+    candidate = socket.socket(family, socktype, proto)
+    try:
+        candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if dual_stack:
+            candidate.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        candidate.bind(sockaddr)
+        candidate.listen(ACCEPT_BACKLOG)
+        candidate.settimeout(ACCEPT_TIMEOUT_S)
+    except BaseException:
+        try:
+            candidate.close()
+        except OSError:
+            pass
+        raise
+    return candidate
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -500,8 +532,9 @@ class PilotPool:
                     for pilot_id, (_job_id, reason) in self._fallbacks.items()}
 
     def _start_server(self) -> None:
-        host = self.settings.pilot_host or socket.getfqdn()
+        host = self.settings.pilot_host or _default_pilot_host()
         port = int(self.settings.pilot_port or 0)
+        explicit = _is_explicit_bind_host(host)
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as error:
@@ -509,20 +542,32 @@ class PilotPool:
                 "LSF pilots: cannot resolve pilot_host %r (%s); file fallback only",
                 host, error)
             return
+        if not infos:
+            logger("lsf").warning(
+                "LSF pilots: cannot resolve pilot_host %r (no addresses); "
+                "file fallback only", host)
+            return
+        if explicit:
+            attempts = [(family, socktype, proto, sockaddr, False)
+                        for family, socktype, proto, _canon, sockaddr in infos]
+        else:
+            attempts = []
+            if (socket.has_ipv6 and hasattr(socket, "IPV6_V6ONLY")
+                    and hasattr(socket, "AF_INET6")
+                    and hasattr(socket, "IPPROTO_IPV6")):
+                attempts.append(
+                    (socket.AF_INET6, socket.SOCK_STREAM, 0, ("::", port), True))
+            attempts.append(
+                (socket.AF_INET, socket.SOCK_STREAM, 0, ("0.0.0.0", port), False))
         server = None
         last_error: OSError | None = None
-        for family, socktype, proto, _canon, sockaddr in infos:
-            candidate = socket.socket(family, socktype, proto)
+        for family, socktype, proto, sockaddr, dual_stack in attempts:
             try:
-                candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                candidate.bind(sockaddr)
-                candidate.listen(ACCEPT_BACKLOG)
-                candidate.settimeout(ACCEPT_TIMEOUT_S)
-                server = candidate
+                server = _bind_listener(family, socktype, proto, sockaddr,
+                                        dual_stack=dual_stack)
                 break
             except OSError as error:
                 last_error = error
-                candidate.close()
         if server is None:
             logger("lsf").warning(
                 "LSF pilots: cannot listen on %s:%s (%s); pilots will use the file queue",
@@ -993,6 +1038,9 @@ class PilotPool:
         with self._lock:
             released = bool(job_id and job_id in self._released_job_ids)
         if released:
+            logger("lsf").info(
+                "LSF pilots: released pilot job %s connected after release; sent stop",
+                job_id)
             try:
                 channel.send_message("stop", {})
             except (OSError, ProtocolError):
@@ -1001,9 +1049,6 @@ class PilotPool:
                 channel.close()
             except OSError:
                 pass
-            logger("lsf").info(
-                "LSF pilots: released pilot job %s connected after release; sent stop",
-                job_id)
             return
         conn = _Connection(self, channel, address)
         conn.pilot_id = pilot_id
@@ -1449,7 +1494,13 @@ class PilotPool:
         return self._pending_limit_supported
 
     def _pilot_command(self) -> tuple[str, ...]:
-        """The inline bootstrap bsub runs; it never reads the run root."""
+        """The inline bootstrap bsub runs; it never reads the run root.
+
+        The command is one Bourne shell expression: bsub and the scheduler's
+        shell expand the forwarded environment on the execution host.  A
+        nested ``/bin/sh -c`` adds a quoting layer bsub already supplies, and
+        real LSF turns the double-quoted script into a silent no-op.
+        """
         args = [sys.executable, "-m", "longhaul.farm_pilot"]
         endpoint = self._endpoint
         if endpoint is not None:
@@ -1469,8 +1520,7 @@ class PilotPool:
         assignments = " ".join(f'{name}="${{{name}:-}}"' for name in forwarded)
         inner = (f"exec env -i {assignments} "
                  + " ".join(shlex.quote(arg) for arg in args))
-        # The outer quote survives bsub's join; the inner shell sees one script.
-        return ("/bin/sh", "-c", shlex.quote(inner))
+        return (inner,)
 
     def _submit_pilot(self) -> bool:
         with self._lock:
