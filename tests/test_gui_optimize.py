@@ -3954,6 +3954,96 @@ def test_apply_weights_reflows_immediately_and_records_only_on_launch(
     assert tab.weight_apply_button.isEnabled() is False
 
 
+def _two_rows(schedule, problem):
+    """A delay-optimal row and an energy-optimal one on Metal3."""
+    tech = schedule.tech
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    fast = CandidateRow(route=base, status="met", max_tran_ns=problem.max_tran_ns,
+                        delay_late_s=1e-9, energy_cycle_j=6e-12, n_stages=3)
+    frugal = CandidateRow(route=replace(base, layer="Metal3"), status="met",
+                          max_tran_ns=problem.max_tran_ns, delay_late_s=3e-9,
+                          energy_cycle_j=1e-12, n_stages=5)
+    return fast, frugal
+
+
+def _run_shipped_problem(qtbot, pdk, tmp_path, search):
+    from longhaul.optimize_spec import load_problem
+
+    w = _live_gui_window(qtbot, pdk, tmp_path, search)
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.run_button.click()
+    return tab
+
+
+def test_apply_weights_reranks_a_finished_run(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, on_row=None, refs=None, **_kwargs):
+        rows = _two_rows(schedule, problem)
+        if refs is not None:
+            refs.update({"delay": 2e-9, "energy": 1e-12})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=list(rows), best=rows[0], refs=dict(refs or {}),
+                              waves=1, simulated=2, cached=0, stopped="exhausted",
+                              weights=dict(problem.weights))
+
+    tab = _run_shipped_problem(qtbot, pdk, tmp_path, search)
+    qtbot.waitUntil(lambda: tab.result is not None and not tab.running, timeout=5000)
+    ran = tab.status_label.text()
+    assert tab.shown_best.row.route.layer != "Metal3"
+    assert not tab.weight_apply_button.isEnabled()  # nothing edited yet
+
+    before = dict(tab._run_weights)
+    tab.weight_delay.setValue(0.0)
+    tab.weight_energy.setValue(0.75)
+    assert tab.weight_apply_button.isEnabled()
+    tab.weight_apply_button.click()
+
+    assert tab.shown_best.row.route.layer == "Metal3"
+    assert tab.status_label.text() == f"{ran} · ranked with the new weights"
+    assert tab.summary_label.text().startswith("best: Metal3")
+    assert tab.results.item(0, _column(tab, "Stages")).text() == "5"
+    assert not tab.weight_apply_button.isEnabled()
+    assert tab._weight_changes == []  # the run's own history is untouched
+
+    # A resumed session shows the same ranking and says so too.
+    resumed = _live_gui_window(qtbot, pdk, tmp_path, search).optimize_tab
+    resumed.restore_state(tab.capture_state())
+    assert resumed.shown_best.row.route.layer == "Metal3"
+    assert resumed.status_label.text().endswith(" · ranked with the new weights")
+    assert not resumed.weight_apply_button.isEnabled()
+
+    # The run's own weights bring back the run's own answer and status line.
+    for metric, slider in tab.weight_sliders.items():
+        slider.setValue(before.get(metric, 0.0))
+    tab.weight_apply_button.click()
+    assert tab.shown_best.row.route.layer != "Metal3"
+    assert tab.status_label.text() == ran
+
+
+def test_apply_weights_reranks_a_stopped_run(qtbot, pdk, tmp_path):
+    from longhaul.errors import Cancelled
+
+    def search(schedule, problem, *, on_row=None, refs=None, cancel=None, **_kwargs):
+        rows = _two_rows(schedule, problem)
+        if refs is not None:
+            refs.update({"delay": 2e-9, "energy": 1e-12})
+        _emit(rows, on_row)
+        assert cancel is not None and cancel.wait(10)
+        raise Cancelled("stopped")
+
+    tab = _run_shipped_problem(qtbot, pdk, tmp_path, search)
+    qtbot.waitUntil(lambda: tab.shown_best is not None, timeout=5000)
+    tab.cancel()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.result is None
+    tab.weight_delay.setValue(0.0)
+    tab.weight_energy.setValue(0.75)
+    assert tab.weight_apply_button.isEnabled()
+    tab.weight_apply_button.click()
+    assert tab.shown_best.row.route.layer == "Metal3"
+
+
 def test_weights_notice_shows_for_ten_seconds_and_log_has_info(
         qtbot, pdk, tmp_path, caplog):
     import logging

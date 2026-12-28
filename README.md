@@ -2533,6 +2533,11 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   and list the changes. Resume replays those recorded changes to restore the
   final scoring. The search space (locks, free knobs, grids, domain) cannot
   change live; stop and relaunch for that (the cache makes it cheap).
+  After a run stops or finishes, **Apply new weights** re-ranks the designs it
+  already solved: the table, the best design and **Solve best** follow the new
+  weights, and the status line ends `ranked with the new weights`. Nothing is
+  simulated or searched, and the run folder's files keep the run's own
+  weights. **Run optimization** searches again under the new ones.
 - **Search Parameters** lists every non-monotonic knob, **Max transition**,
   **Spacing** (default grid from `[wire.spacing_factor]`) and **Shielded**
   (`false`, `true`) included. Open a knob's padlock to search it and close it

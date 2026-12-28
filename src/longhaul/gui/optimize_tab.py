@@ -235,6 +235,11 @@ class _WeightSlider(FloatSlider):
         return format_value(self.value())
 
 
+def _same_weights(a: dict[str, float], b: dict[str, float]) -> bool:
+    """Whether two objectives weigh every metric alike; an absent one is 0."""
+    return all(a.get(metric, 0.0) == b.get(metric, 0.0) for metric in METRICS)
+
+
 def _weights_for_sliders(weights: dict[str, float]) -> dict[str, float]:
     """Fit legacy weights to the slider range using one scale for the set."""
     scale = max(1.0, max(weights.values(), default=0.0))
@@ -1214,8 +1219,9 @@ class OptimizeTab(QWidget):
         self.weight_apply_button = QPushButton("Apply new weights")
         self.weight_apply_button.setEnabled(False)
         self.weight_apply_button.setToolTip(
-            "Apply the edited objective weights to the running search "
-            "(also enabled only while a run is active and the edited weights differ).")
+            "Rank the designs with the edited weights. A running search also "
+            "steers by them; after it ends, the designs already solved are "
+            "re-ranked and nothing is simulated.")
         self.weight_apply_button.clicked.connect(self.apply_weights)
         objective_box = QWidget()
         objective_layout = QVBoxLayout(objective_box)
@@ -2488,7 +2494,7 @@ class OptimizeTab(QWidget):
         button = getattr(self, "weight_apply_button", None)
         if button is None:
             return
-        if not self.running or self._run_weights is None:
+        if self._run_weights is None or not (self.running or self.rows):
             button.setEnabled(False)
             return
         try:
@@ -2496,7 +2502,7 @@ class OptimizeTab(QWidget):
         except PlanError:
             button.setEnabled(False)
             return
-        button.setEnabled(weights != self._run_weights)
+        button.setEnabled(not _same_weights(weights, self._run_weights))
 
     def _scoring_problem(self) -> Problem | None:
         """The run problem with the weights currently in force."""
@@ -2509,8 +2515,9 @@ class OptimizeTab(QWidget):
         return problem
 
     def apply_weights(self) -> None:
-        """Commit edited weights to the running search (GUI Only)."""
-        if not self.running or self._worker is None:
+        """Rank with the edited weights (GUI only). A running search also steers
+        by them; after it ends only the designs already solved are re-ranked."""
+        if not (self.running or self.rows):
             return
         try:
             weights = self._weights()
@@ -2521,11 +2528,11 @@ class OptimizeTab(QWidget):
             self.status_label.setText(
                 "error: objective: weights must be at least 0 and not all 0")
             return
-        if self._run_weights is not None and weights == self._run_weights:
+        if self._run_weights is not None and _same_weights(weights, self._run_weights):
             self._update_weight_apply_button()
             return
         self._run_weights = dict(weights)
-        if self._live_weights is not None:
+        if self.running and self._live_weights is not None:
             try:
                 self._live_weights.apply(weights)
             except PlanError as exc:
@@ -2535,7 +2542,8 @@ class OptimizeTab(QWidget):
         # Table, best, Pareto and plot reflow at once with the new scores;
         # the frozen normalisers stay as they are.
         self._refresh(resize_columns=True)
-        self._update_running_status()
+        if self.running:
+            self._update_running_status()
 
     def _max_minutes(self) -> float | None:
         text = self.max_minutes.text().strip()
@@ -2951,7 +2959,6 @@ class OptimizeTab(QWidget):
         self._weight_notice = None
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
-        self._update_weight_apply_button()
         set_running_indicator(self.status_label, False)
         name = self._problem.name if self._problem is not None else "run"
         if worker.error is not None:
@@ -2996,6 +3003,7 @@ class OptimizeTab(QWidget):
                         )
                 self._refresh()
                 self._show_summary()
+        self._update_weight_apply_button()
         self.run_button.setEnabled(self._validation_error is None)
         save_state = getattr(self.main, "save_session_state", None)
         if save_state is not None:
@@ -3009,14 +3017,24 @@ class OptimizeTab(QWidget):
             elapsed = max(0.0, self._finished_at - self._run_started_at)
         else:
             elapsed = max(0.0, result.elapsed_s)
-        self.status_label.setText(self._finished_summary_text(result, elapsed))
+        ran_with = result.weights
+        if ran_with is None and self._problem is not None:
+            ran_with = self._problem.weights
+        # Weights applied after the run re-rank its designs, so its winner may
+        # no longer be the best one.
+        rescored = (self._run_weights is not None and ran_with is not None
+                    and not _same_weights(self._run_weights, ran_with))
+        status = self._finished_summary_text(result, elapsed)
+        if rescored:
+            status += " · ranked with the new weights"
+        self.status_label.setText(status)
         name = self._problem.name if self._problem is not None else "run"
         stopped_label = STOP_LABELS.get(result.stopped, result.stopped)
         self._set_run_label(
             f"run {name!r}: {gui_format.count_noun(len(result.rows), 'candidate')} · "
             f"{stopped_label}")
         filters = bool(self._column_filters)
-        best = (self.shown_best if filters else
+        best = (self.shown_best if filters or rescored else
                 (find_view(self.views, result.best) if result.best is not None else None))
         if best is None:
             self.summary_label.setText(
@@ -3041,7 +3059,8 @@ class OptimizeTab(QWidget):
             design += f" · {len(rejected)} rejected"
         if filters:
             text = f"best of {len(self.views)} matching the filters: {design}"
-            if result.best is not None and find_view(self.views, result.best) is None:
+            if (not rescored and result.best is not None
+                    and find_view(self.views, result.best) is None):
                 winner = result.best
                 text += (f" · the run's winner, {winner.route.layer} "
                          f"{winner.route.family}_{winner.route.drive} "
