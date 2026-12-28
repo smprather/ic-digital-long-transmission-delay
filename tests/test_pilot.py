@@ -1611,7 +1611,10 @@ def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
     try:
         try:
             pool.start()
-            _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
+            # A pilot can connect before bsub returns: it counts as running
+            # before the pool has its job record.
+            _wait_until(lambda: pool.stats().running >= 1 and pool._pilots,
+                        timeout=20.0)
         except Exception as error:  # noqa: BLE001 - skip when daemon unavailable
             pytest.skip(f"emulator daemon unavailable: {error}")
         pilot_name = next(iter(pool._pilots.values())).name
@@ -1771,7 +1774,9 @@ def test_emulator_hidden_run_root_pilot_connects_and_runs_a_probe(
                      run_root=run_root)
     try:
         pool.start()
-        _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
+        # A pilot can connect before bsub returns: it counts as running before
+        # the pool has its job record.
+        _wait_until(lambda: pool.stats().running >= 1 and pool._pilots, timeout=20.0)
         pilot_name = next(iter(pool._pilots.values())).name
         job = _job("emulator-hidden-root", text=_quick_deck(), names=("delay",),
                    backend="ngspice", simulator="")
