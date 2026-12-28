@@ -87,7 +87,7 @@ from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.solve_report import default_report_filename, export_solve_report
-from longhaul.gui.solve_waveform import draw_solve_waveform
+from longhaul.gui.solve_waveform import draw_solve_waveform, fit_legend
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import THEMES, current_theme, install_theme
 from longhaul.gui.widgets import (
@@ -646,6 +646,10 @@ class MainWindow(QMainWindow):
         self._wave_state: tuple[str, object] = ("blank", "no result yet")
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.wave_canvas.installEventFilter(self)
+        # A legend's columns are fixed when it is made; matplotlib redraws after.
+        self.wave_canvas.mpl_connect(
+            "resize_event",
+            lambda _event: fit_legend(self.wave_figure, current_theme().plot))
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
         self.copy_text_button = QPushButton("Copy text")

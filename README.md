@@ -1849,7 +1849,9 @@ The results area has two tabs:
   panel is each driven neighbor at both ends (a shield neighbor is not
   drawn) beside the victim's end of line, with each same- or
   opposite-polarity neighbor's outer route far end drawn in the neighbor's
-  colour, dash-dot. Its title gives, for each window,
+  colour, dash-dot. Left and right traces that coincide, as they do with one
+  setting for both sides, are drawn once and labelled **both**. Its title
+  gives, for each window,
   how far each neighbor's far end (and each outer route's far end) leads
   or trails the victim's at VDD/2, next to the victim's end-of-line
   transition: a neighbor that leads by

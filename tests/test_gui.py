@@ -1276,7 +1276,7 @@ def test_the_waveform_stays_dark_under_either_host_palette(qtbot, gui_tech, tmp_
             assert _lightness(ax.xaxis.label.get_color()) > 150
             assert _lightness(ax.yaxis.label.get_color()) > 150
             rise = _lines(ax, "trace:victim:B")[0].get_color()
-            fall = _lines(w.side_axes, "trace:left:B")[0].get_color()
+            fall = _lines(w.side_axes, "trace:both:B")[0].get_color()
             threshold = _lines(ax, "threshold")[0].get_color()
             assert rise != fall and _lightness(threshold) > 100
             styles.append((surface, w.wave_figure.get_facecolor(), rise, fall, threshold))
@@ -2417,11 +2417,12 @@ def test_gui_preloads_a_solve_file(launch):
     assert w.side_settings().mode == "same"
 
 
-def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
+def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False, skew=0.0):
     """A canned cycle_wave.dat: the input crosses in the first cycle too, then
     rises in the rise window (20.1-30.1 ns) and falls in the fall window. With
     `outer`, two more columns: the left outer far end (the victim's polarity,
-    50 ps behind the victim's end) and a right outer held at 0."""
+    50 ps behind the victim's end) and the right outer. `skew` (ns) delays the
+    right side's far ends behind the left's."""
     amp = vdd if amplitude is None else amplitude
 
     def ramp(t, a, b):
@@ -2438,20 +2439,21 @@ def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
     while t <= 40.1 + 1e-9:
         line = (f"{t * 1e-9:.10e} {vin(t):.10g} {vin(t - 0.3):.10g} "
                 f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g} "
-                f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g}")
+                f"{amp - vin(t):.10g} {amp - vin(t - 0.4 - skew):.10g}")
         if outer:
-            line += f" {vin(t - 0.35):.10g} {vin(t - 0.35):.10g}"
+            line += f" {vin(t - 0.35):.10g} {vin(t - 0.35 - skew):.10g}"
         lines.append(line)
         t += 0.25
     return "\n".join(lines) + "\n"
 
 
-def _active_result(result, run_dir, amplitude=None, outer=False):
+def _active_result(result, run_dir, amplitude=None, outer=False, skew=0.0):
     from longhaul.sides import Aggressor, SideRoutes
 
     sides = SideRoutes(period_ns=20.0, mode="opposite")
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude, outer=outer))
+    (run_dir / "cycle_wave.dat").write_text(
+        _cycle_wave_text(amplitude, outer=outer, skew=skew))
     return dataclasses.replace(
         result,
         route=dataclasses.replace(result.route, sides=sides),
@@ -2461,7 +2463,7 @@ def _active_result(result, run_dir, amplitude=None, outer=False):
 
 def test_active_waveform_plots_victim_and_driven_neighbors(qtbot, gui_tech, tmp_path,
                                                            result):
-    active = _active_result(result, tmp_path)
+    active = _active_result(result, tmp_path, skew=0.05)
     w = window(qtbot, gui_tech)
 
     w._draw_waveform(active, gui_tech)
@@ -2483,9 +2485,9 @@ def test_active_waveform_plots_victim_and_driven_neighbors(qtbot, gui_tech, tmp_
 
 def test_the_side_panel_names_how_far_each_neighbor_runs_ahead(qtbot, gui_tech,
                                                               tmp_path, result):
-    """The canned victim reaches B 0.3 ns after A and the left neighbor 0.4 ns
-    after it, so the neighbor trails the victim by 100 ps in both windows."""
-    active = _active_result(result, tmp_path)
+    """The canned victim reaches B 0.3 ns after A, the left neighbor 0.4 ns and
+    the right 0.45 ns: they trail the victim by 100 and 150 ps in both windows."""
+    active = _active_result(result, tmp_path, skew=0.05)
     w = window(qtbot, gui_tech)
 
     w._draw_waveform(active, gui_tech)
@@ -2494,17 +2496,17 @@ def test_the_side_panel_names_how_far_each_neighbor_runs_ahead(qtbot, gui_tech,
     tran_ps = {"rise": active.probe.tran_rise_s[-1] * 1e12,
                "fall": active.probe.tran_fall_s[-1] * 1e12}
     for edge in ("rise", "fall"):
-        assert (f"{edge} window: left trails by 100 ps, right trails by 100 ps, "
+        assert (f"{edge} window: left trails by 100 ps, right trails by 150 ps, "
                 f"victim tran {tran_ps[edge]:.0f} ps") in title
     marks = {line.get_gid(): line.get_xdata()[0] for line in w.side_axes.get_lines()
              if str(line.get_gid()).startswith("lead:")}
     assert marks["lead:left:rise"] - marks["lead:victim:rise"] == pytest.approx(0.1)
-    assert marks["lead:right:rise"] - marks["lead:victim:rise"] == pytest.approx(0.1)
+    assert marks["lead:right:rise"] - marks["lead:victim:rise"] == pytest.approx(0.15)
     assert marks["lead:left:fall"] == pytest.approx(36.0)
 
 
 def test_the_side_panel_draws_the_outer_route(qtbot, gui_tech, tmp_path, result):
-    active = _active_result(result, tmp_path, outer=True)
+    active = _active_result(result, tmp_path, outer=True, skew=0.05)
     w = window(qtbot, gui_tech)
 
     w._draw_waveform(active, gui_tech)
@@ -2519,7 +2521,7 @@ def test_the_side_panel_draws_the_outer_route(qtbot, gui_tech, tmp_path, result)
 def test_the_side_panel_names_the_outer_lead(qtbot, gui_tech, tmp_path, result):
     """The canned outer far end reaches B 0.35 ns after A, 50 ps behind the
     victim's end, in both windows."""
-    active = _active_result(result, tmp_path, outer=True)
+    active = _active_result(result, tmp_path, outer=True, skew=0.05)
     w = window(qtbot, gui_tech)
 
     w._draw_waveform(active, gui_tech)
@@ -2528,9 +2530,69 @@ def test_the_side_panel_names_the_outer_lead(qtbot, gui_tech, tmp_path, result):
     tran_ps = {"rise": active.probe.tran_rise_s[-1] * 1e12,
                "fall": active.probe.tran_fall_s[-1] * 1e12}
     for edge in ("rise", "fall"):
-        assert (f"{edge} window: left trails by 100 ps, right trails by 100 ps, "
-                f"outer left trails by 50 ps, outer right trails by 50 ps, "
+        assert (f"{edge} window: left trails by 100 ps, right trails by 150 ps, "
+                f"outer left trails by 50 ps, outer right trails by 100 ps, "
                 f"victim tran {tran_ps[edge]:.0f} ps") in title
+
+
+def test_sides_that_coincide_are_drawn_and_named_once(qtbot, gui_tech, tmp_path,
+                                                     result):
+    """Both neighbors share one setting, so their traces overlay: one trace and
+    one legend entry each, thresholds listed after the traces."""
+    active = _active_result(result, tmp_path, outer=True)
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(active, gui_tech)
+
+    lines = {line.get_gid(): line.get_label() for line in w.side_axes.get_lines()}
+    assert lines["trace:both:A"] == "both neighbors at A"
+    assert lines["trace:both:B"] == "both neighbors at B"
+    assert lines["trace:bx:B"] == "both outer routes at B"
+    assert not [gid for gid in lines
+                if str(gid).startswith(("trace:left", "trace:right",
+                                        "trace:lx", "trace:rx"))]
+    title = w.side_axes.get_title(loc="left")
+    assert ("rise window: both neighbors trail by 100 ps, "
+            "outer pair trails by 50 ps, victim tran ") in title
+    entries = [t.get_text() for t in w.wave_figure.legends[0].get_texts()]
+    levels = [i for i, entry in enumerate(entries) if "of VDD" in entry]
+    assert levels == list(range(len(entries) - 3, len(entries)))
+
+
+def _legend_shape(figure):
+    """(column count, whether it fits) of the waveform's legend."""
+    figure.canvas.draw()
+    legend = figure.legends[0]
+    columns = {round(text.get_window_extent().x0) for text in legend.get_texts()}
+    return len(columns), legend.get_window_extent().width <= figure.bbox.width
+
+
+@pytest.mark.parametrize("width_px, columns", [(1000, 3), (620, 2)])
+def test_the_waveform_legend_takes_the_columns_that_fit(gui_tech, tmp_path, result,
+                                                        width_px, columns):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from longhaul.gui.solve_waveform import draw_solve_waveform
+
+    figure = Figure(figsize=(width_px / 100, 3.6), dpi=100)
+    FigureCanvasAgg(figure)
+    draw_solve_waveform(figure, _active_result(result, tmp_path, outer=True), gui_tech)
+
+    assert _legend_shape(figure) == (columns, True)
+
+
+def test_resizing_the_waveform_refits_its_legend(qtbot, gui_tech, tmp_path, result):
+    from matplotlib.backend_bases import ResizeEvent
+
+    w = window(qtbot, gui_tech)
+    w._draw_waveform(_active_result(result, tmp_path, outer=True), gui_tech)
+    figure, canvas = w.wave_figure, w.wave_canvas
+
+    for width_px, columns in ((620, 2), (1000, 3)):
+        figure.set_size_inches(width_px / figure.dpi, 360 / figure.dpi)
+        canvas.callbacks.process("resize_event", ResizeEvent("resize_event", canvas))
+        assert _legend_shape(figure) == (columns, True)
 
 
 def test_active_delay_brackets_start_in_their_windows(qtbot, gui_tech, tmp_path, result):

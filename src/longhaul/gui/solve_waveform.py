@@ -53,6 +53,8 @@ class _WindowLabel(Annotation):
 # Levels this close are one threshold: at a 50% swing target the midpoint, both input
 # thresholds and both delay targets are numerically the same line.
 LEVEL_TOLERANCE = 1e-9
+# Left and right traces closer than this fraction of VDD overlay on screen.
+SAME_TRACE = 0.005
 THRESHOLD_ROLES = (
     "midpoint", "A input", "B delay target",
     "rise slew low", "rise slew high",
@@ -231,9 +233,53 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle,
     return delay_labels
 
 
+@dataclass(frozen=True)
+class _SideRoute:
+    """One side route to draw, or the left and right ones as one."""
+
+    key: str  # in the artists' gids: left, right, both; outer: lx, rx, bx
+    label: str  # in the legend
+    short: str  # in the lead title
+    source: int | None  # waveform column of its input, unrecorded for an outer route
+    far: int  # waveform column of its far end
+    colour: str
+
+
+def _coincide(a: list[float], b: list[float], tolerance: float) -> bool:
+    return all(abs(x - y) <= tolerance for x, y in zip(a, b))
+
+
+def _side_routes(columns: list[list[float]], result: SolveResult, style: PlotStyle,
+                 vdd: float) -> list[_SideRoute]:
+    """The side routes in the waveform. A left and right whose traces coincide
+    are one entry named "both", so neither hides the other."""
+    route = result.route
+    tolerance = SAME_TRACE * vdd
+    left, right = style.series[1], style.series[2]
+    found: list[_SideRoute] = []
+    if not (route.shielded or route.sides.mode == "shield"):
+        if (_coincide(columns[3], columns[5], tolerance)
+                and _coincide(columns[4], columns[6], tolerance)):
+            found.append(_SideRoute("both", "both neighbors", "both neighbors",
+                                    3, 4, right))
+        else:
+            found += [_SideRoute("left", "left neighbor", "left", 3, 4, left),
+                      _SideRoute("right", "right neighbor", "right", 5, 6, right)]
+    if (len(columns) > 8 and not route.shielded
+            and route.sides.mode in ("same", "opposite")):
+        if _coincide(columns[7], columns[8], tolerance):
+            found.append(_SideRoute("bx", "both outer routes", "outer pair",
+                                    None, 7, right))
+        else:
+            found += [_SideRoute("lx", "outer left route", "outer left", None, 7, left),
+                      _SideRoute("rx", "outer right route", "outer right",
+                                 None, 8, right)]
+    return found
+
+
 def _mark_leads(ax, times: list[float], columns: list[list[float]],
-                result: SolveResult, probe, timing: CycleTiming, style: PlotStyle,
-                vdd: float) -> None:
+                sides: list[_SideRoute], probe, timing: CycleTiming,
+                style: PlotStyle, vdd: float) -> None:
     """How far each switching neighbor's far end runs ahead of the victim's,
     both read at VDD/2 inside each window, named in the panel title beside the
     victim's own end-of-line transition."""
@@ -248,32 +294,17 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
                     for column in range(len(columns)) if column >= 2}
         t_victim = crossing[2]
         parts: list[str] = []
-        for side, column, colour in (("left", 4, style.series[1]),
-                                     ("right", 6, style.series[2])):
-            if result.route.shielded or result.route.sides.mode == "shield":
-                continue
-            t_far = crossing[column]
+        for side in sides:
+            t_far = crossing[side.far]
             if t_victim is None or t_far is None:
                 continue
-            ax.plot([t_far], [half], marker="o", linestyle="none", color=colour,
-                    gid=f"lead:{side}:{edge}", zorder=4)
+            ax.plot([t_far], [half], marker="o", linestyle="none", color=side.colour,
+                    gid=f"lead:{side.key}:{edge}", zorder=4)
             lead_ps = (t_victim - t_far) * 1e3
-            word = "leads" if lead_ps >= 0 else "trails"
-            parts.append(f"{side} {word} by {abs(lead_ps):.0f} ps")
-        for side, column, colour in (("left", 7, style.series[1]),
-                                     ("right", 8, style.series[2])):
-            if len(columns) <= column:
-                continue
-            if result.route.shielded or result.route.sides.mode not in ("same", "opposite"):
-                continue
-            t_outer = crossing[column]
-            if t_victim is None or t_outer is None:
-                continue
-            ax.plot([t_outer], [half], marker="o", linestyle="none", color=colour,
-                    gid=f"lead:{side[0]}x:{edge}", zorder=4)
-            lead_ps = (t_victim - t_outer) * 1e3
-            word = "leads" if lead_ps >= 0 else "trails"
-            parts.append(f"outer {side} {word} by {abs(lead_ps):.0f} ps")
+            word = "lead" if lead_ps >= 0 else "trail"
+            if side.key != "both":
+                word += "s"
+            parts.append(f"{side.short} {word} by {abs(lead_ps):.0f} ps")
         if not parts:
             continue
         reference = style.reference or style.muted
@@ -285,6 +316,30 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
         rows.append(f"{edge} window: " + ", ".join(parts))
     if rows:
         ax.set_title("\n".join(rows), loc="left", color=style.ink, fontsize="small")
+
+
+def fit_legend(figure, style: PlotStyle) -> None:
+    """(Re)make the waveform's legend in as many columns as the figure holds.
+
+    A legend's columns are fixed when it is made, so a canvas calls this again
+    when it is resized. Traces come first and the threshold levels last: with
+    both sides drawn once, the three columns are victim, sides and thresholds.
+    """
+    handles = [handle for ax in figure.axes
+               for handle in ax.get_legend_handles_labels()[0]]
+    if not handles:
+        return
+    handles.sort(key=lambda handle: handle.get_gid() == "threshold")
+    for old in list(figure.legends):
+        old.remove()
+    # Never fewer than two: a taller legend would leave the axes no height.
+    for columns in (3, 2):
+        legend = figure.legend(handles=handles, loc="outside lower center",
+                               ncols=columns, frameon=False, fontsize="small",
+                               labelcolor=style.ink)
+        if columns == 2 or legend.get_window_extent().width <= figure.bbox.width:
+            return
+        legend.remove()
 
 
 def draw_solve_waveform(
@@ -352,25 +407,18 @@ def draw_solve_waveform(
     side_ax.plot(times, columns[2], color=style.muted, linewidth=1.0,
                  label="victim end of line, for reference", gid="trace:victim:ref",
                  zorder=2)
-    for side, source, far, colour in (
-            ("left", columns[3], columns[4], style.series[1]),
-            ("right", columns[5], columns[6], style.series[2])):
-        if result.route.shielded or result.route.sides.mode == "shield":
+    sides = _side_routes(columns, result, style, vdd)
+    for side in sides:
+        if side.source is None:
+            side_ax.plot(times, columns[side.far], color=side.colour, linestyle="-.",
+                         linewidth=1.0, label=f"{side.label} at B",
+                         gid=f"trace:{side.key}:B", zorder=3)
             continue
-        side_ax.plot(times, source, color=colour, linestyle="--", linewidth=1.0,
-                     label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
-        side_ax.plot(times, far, color=colour, linewidth=1.6,
-                     label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=3)
-    for side, column, colour in (("left", 7, style.series[1]),
-                                 ("right", 8, style.series[2])):
-        if len(columns) <= column:
-            continue
-        if result.route.shielded or result.route.sides.mode not in ("same", "opposite"):
-            continue
-        letter = side[0]
-        side_ax.plot(times, columns[column], color=colour, linestyle="-.",
-                     linewidth=1.0, label=f"outer {side} route at B",
-                     gid=f"trace:{letter}x:B", zorder=3)
+        side_ax.plot(times, columns[side.source], color=side.colour, linestyle="--",
+                     linewidth=1.0, label=f"{side.label} at A",
+                     gid=f"trace:{side.key}:A", zorder=2)
+        side_ax.plot(times, columns[side.far], color=side.colour, linewidth=1.6,
+                     label=f"{side.label} at B", gid=f"trace:{side.key}:B", zorder=3)
 
     window_labels: dict[str, _WindowLabel] = {}
     top = blended_transform_factory(ax.transData, ax.transAxes)
@@ -389,7 +437,7 @@ def draw_solve_waveform(
 
     side_ax.axhline(vdd / 2, color=style.reference or style.muted,
                     linestyle=":", linewidth=0.8, gid="threshold", zorder=1)
-    _mark_leads(side_ax, times, columns, result, probe, timing, style, vdd)
+    _mark_leads(side_ax, times, columns, sides, probe, timing, style, vdd)
     for level, roles in _thresholds(tech, result, vdd):
         ax.axhline(level, color=style.reference or style.muted, linestyle=":",
                    linewidth=0.8, gid="threshold", zorder=1,
@@ -402,11 +450,7 @@ def draw_solve_waveform(
     ax.set_ylabel("Victim (V)")
     side_ax.set_xlabel("Time (ns)")
     side_ax.set_ylabel("Side routes (V)")
-    handles, labels = ax.get_legend_handles_labels()
-    side_handles, side_labels = side_ax.get_legend_handles_labels()
-    handles, labels = handles + side_handles, labels + side_labels
-    figure.legend(handles, labels, loc="outside lower center", ncols=2,
-                  frameon=False, fontsize="small", labelcolor=style.ink)
+    fit_legend(figure, style)
     if notes:
         ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
                 va="bottom", color=style.muted, fontsize="small")
