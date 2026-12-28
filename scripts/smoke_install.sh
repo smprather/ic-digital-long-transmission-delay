@@ -141,7 +141,6 @@ head -1 check.txt
 ./venv/bin/longhaul solve --config "$config" --set length_um=50 --json > solve.json
 cat > smoke.optimize.toml <<'TOML'
 [optimize]
-budget_sims = 12
 jobs = 1
 
 [objective]
