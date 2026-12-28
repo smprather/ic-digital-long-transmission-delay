@@ -388,7 +388,7 @@ gds = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/sg13cmo
 # "ideal-cell" shorts extracted cell wiring and merges transistors and caps.
 # "lump" retains compact resistive paths. "none" uses the full extraction.
 [spice.lpe.reduce]
-algorithm = "ideal-cell"
+algorithm = "lump"
 tau = 1e-14
 max_fill = 6
 r_threshold = 0.0
@@ -408,3 +408,11 @@ sigma_max = 6.0
 [gui]
 # Desktop color theme: "longhaul" (default) or "racing".
 theme = "racing"
+
+# Optimize results table column ids, first to last.
+# Ids left out keep their default order.
+optimize_column_order = ["family", "drive", "layer", "width_factor", "spacing_factor", "shielded", "n_stages", "delay_late_s", "ir_drop_pct", "energy_cycle_j", "area_um2", "um_per_bit", "objective", "window_s", "delay_base_s", "delay_per_um_s", "sigma_early_s", "sigma_late_s", "max_tran_ns", "vth"]
+
+# Optimize results table column ids hidden from view
+# (Rank is always shown).
+optimize_hidden_columns = []

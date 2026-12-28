@@ -170,7 +170,7 @@ def test_reference_config_addendum_values():
     assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (
         "auto", "inv", 2, 3)
     assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
-    assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("ideal-cell", 1e-14, 6)
+    assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("lump", 1e-14, 6)
     assert cfg.reduce_r_threshold == 0.0 and cfg.reduce_short_body_to_rail is True
     # Relative to the config file, so it lands on the shipping binary.
     assert cfg.reduce_binary.name == "spice-subckt-rc-reduce"
