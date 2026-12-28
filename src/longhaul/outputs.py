@@ -385,9 +385,9 @@ def _rc_components_detail(result: SolveResult, *, effective: bool,
     if effective:
         scaled = []
         if f.below_scale != 1:
-            scaled.append(f"under x {f.below_scale:g}")
+            scaled.append(f"below x {f.below_scale:g}")
         if f.above_scale != 1:
-            scaled.append(f"over x {f.above_scale:g}")
+            scaled.append(f"above x {f.above_scale:g}")
         if scaled:
             line = (", ".join(scaled) +
                     "; substrate and coupling as extracted")
@@ -556,7 +556,7 @@ REGISTRY: tuple[Output, ...] = (
            _rc_component("above"), plottable=False),
     Output("c_sub_stage_f", "  Substrate, between the stripes below", "F", "rc",
            _rc_component("sub"), plottable=False),
-    Output("c_ground_stage_f", "  Over + under", "F", "rc",
+    Output("c_ground_stage_f", "  Above + below", "F", "rc",
            _rc_component("ground"), plottable=False),
     Output("load_stage_f", "Load / stage", "F", "rc", _load_stage,
            detail=_load_detail),
@@ -632,12 +632,12 @@ def label(output: Output, result: "SolveResult") -> str:  # noqa: UP037
     if route is not None:
         if output.name == "c_below_stage_f":
             if route.below_layer == "FOX":
-                return "  Under: FOX"
-            return f"  Under: {route.below_layer} at {route.below_density * 100:g}%"
+                return "  Below: FOX"
+            return f"  Below: {route.below_layer} at {route.below_density * 100:g}%"
         if output.name == "c_above_stage_f":
             if route.above_layer == "none":
-                return "  Over"
-            return f"  Over: {route.above_layer} at {route.above_density * 100:g}%"
+                return "  Above"
+            return f"  Above: {route.above_layer} at {route.above_density * 100:g}%"
     return output.label
 
 

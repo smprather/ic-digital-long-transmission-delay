@@ -869,7 +869,7 @@ def scale_refusal(rc: RCPerUm, route: RouteInputs, backend_name: str) -> str | N
     split = (rc.c_below_f_per_um, rc.c_above_f_per_um, rc.c_sub_f_per_um)
     if (all(value is None for value in split)
             and (route.below_scale != 1.0 or route.above_scale != 1.0)):
-        return (f"wire RC: {backend_name}: reports no under/over/substrate split, "
+        return (f"wire RC: {backend_name}: reports no below/above/substrate split, "
                 f"so below_scale and above_scale must be 1")
     return None
 

@@ -584,7 +584,7 @@ spacing (about 5% on the demo's Metal4 at 1× spacing, 13% at 2×), so the
 scales matter most on widely spaced routes. A route's `below_scale` reads 1.0 whenever its
 layer below is `FOX`, and its `above_scale` reads 1.0 whenever there is
 no layer above, whatever was asked for. A scale other than 1 needs the
-backend's under/over/substrate split above. A config that still has
+backend's below/above/substrate split above. A config that still has
 `[wire.cap_multiplier]` is refused with
 `wire.cap_multiplier was removed in 0.10.0: same-layer coupling is never scaled (the side routes are real neighbor routes); [wire.below_scale] and [wire.above_scale] scale the caps to the layers below and above. Delete [wire.cap_multiplier].`
 
@@ -1733,7 +1733,7 @@ is drawn in two stacked parts, **Overview** on top and **Zoom** below it:
   the netlist's `Rvp`/`Rvg`); at zero, straight taps run directly to the rail
   and ground. A footnote at the top right of
   the zoom box splits the stage's `Cg` to ground into its plane parts (for
-  example `Cg = under Metal3 …`, `+ over TopMetal1 …`, `+ substrate …`,
+  example `Cg = Metal3 below …`, `+ TopMetal1 above …`, `+ substrate …`,
   `(per stage, to ground)`; with no split available it reads
   `Cg = … / stage to ground`). Between the rows, dotted leads join solid
   capacitor plates labelled `Cc …`: these coupling capacitors have **no
@@ -2886,14 +2886,14 @@ front.
 The **RC** group says what the route's wire presents, in two forms:
 
 - **Raw C:** the wire capacitance as extracted at the route's geometry and
-  densities: coupling + under + over + substrate, with no plane scale
+  densities: coupling + below + above + substrate, with no plane scale
   applied.
-- **Effective C:** what the simulation uses. Only under and over are
-  scaled — under by `below_scale` and over by `above_scale`; substrate and
+- **Effective C:** what the simulation uses. Only the planes are
+  scaled — below by `below_scale` and above by `above_scale`; substrate and
   coupling stay as extracted. The coupling is lateral between the victim
   and the explicit neighbor wires, also unscaled. The
   effective detail closes with the scales in force —
-  `under x 1.2, over x 1.1; substrate and coupling as extracted`, naming
+  `below x 1.2, above x 1.1; substrate and coupling as extracted`, naming
   only the scales that are not 1, or `as extracted` when both are 1; whenever
   a probe is active it also appends `; the cycle deck simulates the neighbors`.
 
@@ -2902,13 +2902,13 @@ stage (`Raw C / stage`, `Effective C / stage`), where a stage is the route over
 the solved N. The effective per-stage value is broken into its parts:
 
 - `Coupling, both sides`: to the two same-layer neighbors;
-- `Under: <layer> at <density>%`: to the stripes of the layer below; with FOX
-  below it reads `Under: FOX` and includes everything that reaches the substrate;
-- `Over: <layer> at <density>%`: to the stripes of the layer above; hidden when
+- `Below: <layer> at <density>%`: to the stripes of the layer below; with FOX
+  below it reads `Below: FOX` and includes everything that reaches the substrate;
+- `Above: <layer> at <density>%`: to the stripes of the layer above; hidden when
   there is no layer above and the backend reports nothing there;
 - `Substrate, between the stripes below`: what reaches the substrate between the
   stripes of a metal layer below;
-- `Over + under`: shown instead of the three above when the wire-RC backend
+- `Above + below`: shown instead of the three above when the wire-RC backend
   reports ground cap without splitting it.
 
 `Load / stage` adds the next cell's input pin to the effective wire C per stage.

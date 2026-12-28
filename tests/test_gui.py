@@ -2762,7 +2762,7 @@ def test_panel_shows_rc_group_with_tooltip(qtbot, gui_tech, result):
             and table.item(row, 0).text() == "Effective C / stage"]
     assert rows, "no Effective C / stage row"
     tooltip = table.item(rows[0], 1).toolTip()
-    assert "  Under: Metal3 at 30%:" in tooltip
+    assert "  Below: Metal3 at 30%:" in tooltip
     assert tooltip.splitlines()[-1].endswith("the cycle deck simulates the neighbors")
 
 

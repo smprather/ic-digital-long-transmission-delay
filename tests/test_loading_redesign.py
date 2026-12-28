@@ -207,7 +207,7 @@ def test_a_scale_below_one_is_same_direction_switching(pdk):
 
 def test_scale_refusal_and_skipped_points(pdk, tmp_path):
     no_split = RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
-    message = ("wire RC: site: reports no under/over/substrate split, so "
+    message = ("wire RC: site: reports no below/above/substrate split, so "
                "below_scale and above_scale must be 1")
     scaled = make_route(pdk, below_scale=1.2)
     assert scale_refusal(no_split, scaled, "site") == message
@@ -487,7 +487,7 @@ def test_rc_detail_closing_line_names_scaled_planes(pdk):
     both = detail(_facts_result(pdk, below_scale=1.2, above_scale=1.1))
     assert both is not None
     assert both.splitlines()[-1] == (
-        "under x 1.2, over x 1.1; substrate and coupling as extracted; "
+        "below x 1.2, above x 1.1; substrate and coupling as extracted; "
         "the cycle deck simulates the neighbors")
     plain = detail(_facts_result(pdk))
     assert plain is not None and plain.splitlines()[-1] == (

@@ -946,3 +946,12 @@ def test_zoom_connectors_do_not_strike_through_lane_labels(qapp):
                 r, g, b = pixels[round(y), x]
                 assert not (g > 90 and g > b + 5), (x, round(y), (r, g, b))
     assert crossings  # the geometry still puts a connector across a label
+
+
+def test_the_cg_footnote_names_the_plane_on_each_side(pdk):
+    from test_outputs import _rc_result
+
+    data = RouteDiagramData.from_result(pdk, _rc_result())
+    assert data is not None
+    names = [name for name, _value in data.cg_split]
+    assert names == ["Metal3 below", "TopMetal1 above", "substrate"]

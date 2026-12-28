@@ -475,9 +475,9 @@ def test_rc_components_sum_to_the_stage_total():
 def test_rc_labels_name_layers_and_densities():
     r = _rc_result()
     assert outputs.label(outputs.by_name("c_below_stage_f"), r) == \
-        "  Under: Metal3 at 30%"
+        "  Below: Metal3 at 30%"
     assert outputs.label(outputs.by_name("c_above_stage_f"), r) == \
-        "  Over: TopMetal1 at 30%"
+        "  Above: TopMetal1 at 30%"
     assert outputs.label(outputs.by_name("c_couple_stage_f"), r) == \
         "  Coupling, both sides"
     assert outputs.label(outputs.by_name("c_sub_stage_f"), r) == \
@@ -492,7 +492,7 @@ def test_rc_fox_below_folds_substrate_into_under():
                 facts=replace(r.facts, below_scale=1.0))
     v = outputs.values(r)
     assert v["c_below_stage_f"] == exact((0.03e-15 + 0.004e-15) * 1000.0)
-    assert outputs.label(outputs.by_name("c_below_stage_f"), r) == "  Under: FOX"
+    assert outputs.label(outputs.by_name("c_below_stage_f"), r) == "  Below: FOX"
     assert v["c_sub_stage_f"] is None
     assert not outputs.shown(outputs.by_name("c_sub_stage_f"), r)
     assert sum(v[name] for name in ("c_couple_stage_f", "c_below_stage_f",
@@ -513,7 +513,7 @@ def test_rc_without_a_split_shows_over_plus_under():
     assert v["c_ground_stage_f"] == exact(0.044e-15 * 1000.0)
     ground = outputs.by_name("c_ground_stage_f")
     assert outputs.shown(ground, r)
-    assert outputs.label(ground, r) == "  Over + under"
+    assert outputs.label(ground, r) == "  Above + below"
     assert v["c_couple_stage_f"] + v["c_ground_stage_f"] == pytest.approx(
         v["c_stage_f"], rel=1e-9, abs=0.0)
 
@@ -530,14 +530,14 @@ def test_rc_active_effective_coupling_is_unscaled():
     detail = detail_fn(r)
     assert detail is not None
     assert detail.splitlines()[-1] == (
-        "under x 1.1, over x 1.1; substrate and coupling as extracted; "
+        "below x 1.1, above x 1.1; substrate and coupling as extracted; "
         "the cycle deck simulates the neighbors")
     lumped_fn = outputs.by_name("c_total_f").detail
     assert lumped_fn is not None
     lumped = lumped_fn(_rc_result())
     assert lumped is not None
     assert lumped.splitlines()[-1] == (
-        "under x 1.1, over x 1.1; substrate and coupling as extracted; "
+        "below x 1.1, above x 1.1; substrate and coupling as extracted; "
         "the cycle deck simulates the neighbors")
 
 
@@ -666,7 +666,7 @@ def test_rc_no_layer_above_keeps_a_reported_over_cap_in_the_total():
     # The backend reported 0.01 fF/um over: it stays in the totals and its row shows.
     assert v["c_raw_total_f"] == pytest.approx(0.544e-15 * 4000.0)
     assert v["c_above_stage_f"] == pytest.approx(0.01e-15 * 1000.0)
-    assert outputs.label(outputs.by_name("c_above_stage_f"), r) == "  Over"
+    assert outputs.label(outputs.by_name("c_above_stage_f"), r) == "  Above"
     zero = replace(r, facts=replace(
         r.facts, c_above_raw_f_per_um=0.0, c_ground_raw_f_per_um=0.034e-15))
     assert outputs.values(zero)["c_above_stage_f"] is None

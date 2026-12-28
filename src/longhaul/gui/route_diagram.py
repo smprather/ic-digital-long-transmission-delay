@@ -255,11 +255,11 @@ def _extract_rc(result) -> tuple[
     if split_raw is not None:
         route = result.route
         if route.below_layer == "FOX":
-            cg_split.append(("FOX", values["below"] + values["sub"]))
+            cg_split.append(("FOX below", values["below"] + values["sub"]))
         else:
-            cg_split.append((f"under {route.below_layer}", values["below"]))
+            cg_split.append((f"{route.below_layer} below", values["below"]))
         if route.above_layer != "none" or values["above"] != 0:
-            cg_split.append((f"over {route.above_layer}", values["above"]))
+            cg_split.append((f"{route.above_layer} above", values["above"]))
         if route.below_layer != "FOX":
             cg_split.append(("substrate", values["sub"]))
     return r_stage, via_r, cg_stage, tuple(cg_split), cc_side_stage, cc_side_route

@@ -893,8 +893,8 @@ def test_cli_summary_lists_rc(result, capsys):
     assert "\nRC:\n" in out
     for label in ("Raw C, route:", "Effective C, route:",
                   "Raw C / stage:", "Effective C / stage:",
-                  "  Coupling, both sides:", "  Under: Metal3 at 30%:",
-                  "  Over: TopMetal1 at 30%:", "  Substrate, between the stripes below:",
+                  "  Coupling, both sides:", "  Below: Metal3 at 30%:",
+                  "  Above: TopMetal1 at 30%:", "  Substrate, between the stripes below:",
                   "Load / stage:", "Wire R / stage:", "Via R / stage:"):
         assert label in out, label
     assert "Total wire R" not in out
