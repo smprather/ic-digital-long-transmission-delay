@@ -2605,6 +2605,202 @@ def test_resizing_the_waveform_refits_its_legend(qtbot, gui_tech, tmp_path, resu
         assert _legend_shape(figure) == (columns, True)
 
 
+def _hover_window(qtbot, gui_tech, tmp_path, result):
+    """A window with every trace drawn at a real size, ready to be hovered."""
+    w = window(qtbot, gui_tech)
+    w._draw_waveform(_active_result(result, tmp_path, outer=True, skew=0.05), gui_tech)
+    _resize_waveform(w, 1000, 600)
+    return w
+
+
+def _resize_waveform(w, width_px, height_px):
+    from matplotlib.backend_bases import ResizeEvent
+
+    figure, canvas = w.wave_figure, w.wave_canvas
+    figure.set_size_inches(width_px / figure.dpi, height_px / figure.dpi)
+    canvas.callbacks.process("resize_event", ResizeEvent("resize_event", canvas))
+    figure.set_layout_engine("constrained")
+    canvas.draw()
+
+
+def _move_to(w, x, y):
+    from matplotlib.backend_bases import MouseEvent
+
+    canvas = w.wave_canvas
+    canvas.callbacks.process("motion_notify_event",
+                             MouseEvent("motion_notify_event", canvas, x, y))
+
+
+def _wave_lines(w):
+    return {line.get_gid(): line for ax in w.wave_figure.axes
+            for line in ax.get_lines()}
+
+
+def _pixel_on(line, t_ns):
+    """The screen point of `line`'s sample nearest `t_ns`."""
+    i = min(range(len(line.get_xdata())), key=lambda k: abs(line.get_xdata()[k] - t_ns))
+    return line.get_transform().transform(line.get_xydata()[i])
+
+
+def _legend_entry(w, label):
+    """The screen point at the middle of a legend entry's text, and the text."""
+    text = next(t for t in w.wave_figure.legends[0].get_texts()
+                if t.get_text().startswith(label))
+    box = text.get_window_extent()
+    return (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2, text
+
+
+def _wave_looks(w):
+    legend = w.wave_figure.legends[0]
+    return ([(line.get_linewidth(), line.get_alpha(), line.get_zorder())
+             for ax in w.wave_figure.axes for line in ax.get_lines()],
+            [(h.get_linewidth(), h.get_alpha()) for h in legend.legend_handles],
+            [(t.get_alpha(), t.get_bbox_patch() is None) for t in legend.get_texts()])
+
+
+def test_hovering_a_trace_lights_it_and_its_legend_entry(qtbot, gui_tech, tmp_path,
+                                                        result):
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    lines, before = _wave_lines(w), _wave_looks(w)
+    end = lines["trace:victim:B"]
+    width = end.get_linewidth()
+
+    _move_to(w, *_pixel_on(end, 20.85))
+
+    assert w.wave_hover.lit is end
+    assert end.get_linewidth() > width
+    assert end.get_zorder() > lines["trace:victim:A"].get_zorder()
+    assert lines["trace:victim:A"].get_alpha() < 0.5
+    assert lines["trace:left:B"].get_alpha() < 0.5  # the other panel fades too
+    assert _legend_entry(w, "victim end of line")[2].get_bbox_patch() is not None
+    assert _legend_entry(w, "victim at A")[2].get_alpha() < 1.0
+
+    _move_to(w, 1, 1)  # the figure's corner: nothing is there
+    assert w.wave_hover.lit is None
+    assert _wave_looks(w) == before
+
+
+def test_hovering_a_legend_entry_lights_its_trace(qtbot, gui_tech, tmp_path, result):
+    """Both neighbors are driven alike at A, so the right one hides the left: the
+    legend is the way to it, and it comes to the front."""
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    lines = _wave_lines(w)
+    x, y, text = _legend_entry(w, "left neighbor at A")
+
+    _move_to(w, x, y)
+
+    left = lines["trace:left:A"]
+    assert w.wave_hover.lit is left
+    assert left.get_zorder() > lines["trace:right:A"].get_zorder()
+    assert lines["trace:right:A"].get_alpha() < 0.5
+    assert text.get_bbox_patch() is not None
+
+
+def test_leaving_the_waveform_restores_it(qtbot, gui_tech, tmp_path, result):
+    from matplotlib.backend_bases import LocationEvent
+
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    before = _wave_looks(w)
+    _move_to(w, *_legend_entry(w, "victim at A")[:2])
+    canvas = w.wave_canvas
+
+    canvas.callbacks.process("figure_leave_event",
+                             LocationEvent("figure_leave_event", canvas, 0, 0))
+
+    assert w.wave_hover.lit is None and _wave_looks(w) == before
+
+
+def test_a_threshold_entry_stands_out_without_fading_the_traces(qtbot, gui_tech,
+                                                               tmp_path, result):
+    """The traces are what a threshold is read against, so they stay as they are."""
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    traces = [line for gid, line in _wave_lines(w).items()
+              if str(gid).startswith("trace:")]
+    looks = [(line.get_linewidth(), line.get_alpha()) for line in traces]
+    x, y, text = _legend_entry(w, "50% of VDD")
+
+    _move_to(w, x, y)
+
+    lit = w.wave_hover.lit
+    assert lit is not None and lit.get_label() == text.get_text()
+    assert lit.get_linewidth() > 0.8
+    assert [(line.get_linewidth(), line.get_alpha()) for line in traces] == looks
+
+
+def test_a_trace_wins_over_the_threshold_it_crosses(qtbot, gui_tech, tmp_path, result):
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    end = _wave_lines(w)["trace:victim:B"]
+
+    _move_to(w, *end.get_transform().transform((20.9, result.facts.vdd / 2)))
+
+    assert w.wave_hover.lit is end
+
+
+def test_a_redraw_or_resize_drops_the_highlight(qtbot, gui_tech, tmp_path, result):
+    """A refitted legend copies the lines' current look, so it must be rebuilt
+    from unlit ones."""
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    _move_to(w, *_legend_entry(w, "victim at A")[:2])
+
+    _resize_waveform(w, 620, 600)
+
+    assert w.wave_hover.lit is None
+    assert {h.get_alpha() for h in w.wave_figure.legends[0].legend_handles} == {None}
+    _move_to(w, *_legend_entry(w, "victim at A")[:2])
+    w._blank_results("nothing to draw")
+    assert w.wave_hover.lit is None
+    _move_to(w, 100, 100)  # a blank pane has nothing to light
+    assert w.wave_hover.lit is None
+
+
+def _pixels(w):
+    import numpy as np
+
+    return np.asarray(w.wave_canvas.buffer_rgba()).astype(int).copy()
+
+
+def test_hovering_repaints_without_a_full_redraw(qtbot, gui_tech, tmp_path, result):
+    """A full redraw renders every label again and lags the pointer, so a hover
+    repaints only what can change, over a saved copy of the rest."""
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    for _ in range(2):
+        w.wave_canvas.draw()  # constrained layout takes a few draws to settle
+    plain, draws = _pixels(w), []
+    w.wave_canvas.mpl_connect("draw_event", draws.append)
+
+    _move_to(w, *_legend_entry(w, "left neighbor at A")[:2])
+    lit = _pixels(w)
+
+    import numpy as np
+
+    assert draws == []
+    assert (lit != plain).any()
+    w.wave_canvas.draw()
+    assert np.array_equal(lit, _pixels(w))  # and it is what a redraw would show
+    _move_to(w, 1, 1)
+    assert np.array_equal(_pixels(w), plain)
+
+
+def test_the_repainted_waveform_looks_like_an_ordinary_one(qtbot, gui_tech, tmp_path,
+                                                          result):
+    """Nothing goes missing or doubles when the moving parts are painted apart
+    from the backdrop: it matches matplotlib's own rendering of the same figure."""
+    w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    ours = _pixels(w)
+    figure = w.wave_figure
+    for ax in figure.axes:
+        for artist in [*ax.lines, *ax.texts, *ax.artists]:
+            artist.set_animated(False)
+    figure.legends[0].set_animated(False)
+
+    w.wave_canvas.draw()
+
+    import numpy as np
+
+    changed = (np.abs(ours - _pixels(w)).max(axis=2) > 32).mean()
+    assert changed < 0.002  # only where a line now crosses a panel's frame
+
+
 def test_active_delay_brackets_start_in_their_windows(qtbot, gui_tech, tmp_path, result):
     active = _active_result(result, tmp_path)
     w = window(qtbot, gui_tech)

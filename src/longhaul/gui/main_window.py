@@ -88,6 +88,7 @@ from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.solve_report import default_report_filename, export_solve_report
 from longhaul.gui.solve_waveform import draw_solve_waveform, fit_legend
+from longhaul.gui.wave_hover import WaveHover
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import THEMES, current_theme, install_theme
 from longhaul.gui.widgets import (
@@ -646,10 +647,11 @@ class MainWindow(QMainWindow):
         self._wave_state: tuple[str, object] = ("blank", "no result yet")
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.wave_canvas.installEventFilter(self)
+        self.wave_hover = WaveHover(self.wave_figure)
+        self.wave_hover.connect(self.wave_canvas)
         # A legend's columns are fixed when it is made; matplotlib redraws after.
-        self.wave_canvas.mpl_connect(
-            "resize_event",
-            lambda _event: fit_legend(self.wave_figure, current_theme().plot))
+        self.wave_canvas.mpl_connect("resize_event",
+                                     lambda _event: self._refit_wave_legend())
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
         self.copy_text_button = QPushButton("Copy text")
@@ -2305,6 +2307,12 @@ class MainWindow(QMainWindow):
         else:
             self._blank_results(str(payload))
 
+    def _refit_wave_legend(self) -> None:
+        # The new legend copies each line's look, so none may be lit.
+        self.wave_hover.clear(redraw=False)
+        fit_legend(self.wave_figure, current_theme().plot)
+        self.wave_hover.arm()
+
     def _apply_wave_layout(self) -> None:
         """Constrained layout + draw, only on a canvas laid out at a real size.
 
@@ -2331,6 +2339,7 @@ class MainWindow(QMainWindow):
         self.summary_metrics.set_rows([])
         self.summary_metrics.setVisible(False)
         style = current_theme().plot
+        self.wave_hover.clear(redraw=False)
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         ax.set_xticks([])
@@ -2568,8 +2577,10 @@ class MainWindow(QMainWindow):
         Every level and every crossing comes from the result's own data and from the
         deck's own definitions, so this plot and the schematic describe one design."""
         self._wave_state = ("result", (result, tech))
+        self.wave_hover.clear(redraw=False)
         self.wave_axes, self.side_axes, _has_data = draw_solve_waveform(
             self.wave_figure, result, tech, current_theme().plot)
+        self.wave_hover.arm()
         self._apply_wave_layout()
 
     def _copy_text(self) -> None:

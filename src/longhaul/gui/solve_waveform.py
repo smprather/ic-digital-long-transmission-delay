@@ -318,6 +318,14 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
         ax.set_title("\n".join(rows), loc="left", color=style.ink, fontsize="small")
 
 
+def legend_lines(figure) -> list:
+    """The lines the legend lists, in its order: traces first, then the levels."""
+    lines = [handle for ax in figure.axes
+             for handle in ax.get_legend_handles_labels()[0]]
+    lines.sort(key=lambda line: line.get_gid() == "threshold")
+    return lines
+
+
 def fit_legend(figure, style: PlotStyle) -> None:
     """(Re)make the waveform's legend in as many columns as the figure holds.
 
@@ -325,11 +333,9 @@ def fit_legend(figure, style: PlotStyle) -> None:
     when it is resized. Traces come first and the threshold levels last: with
     both sides drawn once, the three columns are victim, sides and thresholds.
     """
-    handles = [handle for ax in figure.axes
-               for handle in ax.get_legend_handles_labels()[0]]
+    handles = legend_lines(figure)
     if not handles:
         return
-    handles.sort(key=lambda handle: handle.get_gid() == "threshold")
     for old in list(figure.legends):
         old.remove()
     # Never fewer than two: a taller legend would leave the axes no height.
