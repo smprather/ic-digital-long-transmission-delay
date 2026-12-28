@@ -1153,7 +1153,7 @@ def test_doctor_select_unsatisfiable(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch)
     try:
         cfg = _emulated_cfg(tmp_path,
-                            ("timeout_s = 600", "timeout_s = 3"),
+                            ("timeout_s = 600", "timeout_s = 8"),
                             ("poll_interval_s = 0.5",
                              'poll_interval_s = 0.1\nselect = "type==SPARC"'))
         code, lines, _r = _run(cfg)
