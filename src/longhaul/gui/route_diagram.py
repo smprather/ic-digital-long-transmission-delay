@@ -18,8 +18,10 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass, field, replace
+from functools import partial
 from math import ceil
 from pathlib import Path
+from typing import cast
 
 from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
@@ -859,11 +861,16 @@ def build_schematic_scene(
 
         for col_idx, (col_kind, payload, x0, x1) in enumerate(col_bounds):
             if col_kind == "omission" and isinstance(payload, DiagramOmission):
+                om_meta: tuple[tuple[str, object], ...] = (
+                    ("lane", lane_name), ("first", payload.first), ("last", payload.last))
+                if lane_name == "victim" and lane_step < 26.0:
+                    # No room between packed lanes: join the stage numbers.
+                    om_meta = (*om_meta, ("label_y", ov_lanes_bottom - 1.0))
                 items.append(SceneItem(
                     kind="omission", x=x0, y=ly, x2=x1, y2=ly,
                     label=payload.label if lane_name == "victim" else "",
                     role=color_role,
-                    meta=(("lane", lane_name), ("first", payload.first), ("last", payload.last)),
+                    meta=om_meta,
                 ))
                 continue
 
@@ -1185,6 +1192,7 @@ def build_schematic_scene(
                if data.cc_side_stage_f is not None else "Cc")
 
     zoom_anchors: dict[str, float] = {}
+    zoom_far_caps: dict[str, float] = {}  # x of each lane's right-hand ground cap
 
     # Anchor Cc slightly right of center (0.62) while the compact resistor body
     # sits slightly left of center (0.38), so R sits directly over its zigzag
@@ -1262,6 +1270,7 @@ def build_schematic_scene(
         right_pad = 36.0 if via_down_ohm is not None else 8.0
         xb = min(end_x - right_pad, z_xb + z_dx)
         zoom_anchors[row_key] = xa + (xb - xa) * cc_frac
+        zoom_far_caps[row_key] = xb
 
         if mode == "static0" and stage == 1:
             items.append(SceneItem(
@@ -1398,13 +1407,19 @@ def build_schematic_scene(
 
     # Secondary (outer) coupling stubs in zoom when that neighbor has an outer aggressor.
     stub_h = max(14.0, min(20.0, z_row_gap * 0.24))
+    stub_meta: tuple[tuple[str, object], ...] = (("short_label", "Cc \u00b7 secondary"),)
+    if data.right_has_outer and "right" in zoom_far_caps:
+        # The stub under the right lane sits among that lane's ground caps.
+        room = zoom_far_caps["right"] - zoom_anchors["right"] - 16.0
+        stub_meta = (*stub_meta, ("label_room", room))
     if data.left_has_outer:
         lx = zoom_anchors["left"]
         items.append(SceneItem(
             kind="coupling_cap",
             x=lx, y=max(z_header_y + 18.0, z_y_left - stub_h), x2=lx, y2=z_y_left - 5.0,
             label=f"{cc_text} \u00b7 secondary", role="outer_coupling", stage=stage,
-            meta=(("between", ("outer_left", "left")), ("outer_stub", True), ("zoom", True)),
+            meta=(("between", ("outer_left", "left")), ("outer_stub", True), ("zoom", True),
+                  *stub_meta),
         ))
     if data.right_has_outer:
         rx = zoom_anchors["right"]
@@ -1413,7 +1428,8 @@ def build_schematic_scene(
             x=rx, y=z_y_right + 5.0,
             x2=rx, y2=min(zoom_y0 + zoom_h - 6.0, z_y_right + stub_h),
             label=f"{cc_text} \u00b7 secondary", role="outer_coupling", stage=stage,
-            meta=(("between", ("right", "outer_right")), ("outer_stub", True), ("zoom", True)),
+            meta=(("between", ("right", "outer_right")), ("outer_stub", True), ("zoom", True),
+                  *stub_meta),
         ))
 
     return SchematicScene(
@@ -1444,6 +1460,23 @@ def _make_font(base: QFont | None, scale: float, *, bold: bool = False,
     font.setBold(bold)
     font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
     return font
+
+
+def _fitting(metrics: QFontMetrics, texts: tuple[str, ...], width: float) -> str:
+    """The first of `texts` that fits `width`, else the last one elided."""
+    for text in texts:
+        if metrics.horizontalAdvance(text) <= width:
+            return text
+    return metrics.elidedText(texts[-1], Qt.TextElideMode.ElideMiddle, int(width))
+
+
+def _draw_text_over_lines(painter: QPainter, behind: QColor | None, rect: QRectF,
+                          flags: Qt.AlignmentFlag, text: str) -> None:
+    """`drawText`, first clearing what the text covers when `behind` is given."""
+    if behind is not None:
+        covered = painter.boundingRect(rect, flags, text)
+        painter.fillRect(covered.intersected(rect).adjusted(-3, 0, 3, 0), behind)
+    painter.drawText(rect, flags, text)
 
 
 def _draw_vdd_symbol(painter: QPainter, x: float, y: float,
@@ -1741,6 +1774,9 @@ def _draw_driver_zoom_circuit(
     decap_col = col if decap_count > 0 else colors.muted
     rect_top = mid_y - inst_h / 2.0
     rect_bot = mid_y + inst_h / 2.0
+    opacity = painter.opacity()
+    if decap_count == 0:
+        painter.setOpacity(opacity * 0.5)  # not fitted
     decap_pen = QPen(decap_col, lw)
     decap_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     painter.setPen(decap_pen)
@@ -1749,12 +1785,15 @@ def _draw_driver_zoom_circuit(
     db_by0, db_by1 = _draw_resistor_vertical(
         painter, decap_x, rect_bot, vg_y, decap_col, lw, n_wiggles=2)
     painter.setBrush(colors.panel)
+    if decap_count == 0:
+        painter.setPen(QPen(decap_col, lw, Qt.PenStyle.DashLine))
     painter.drawRect(QRectF(decap_x - decap_w / 2.0, rect_top, decap_w, inst_h))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     _draw_cap_vertical(
         painter, decap_x, rect_top, rect_bot, decap_col, max(1.2, lw * 0.85),
         plate_half=decap_w * 0.28, gap=max(3.0, inst_h * 0.16),
     )
+    painter.setOpacity(opacity)
     decap_ohms_label = str(meta.get("decap_ohms_label") or "")
     if decap_ohms_label:
         painter.setFont(f_tiny)
@@ -1906,10 +1945,15 @@ def draw_schematic(
             if item.label:
                 painter.setPen(col)
                 painter.setFont(f_annot if not is_stub else f_tiny)
+                text = item.label
+                if ("label_room" in meta
+                        and QFontMetrics(f_tiny).horizontalAdvance(text)
+                        > cast(float, meta["label_room"])):
+                    text = str(meta["short_label"])
                 painter.drawText(
                     QRectF(cx + plate_half + 5.0, cy - 9.0, 140.0, 18.0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    item.label,
+                    text,
                 )
 
     # 3. Wires, resistors, ground caps, shield wires, omissions, static0 ties
@@ -1968,7 +2012,8 @@ def draw_schematic(
                 painter.setFont(f_tiny)
                 painter.setPen(colors.muted)
                 painter.drawText(
-                    QRectF(item.x - 4.0, item.y + 5.0, (item.x2 - item.x) + 8.0, 14.0),
+                    QRectF(item.x - 4.0, cast(float, meta.get("label_y", item.y + 5.0)),
+                           (item.x2 - item.x) + 8.0, 14.0),
                     Qt.AlignmentFlag.AlignCenter,
                     item.label,
                 )
@@ -1986,7 +2031,10 @@ def draw_schematic(
                 lbl_h = fm_lbl.height() + 2.0 if item.label else 0.0
                 avail_w = max(24.0, abs(item.x2 - item.x) - 4.0)
                 sub_text = (
-                    fm_sub.elidedText(item.sublabel, Qt.TextElideMode.ElideMiddle, int(avail_w))
+                    _fitting(fm_sub, (item.sublabel,
+                                      item.sublabel.replace(" pillar", ""),
+                                      f"{meta.get('from_layer')}\u2192{meta.get('to_layer')}"),
+                             avail_w)
                     if item.sublabel else ""
                 )
                 sub_w = fm_sub.horizontalAdvance(sub_text) + 4.0 if sub_text else 0.0
@@ -2146,8 +2194,11 @@ def draw_schematic(
             if item.sublabel:
                 painter.setPen(colors.muted)
                 painter.setFont(f_tiny)
-                painter.drawText(QRectF(item.x - 32.0, item.y + h_dash + 1.0, 64.0, 13.0),
-                                 Qt.AlignmentFlag.AlignCenter, item.sublabel)
+                # A packed lane can end just short of B, under this text.
+                _draw_text_over_lines(
+                    painter, fill,
+                    QRectF(item.x - 32.0, item.y + h_dash + 1.0, 64.0, 13.0),
+                    Qt.AlignmentFlag.AlignCenter, item.sublabel)
 
         elif item.kind == "edge_glyph":
             _draw_edge_glyph(painter, item.x, item.y, item.width, item.height,
@@ -2161,12 +2212,16 @@ def draw_schematic(
             fm_sub = QFontMetrics(f_tiny)
             lh_main = fm_main.height() + 2.0
             lh_sub = fm_sub.height() + 2.0
+            # A zoom box's lane labels sit on the dashed lines to the driver
+            # zoom, which must pass behind the text.
+            behind = colors.panel if item.kind == "zoom_label" else None
+            text_over_lines = partial(_draw_text_over_lines, painter, behind)
             if item.sublabel and compact:
                 # Single-line compact label so 5 lanes never overlap in short widgets.
                 painter.setPen(col)
                 painter.setFont(f_main)
                 combined = f"{item.label} \u00b7 {item.sublabel}"
-                painter.drawText(
+                text_over_lines(
                     QRectF(item.x, item.y - lh_main / 2.0, item.width + 2.0, lh_main),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                     combined,
@@ -2174,14 +2229,14 @@ def draw_schematic(
             elif item.sublabel:
                 painter.setPen(col)
                 painter.setFont(f_main)
-                painter.drawText(
+                text_over_lines(
                     QRectF(item.x, item.y - lh_main + 1.0, item.width + 8.0, lh_main),
                     Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft,
                     item.label,
                 )
                 painter.setPen(colors.muted)
                 painter.setFont(f_tiny)
-                painter.drawText(
+                text_over_lines(
                     QRectF(item.x, item.y + 1.0, item.width + 22.0, lh_sub),
                     Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
                     item.sublabel,
@@ -2189,7 +2244,7 @@ def draw_schematic(
             else:
                 painter.setPen(col)
                 painter.setFont(f_main)
-                painter.drawText(
+                text_over_lines(
                     QRectF(item.x, item.y - lh_main / 2.0, item.width + 8.0, lh_main),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                     item.label,

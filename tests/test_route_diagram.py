@@ -884,3 +884,65 @@ def test_schematic_demo_matches_golden(qapp, pdk):
     # Tolerate only antialiasing-scale edges, never a layout change.
     assert differing <= 0.002, f"{differing:.4%} of pixels differ from golden"
     assert int(diff.max()) <= 32
+
+
+def _svg_text(data, width, height):
+    """The schematic's rendered text runs, joined (Qt splits some)."""
+    import re
+
+    from longhaul.gui.route_diagram import render_schematic_svg
+
+    svg, _scene = render_schematic_svg(data, width=width, height=height)
+    return svg, "".join(re.findall(r"<text[^>]*>(.*?)</text>", svg, re.DOTALL))
+
+
+def test_the_omission_label_sits_below_every_lane():
+    scene = scene_for(make_data(17, mode="opposite"), width=940, height=360)
+    label = next(i for i in items(scene, "omission") if i.label)
+    lowest = max(i.y for i in items(scene, "omission"))
+    assert label.meta_dict()["label_y"] > lowest
+
+
+def test_via_labels_shorten_before_they_are_elided(qapp):
+    _svg, text = _svg_text(make_data(3, mode="opposite"), 940, 360)
+    assert "Metal1\u2192Metal4" in text and "Metal4\u2192Metal1" in text
+    assert "\u2026\u2192" not in text
+
+
+def test_the_secondary_coupling_label_shortens_where_it_would_hit_a_cap(qapp):
+    data = make_data(3, mode="opposite")
+    _svg, narrow = _svg_text(data, 940, 360)
+    assert "Cc \u00b7 secondary" in narrow
+    assert "Cc 20.0 fF \u00b7 secondary" not in narrow
+    _svg, wide = _svg_text(data, 1900, 500)
+    assert "Cc 20.0 fF \u00b7 secondary" in wide
+
+
+def test_a_decap_that_is_not_fitted_is_drawn_dashed(qapp):
+    fitted = dataclasses.replace(make_data(3), decap_cell="sg13cmos5l_decap_4",
+                                 decap_count=4)
+    absent = dataclasses.replace(fitted, decap_count=0)
+    dashed = [_svg_text(data, 940, 360)[0].count("stroke-dasharray")
+              for data in (fitted, absent)]
+    assert dashed[1] > dashed[0]
+
+
+def test_zoom_connectors_do_not_strike_through_lane_labels(qapp):
+    """The dashed lines to the driver zoom cross the neighbor labels: they pass
+    behind the text."""
+    image, scene = render_schematic_image(make_data(3, mode="opposite"),
+                                          width=940, height=360, scale=1.0)
+    pixels = _rgb_array(image).astype(int)
+    crossings = 0
+    for label in items(scene, "zoom_label"):
+        if label.meta_dict()["lane"] == "victim":
+            continue
+        for line in items(scene, "driver_zoom_connector"):
+            for x in range(int(label.x) + 2, int(label.x) + 60):
+                y = line.y + (line.y2 - line.y) * (x - line.x) / (line.x2 - line.x)
+                if abs(y - label.y) > 5:
+                    continue
+                crossings += 1
+                r, g, b = pixels[round(y), x]
+                assert not (g > 90 and g > b + 5), (x, round(y), (r, g, b))
+    assert crossings  # the geometry still puts a connector across a label
