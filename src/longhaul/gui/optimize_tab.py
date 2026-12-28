@@ -190,7 +190,14 @@ MEASUREMENT_COLUMNS = ("Rank", "Stages", "Late variation delay (ps)",
 _PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor",
                        "spacing_factor", "shielded")
 _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
-STOP_LABELS = {"time_limit": "time limit reached", "cancelled": "stopped"}
+# How the status line says why a run ended; the saved tokens stay as they are.
+STOP_LABELS = {
+    "exhausted": "done: nothing left to try",
+    "infeasible": "done: no design meets the limit",
+    "no_feasible": "no feasible design found",
+    "time_limit": "time limit reached",
+    "cancelled": "stopped",
+}
 TICK_MS = 1000  # rate repaint interval while a run is in progress
 WEIGHT_NOTICE_S = 10.0  # how long "weights changed at point N" stays on the status line
 WEIGHT_LABELS = (("delay", "Late variation delay"),
@@ -2903,7 +2910,8 @@ class OptimizeTab(QWidget):
     def _finished_summary_text(self, result: OptimizeResult, elapsed: float) -> str:
         points, cached, fresh = point_counts(result.rows)
         slot_pct = result.slot_use_pct
-        slot_part = None if slot_pct is None else f"slots {slot_pct:.0f}% busy"
+        slot_part = (None if slot_pct is None
+                     else f"{slot_pct:.0f}% of simulation slots busy")
         if result.stopped == "cancelled":
             return self._cancelled_summary(points, fresh, elapsed, slot_part)
         stopped_label = STOP_LABELS.get(result.stopped, result.stopped)
@@ -2912,7 +2920,6 @@ class OptimizeTab(QWidget):
                  f"{gui_format.count_noun(points, 'point')} solved{cached_part}"]
         if fresh > 0:
             parts.append(f"{elapsed / fresh:.1f} s/point")
-        parts.append(gui_format.count_noun(result.waves, "wave"))
         if slot_part is not None:
             parts.append(slot_part)
         for change in self._weight_changes:

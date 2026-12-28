@@ -2543,11 +2543,11 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   `37 points · 22/24 simulations`. A 1 s tick recomputes the recent rate over
   the last 10 freshly simulated points (cached and skipped points are instant
   and excluded), so a stall raises the reported seconds per point. The finished
-  summary reads `exhausted · 52 points solved (12 cached) · 21.0 s/point ·
-  3 waves · slots 91% busy` (`s/point` is run wall seconds divided by fresh
-  points, omitted when there are 0 fresh; `slots` is the integral of running
-  simulations over the integral of simulation slots, omitted when there is no
-  timing data); stopped reads `stopped: 52 points kept · 21.0 s/point`;
+  summary reads `done: nothing left to try · 52 points solved (12 cached) ·
+  21.0 s/point · 91% of simulation slots busy` (`s/point` is run wall seconds
+  divided by fresh points, omitted when there are 0 fresh; the slot share is
+  the integral of running simulations over the integral of simulation slots,
+  omitted when there is no timing data); stopped reads `stopped: 52 points kept · 21.0 s/point`;
   aborted keeps its reason suffix.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
   late variation delay, window and both whole-route sigmas alongside stages,
@@ -2569,9 +2569,11 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   `run_settings` or the technology revision.
 - **Solve selected** uses the row currently selected; **Solve best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
-  route and **Max transition** and re-solve it. The status line shows the stop
-  status (`exhausted`, `time_limit` as "time limit reached", `cancelled` as
-  "stopped", `aborted`, `no_feasible`, `infeasible`).
+  route and **Max transition** and re-solve it. The status line says why the
+  run ended: `exhausted` as "done: nothing left to try", `infeasible` as "done:
+  no design meets the limit", `time_limit` as "time limit reached",
+  `no_feasible` as "no feasible design found", `cancelled` as "stopped", and
+  `aborted`.
 - The scatter under the table (drag the divider between them to trade height)
   plots any two numeric columns, late variation delay against energy by default,
   each axis linear or **log**. **Color** takes any column (an ordered one,

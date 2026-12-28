@@ -2522,8 +2522,8 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
     finish.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.status_label.text() == (
-        "exhausted · 3 points solved (1 cached) · 20.0 s/point · 3 waves · "
-        "slots 64% busy")
+        "done: nothing left to try · 3 points solved (1 cached) · 20.0 s/point · "
+        "64% of simulation slots busy")
 
 
 def test_finished_summary_omits_rate_without_fresh_points(qtbot, pdk, tmp_path):
@@ -2547,7 +2547,7 @@ def test_finished_summary_omits_rate_without_fresh_points(qtbot, pdk, tmp_path):
     w.optimize_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
     assert w.optimize_tab.status_label.text() == (
-        "exhausted · 1 point solved (1 cached) · 1 wave")
+        "done: nothing left to try · 1 point solved (1 cached)")
 
 
 # -- Phase 3: cell reuse and the live sorting policy ----------------------------

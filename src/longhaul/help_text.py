@@ -341,8 +341,10 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
 Status vocabulary: solve returns met, cannot_meet, failed or cancelled
 (see the failed array / error_logs in JSON). A count that cannot settle
 in the half-period is skipped, not failed. Optimize stop statuses are
-exhausted, time_limit (label "time limit reached"), cancelled (shown as
-"stopped" in the GUI), aborted, no_feasible and infeasible. `um_per_bit`
+exhausted, time_limit (label "time limit reached"), cancelled, aborted,
+no_feasible and infeasible; the GUI shows exhausted as "done: nothing left
+to try", cancelled as "stopped" and infeasible as "done: no design meets
+the limit". `um_per_bit`
 ("Signal pitch", um/bit) is a flat solve JSON key, a Sweep output/CSV
 column, and an Optimize metric and table column. Exit codes are listed in each command's --help epilog.
 
