@@ -4,8 +4,8 @@ import importlib.util
 import os
 import shutil
 import subprocess
-import tarfile
 import sys
+import tarfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -358,7 +358,7 @@ def test_smoke_names_packaged_files_that_are_not_committed(tmp_path):
             archive.add(copy / "configs" / name, f"longhaul-1/configs/{name}")
     result = subprocess.run(
         ["bash", str(copy / "scripts/smoke_install.sh")], cwd=copy,
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, check=False,
         env={**os.environ, "LONGHAUL_SMOKE_SDIST_CHECK": str(sdist),
              "SMOKE_DIR": str(tmp_path / "smoke")})
 
