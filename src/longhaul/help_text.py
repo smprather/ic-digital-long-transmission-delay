@@ -60,23 +60,17 @@ abs and rel deltas (* marks a change over 1%). With --json, stdout is the
 comparison document (rows with delta_abs in SI and delta_rel_pct); the
 table goes to stderr. The extra comparison uses the same executor and
 the unreduced drive resistance. The exit code follows the accurate solve's status.
-Solves first run a coarse W-ary search at the backend's `very_low`
-accuracy and start the configured search at its high end. The width of
-both searches follows the solve's slots (`max(solve.probe_window, allocated
-slots)` for a single solve; shared across study points/candidates);
-`probe_window` is the minimum width. The configured search probes a small
-window around the coarse high end in one round, extends with the full slot
-width on a miss, and cancels still-running probes once a passing count and
-its failing predecessor decide the answer. The measured coarse worst
-transition per N, capped by the stage-1 input transition (the limit ramp, or
-solve.stimulus_ramp_ns on the no-limit pre-driver deck), also sizes the auto
-transient step (divided by solve.tran_step_divisor) and auto wire mesh
-(path.mesh and path.mesh_rc_fraction), using the nearest coarse N when
-needed. The cap keeps the step able to resolve the forced input edge and
-avoids transient aborts on slow decks. A backend
-without `very_low` runs the same W-ary search at configured accuracy with
-one INFO line naming why; decks without a coarse measurement use the
-estimate-step and 8-piece fallbacks.""",
+Finding the stage count: a solve first makes a quick pass at the simulator's
+`very_low` accuracy to see roughly how many stages the route needs, then
+simulates from there at your configured accuracy and reports the first count
+whose worst transition meets the limit. Simulations that do not depend on each
+other run at once, as many as the solve has slots for (at least
+`solve.probe_window`), and those whose answer is no longer needed are
+cancelled. The quick pass's measured transitions also set the automatic time
+step (solve.tran_step_divisor) and wire mesh (path.mesh,
+path.mesh_rc_fraction). A backend that cannot run `very_low` makes the quick
+pass at configured accuracy and says why in one INFO log line. README "The
+stage-count search" describes it in full.""",
     "calibrate": f"""\
 Calibrates solve.tran_step_divisor and path.mesh_rc_fraction for each
 routing layer against a fine reference (divisor 200, mesh_rc_fraction
