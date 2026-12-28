@@ -1,5 +1,6 @@
-"""Hover highlight for the Solve waveform: a line and its legend entry light
-together, whichever of the two the pointer is over.
+"""Hover highlight for the Solve waveform: a line and its legend entry are
+emboldened together, whichever of the two the pointer is over. Nothing else
+changes: restyling the rest flickers as the pointer moves.
 
 A full redraw renders every label again, which lags the pointer. So the parts a
 hover can change (and those drawn over them) are marked animated, which leaves
@@ -21,8 +22,6 @@ from longhaul.gui.solve_waveform import legend_lines
 PICK_PT = 5.0  # how near a line the pointer has to be, in points
 LIT_EXTRA_PT = 1.8  # how much wider a lit line is drawn
 LIT_ZORDER = 3.5  # over every trace, under the crossing and lead markers
-FADED_LINE = 0.2
-FADED_ENTRY = 0.4
 
 
 class WaveHover:
@@ -128,24 +127,16 @@ class WaveHover:
         canvas.blit(self.figure.bbox)
 
     def _emphasise(self, lit: Line2D) -> None:
-        """Widen `lit`, fade the lines of its own kind (traces stay as they are
-        behind a lit level: they are what it is read against) and every other
-        legend entry. Nothing here changes a size the layout depends on."""
-        for line in legend_lines(self.figure):
-            if line is lit:
-                self._set(line, "linewidth", line.get_linewidth() + LIT_EXTRA_PT)
-                self._set(line, "zorder", LIT_ZORDER)
-            elif _is_level(line) == _is_level(lit):
-                self._set(line, "alpha", FADED_LINE)
+        """Embolden `lit`, on top of the lines it overlaps, and its legend entry.
+        Nothing here changes a size the layout depends on."""
+        self._set(lit, "linewidth", lit.get_linewidth() + LIT_EXTRA_PT)
+        self._set(lit, "zorder", LIT_ZORDER)
         for line, sample, text in self._entries():
             if line is lit:
                 self._set(sample, "linewidth", sample.get_linewidth() + LIT_EXTRA_PT)
                 text.set_bbox({"boxstyle": "round,pad=0.25", "linewidth": 0,
                                "facecolor": lit.get_color(), "alpha": 0.3})
                 self._undo.append((text.set_bbox, None))
-            else:
-                self._set(sample, "alpha", FADED_ENTRY)
-                self._set(text, "alpha", FADED_ENTRY)
 
     def _set(self, artist, name: str, value) -> None:
         setter = getattr(artist, f"set_{name}")

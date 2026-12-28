@@ -1874,10 +1874,9 @@ The results area has two tabs:
   about a transition has finished switching before the victim does, so it
   no longer couples into the victim's edge. The leads are read from the
   stored waveform, which keeps at most 2000 samples per cycle file.
-  In the GUI, pointing at a trace or at its legend entry lights both: the
-  trace is drawn wider and on top, and the other traces fade. Where traces
-  lie on each other the legend reaches the hidden one. A threshold lights the
-  same way and leaves the traces as they are.
+  In the GUI, pointing at a trace or at its legend entry emboldens both: the
+  trace is drawn wider and on top of the others. Where traces lie on each
+  other the legend reaches the hidden one. Threshold lines do the same.
 
   ![The victim's rise and fall windows against time, with the delay markers and the neighbors below](docs/images/waveform.png)
 

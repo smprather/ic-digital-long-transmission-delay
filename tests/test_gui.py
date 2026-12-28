@@ -2658,6 +2658,12 @@ def _wave_looks(w):
             [(t.get_alpha(), t.get_bbox_patch() is None) for t in legend.get_texts()])
 
 
+def _restyled(before, w):
+    """How many (lines, legend samples, legend labels) no longer look as before."""
+    return tuple(sum(a != b for a, b in zip(was, now))
+                 for was, now in zip(before, _wave_looks(w)))
+
+
 def test_hovering_a_trace_lights_it_and_its_legend_entry(qtbot, gui_tech, tmp_path,
                                                         result):
     w = _hover_window(qtbot, gui_tech, tmp_path, result)
@@ -2670,10 +2676,9 @@ def test_hovering_a_trace_lights_it_and_its_legend_entry(qtbot, gui_tech, tmp_pa
     assert w.wave_hover.lit is end
     assert end.get_linewidth() > width
     assert end.get_zorder() > lines["trace:victim:A"].get_zorder()
-    assert lines["trace:victim:A"].get_alpha() < 0.5
-    assert lines["trace:left:B"].get_alpha() < 0.5  # the other panel fades too
     assert _legend_entry(w, "victim end of line")[2].get_bbox_patch() is not None
-    assert _legend_entry(w, "victim at A")[2].get_alpha() < 1.0
+    # Nothing else changes: dimming the rest flickers as the pointer moves.
+    assert _restyled(before, w) == (1, 1, 1)
 
     _move_to(w, 1, 1)  # the figure's corner: nothing is there
     assert w.wave_hover.lit is None
@@ -2684,7 +2689,7 @@ def test_hovering_a_legend_entry_lights_its_trace(qtbot, gui_tech, tmp_path, res
     """Both neighbors are driven alike at A, so the right one hides the left: the
     legend is the way to it, and it comes to the front."""
     w = _hover_window(qtbot, gui_tech, tmp_path, result)
-    lines = _wave_lines(w)
+    lines, before = _wave_lines(w), _wave_looks(w)
     x, y, text = _legend_entry(w, "left neighbor at A")
 
     _move_to(w, x, y)
@@ -2692,8 +2697,8 @@ def test_hovering_a_legend_entry_lights_its_trace(qtbot, gui_tech, tmp_path, res
     left = lines["trace:left:A"]
     assert w.wave_hover.lit is left
     assert left.get_zorder() > lines["trace:right:A"].get_zorder()
-    assert lines["trace:right:A"].get_alpha() < 0.5
     assert text.get_bbox_patch() is not None
+    assert _restyled(before, w) == (1, 1, 1)
 
 
 def test_leaving_the_waveform_restores_it(qtbot, gui_tech, tmp_path, result):
@@ -2710,13 +2715,9 @@ def test_leaving_the_waveform_restores_it(qtbot, gui_tech, tmp_path, result):
     assert w.wave_hover.lit is None and _wave_looks(w) == before
 
 
-def test_a_threshold_entry_stands_out_without_fading_the_traces(qtbot, gui_tech,
-                                                               tmp_path, result):
-    """The traces are what a threshold is read against, so they stay as they are."""
+def test_a_threshold_entry_lights_its_line(qtbot, gui_tech, tmp_path, result):
     w = _hover_window(qtbot, gui_tech, tmp_path, result)
-    traces = [line for gid, line in _wave_lines(w).items()
-              if str(gid).startswith("trace:")]
-    looks = [(line.get_linewidth(), line.get_alpha()) for line in traces]
+    before = _wave_looks(w)
     x, y, text = _legend_entry(w, "50% of VDD")
 
     _move_to(w, x, y)
@@ -2724,7 +2725,7 @@ def test_a_threshold_entry_stands_out_without_fading_the_traces(qtbot, gui_tech,
     lit = w.wave_hover.lit
     assert lit is not None and lit.get_label() == text.get_text()
     assert lit.get_linewidth() > 0.8
-    assert [(line.get_linewidth(), line.get_alpha()) for line in traces] == looks
+    assert _restyled(before, w) == (1, 1, 1)
 
 
 def test_a_trace_wins_over_the_threshold_it_crosses(qtbot, gui_tech, tmp_path, result):
@@ -2740,12 +2741,13 @@ def test_a_redraw_or_resize_drops_the_highlight(qtbot, gui_tech, tmp_path, resul
     """A refitted legend copies the lines' current look, so it must be rebuilt
     from unlit ones."""
     w = _hover_window(qtbot, gui_tech, tmp_path, result)
+    widths = [h.get_linewidth() for h in w.wave_figure.legends[0].legend_handles]
     _move_to(w, *_legend_entry(w, "victim at A")[:2])
 
     _resize_waveform(w, 620, 600)
 
     assert w.wave_hover.lit is None
-    assert {h.get_alpha() for h in w.wave_figure.legends[0].legend_handles} == {None}
+    assert [h.get_linewidth() for h in w.wave_figure.legends[0].legend_handles] == widths
     _move_to(w, *_legend_entry(w, "victim at A")[:2])
     w._blank_results("nothing to draw")
     assert w.wave_hover.lit is None
