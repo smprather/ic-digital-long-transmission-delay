@@ -172,6 +172,22 @@ def test_cancel_kills_running_process(tmp_path, monkeypatch):
     assert time.monotonic() - start < 5
 
 
+def test_a_cancelled_tool_is_logged_as_cancelled(tmp_path, caplog):
+    """The kill status is not a failure: the run log says why the tool stopped."""
+    import threading
+
+    token = CancelToken()
+    threading.Timer(0.3, token.cancel).start()
+    log = tmp_path / "tool.log"
+    with caplog.at_level(1, logger="longhaul"), pytest.raises(Cancelled):
+        ngspice.run_tool(["sleep", "30"], cancel=token, tool="ngspice", phase="tran",
+                         log=log)
+    said = [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("ngspice tran: ")]
+    assert said and said[-1].startswith("ngspice tran: cancelled after ")
+    assert "exit_code: -9 (cancelled)\n" in log.read_text()
+
+
 def test_cancel_skips_already_reaped_processes(monkeypatch):
     # A reused PID must not take an unrelated process group with it.
     killed = []

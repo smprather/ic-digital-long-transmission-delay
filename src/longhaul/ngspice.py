@@ -191,7 +191,8 @@ def _lower_priority(proc: subprocess.Popen) -> None:
 
 def _write_log(log: Path | None, stdout: str, stderr: str, *,
                argv: Sequence[str] | None = None, cwd: Path | None = None,
-               code: int | None = None, seconds: float | None = None) -> None:
+               code: int | None = None, seconds: float | None = None,
+               cancelled: bool = False) -> None:
     """Write one tool run's output to `log`, headed by what ran and how it ended
     when the caller supplies that metadata."""
     if log is None:
@@ -202,7 +203,7 @@ def _write_log(log: Path | None, stdout: str, stderr: str, *,
     if cwd is not None:
         header += f"cwd: {cwd}\n"
     if code is not None:
-        header += f"exit_code: {code}\n"
+        header += f"exit_code: {code}{' (cancelled)' if cancelled else ''}\n"
     if seconds is not None:
         header += f"elapsed_s: {seconds:.3f}\n"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -219,12 +220,20 @@ def _decode_output(value: object) -> str:
 
 def _log_tool_run(argv: Sequence[str], cwd: Path | None, log: Path | None,
                   tool: str, phase: str, code: int | None, seconds: float,
-                  stdout: str, stderr: str) -> None:
-    """Packrat one finished tool run (headered log) and say so at VERBOSE."""
-    _write_log(log, stdout, stderr, argv=argv, cwd=cwd, code=code, seconds=seconds)
+                  stdout: str, stderr: str, *,
+                  cancel: CancelToken | None = None) -> None:
+    """Packrat one finished tool run (headered log) and say so at VERBOSE.
+
+    A tool we killed because `cancel` was cancelled reads as cancelled, not as
+    the failure its kill status looks like."""
+    cancelled = (cancel is not None and cancel.cancelled
+                 and code is not None and code < 0)
+    _write_log(log, stdout, stderr, argv=argv, cwd=cwd, code=code, seconds=seconds,
+               cancelled=cancelled)
     logger("tool").verbose(
-        "%s %s: exit %s in %.3f s (stdout %d chars, stderr %d chars%s)",
-        tool or (str(argv[0]) if argv else "?"), phase, code, seconds,
+        "%s %s: %s %.3f s (stdout %d chars, stderr %d chars%s)",
+        tool or (str(argv[0]) if argv else "?"), phase,
+        "cancelled after" if cancelled else f"exit {code} in", seconds,
         len(stdout), len(stderr), f"; log {log}" if log is not None else "")
 
 
@@ -348,13 +357,14 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
             except (OSError, subprocess.TimeoutExpired):
                 pass
         _log_tool_run(argv, cwd, log, tool, phase, proc.returncode,
-                      time.monotonic() - start, stdout, stderr)
+                      time.monotonic() - start, stdout, stderr, cancel=cancel)
         raise
     finally:
         if cancel is not None:
             cancel.untrack(proc)
     elapsed = time.monotonic() - start
-    _log_tool_run(argv, cwd, log, tool, phase, proc.returncode, elapsed, stdout, stderr)
+    _log_tool_run(argv, cwd, log, tool, phase, proc.returncode, elapsed, stdout, stderr,
+                  cancel=cancel)
     if cancel is not None and cancel.cancelled:
         raise Cancelled("cancelled", [log] if log is not None else None)
     return ToolOutput(proc.returncode, stdout, stderr, elapsed)
