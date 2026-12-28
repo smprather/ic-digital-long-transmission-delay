@@ -2152,7 +2152,8 @@ def test_the_drive_knob_prototypes_a_padlock_toggle_and_locked_dropdown(win, qtb
     locked_image = drive.lock_toggle.icon().pixmap(32).toImage()
     drive.lock_toggle.click()
     assert drive.free()
-    assert not drive.locked.isEnabled() and drive.choices.isVisible()
+    assert drive.locked.isHidden() and drive.searching.isVisible()
+    assert drive.choices.isVisible()
     # Unlocking swaps the padlock image for the open one.
     assert drive.lock_toggle.icon().pixmap(32).toImage() != locked_image
     # The shackle's top must read against a dark button: light pixels up there.
@@ -2196,7 +2197,7 @@ def test_the_drive_knob_prototypes_a_padlock_toggle_and_locked_dropdown(win, qtb
     assert width.range_box.isVisible() and not width.lo.isEnabled()
     width.set_mode("Search")
     assert width.lo.isEnabled()
-    assert width.locked.isVisible() and not width.locked.isEnabled()
+    assert width.locked.isHidden() and width.searching.text() == "searching"
     assert tab.problem().free["width_factor"] is not None
 
 
@@ -3603,6 +3604,43 @@ def test_symbol_combo_categories_overflow_labels_and_state_round_trip(qtbot, pdk
     w.close()
 
 
+def test_a_locked_row_ticks_only_its_value_and_a_searched_row_says_so(win, qtbot):
+    tab = win.optimize_tab
+    with qtbot.waitExposed(win):
+        win.show()
+    win.main_tabs.setCurrentIndex(2)
+    tab.copy_from_main()
+    drive = tab.knobs["drive"]
+
+    def checked():
+        items = (drive.choices.item(i) for i in range(drive.choices.count()))
+        return [item.data(Qt.ItemDataRole.UserRole) for item in items
+                if item.checkState() == Qt.CheckState.Checked]
+
+    count = drive.choices.count()
+    assert checked() == [drive.locked.currentData()]
+    assert drive.locked.isVisible() and drive.searching.isHidden()
+    drive.lock_toggle.click()
+    assert drive.locked.isHidden() and drive.searching.isVisible()
+    assert drive.searching.text() == f"searching {count} of {count}"
+    assert len(checked()) == count
+
+    drive.choices.item(0).setCheckState(Qt.CheckState.Unchecked)
+    kept = checked()
+    assert drive.searching.text() == f"searching {count - 1} of {count}"
+    drive.lock_toggle.click()
+    drive.locked.setCurrentIndex(0)  # the value just unticked from the search
+    assert checked() == [drive.locked.itemData(0)]
+    drive.lock_toggle.click()
+    assert checked() == kept
+    assert tab.problem().free["drive"] == tuple(kept)
+
+    shielded = tab.knobs["shielded"]
+    shielded.lock_toggle.click()
+    assert shielded.locked.isHidden()
+    assert shielded.searching.text() == "searching true and false"
+
+
 def test_shielded_knob_controls_neighbor_panel_enablement(win, qtbot):
     from longhaul.optimize_spec import load_problem
 
@@ -3627,7 +3665,7 @@ def test_shielded_knob_controls_neighbor_panel_enablement(win, qtbot):
     assert not tab.side_routes.timing_combo.isEnabled()
     # Shielded free -> editable, because shielded=false points use the settings.
     row.lock_toggle.click()
-    assert row.free_box.isHidden() and row.locked.isVisible() and not row.locked.isEnabled()
+    assert row.free_box.isHidden() and row.locked.isHidden() and row.searching.isVisible()
     unlocked = tab.problem()
     assert "shielded" not in unlocked.locked
     assert unlocked.free["shielded"] == "all"

@@ -517,7 +517,9 @@ class KnobEdit(QWidget):
     A categorical knob (a name or a drive) searches the values ticked in a box of
     its `choices`: all of them the first time it is searched, and after that
     whatever was left ticked, through any number of Locked/Search toggles.
-    A Boolean knob searches both values whenever it is unlocked.
+    While locked the box ticks the locked value only. A Boolean knob searches
+    both values whenever it is unlocked. With a padlock, a searched row says
+    what it searches where the locked value was.
     """
 
     changed = pyqtSignal(str)
@@ -532,6 +534,8 @@ class KnobEdit(QWidget):
         self._sync = False
         self._searched = False  # a categorical knob ticks everything only once
         self._loaded: tuple | None = None  # a file's list, kept exactly while its ticks stand
+        # The search ticks, while the box shows the locked value instead.
+        self._search_ticks: list | None = None
         # A padlock toggle stands in for the Locked/Search dropdown (the combo
         # still holds the mode, hidden); an enumerated knob picks its locked
         # value from its choices instead of typing it. The locked editor is
@@ -547,6 +551,12 @@ class KnobEdit(QWidget):
         else:
             self.locked = QLineEdit()
         self.locked.setMinimumWidth(90)
+        # Takes the locked editor's place, in its shape, while searching.
+        self.searching = QLineEdit()
+        self.searching.setReadOnly(True)
+        self.searching.setEnabled(False)
+        self.searching.setMinimumWidth(90)
+        self.searching.hide()
         self.lock_toggle: QPushButton | None = None
         if padlock:
             self.lock_toggle = QPushButton()
@@ -629,6 +639,7 @@ class KnobEdit(QWidget):
         if self.lock_toggle is None:
             top.addWidget(self.mode)
         top.addWidget(self.locked, 1)
+        top.addWidget(self.searching, 1)
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -639,6 +650,8 @@ class KnobEdit(QWidget):
         self.mode.currentTextChanged.connect(self._on_mode)
         self.kind.currentTextChanged.connect(self._on_kind)
         self.choices.itemChanged.connect(self._on_tick)
+        if isinstance(self.locked, QComboBox):
+            self.locked.currentIndexChanged.connect(lambda _i: self._mirror_ticks())
         self._prefilled = False
         self._show_mode()
 
@@ -756,7 +769,9 @@ class KnobEdit(QWidget):
         return self.values.text()
 
     def ticked(self) -> list:
-        """A categorical knob's ticked values, in the choice box's order."""
+        """A categorical knob's searched values, in the choice box's order."""
+        if self._search_ticks is not None:
+            return list(self._search_ticks)
         return [self.choices.item(i).data(Qt.ItemDataRole.UserRole)
                 for i in range(self.choices.count())
                 if self.choices.item(i).checkState() == Qt.CheckState.Checked]
@@ -800,14 +815,42 @@ class KnobEdit(QWidget):
             unknown = ", ".join(format_value(v) for v in spec if v not in known)
             raise PlanError(f"free.{self.knob}: {unknown} is not one of "
                             f"{', '.join(format_value(v) for v in known)}")
-        for i in range(self.choices.count()):
-            item = self.choices.item(i)
-            value = item.data(Qt.ItemDataRole.UserRole)
-            item.setCheckState(Qt.CheckState.Checked
-                               if wanted is None or value in wanted
-                               else Qt.CheckState.Unchecked)
+        self._search_ticks = None
+        self._set_ticks(known if wanted is None else wanted)
         self._loaded = None if spec == "all" else tuple(spec)
         self._searched = True
+
+    def _set_ticks(self, values) -> None:
+        for i in range(self.choices.count()):
+            item = self.choices.item(i)
+            item.setCheckState(Qt.CheckState.Checked
+                               if item.data(Qt.ItemDataRole.UserRole) in values
+                               else Qt.CheckState.Unchecked)
+
+    def _mirror_ticks(self) -> None:
+        """Tick the locked value while locked, the search's values otherwise."""
+        if self.boolean or self.numeric or not isinstance(self.locked, QComboBox):
+            return
+        free = self.free()
+        if free and self._search_ticks is None:
+            return
+        if not free and self._search_ticks is None:
+            self._search_ticks = self.ticked()
+        values = self._search_ticks if free else [self.locked.currentData()]
+        if free:
+            self._search_ticks = None
+        self.choices.blockSignals(True)
+        try:
+            self._set_ticks(values)
+        finally:
+            self.choices.blockSignals(False)
+
+    def _search_summary(self) -> str:
+        if self.boolean:
+            return "searching true and false"
+        if self.numeric:
+            return "searching"
+        return f"searching {len(self.ticked())} of {self.choices.count()}"
 
     def _apply_text(self, text: str) -> None:
         if not self.numeric:
@@ -838,6 +881,8 @@ class KnobEdit(QWidget):
         self.changed.emit(self.knob)
 
     def _on_tick(self, _item) -> None:
+        if self.free():
+            self.searching.setText(self._search_summary())
         if not self._sync:
             self.changed.emit(self.knob)
 
@@ -855,10 +900,15 @@ class KnobEdit(QWidget):
 
     def _show_mode(self) -> None:
         free = self.free()
+        self._mirror_ticks()
         if self.lock_toggle is not None:
-            # The locked dropdown stays (greyed out) while searching, so the
-            # row's shape does not jump; the padlock shows the mode instead.
-            self.locked.setVisible(True)
+            # A greyed stand-in of the same shape replaces the locked value
+            # while searching, so the row does not jump and shows no leftover.
+            if free:
+                self.searching.setMinimumHeight(self.locked.sizeHint().height())
+                self.searching.setText(self._search_summary())
+            self.locked.setVisible(not free)
+            self.searching.setVisible(free)
             self.locked.setEnabled(not free)
             self.lock_toggle.blockSignals(True)
             try:
