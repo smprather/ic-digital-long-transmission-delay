@@ -174,7 +174,7 @@ def test_describe_lists_the_values_and_elides_long_ones(pdk, tmp_path):
     plan = small_plan(pdk)
     lines = describe(plan, preview(fake_tech(pdk, tmp_path), plan))
     assert lines[0] == ("x: length_um, 3 values · 4 curves · 6 routes (12 points) · "
-                        "0 cached · about 24 s")
+                        "0 of 6 routes cached · about 24 s")
     assert lines[1] == "x values: 1000, 2000, 3000"
     from dataclasses import replace
     long = replace(plan, x_values=tuple(float(i) for i in range(20)), skip_groups=(("c", "why", ("1", "2")),))

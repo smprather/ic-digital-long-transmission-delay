@@ -1171,11 +1171,16 @@ def geometry_summary(plan: SweepPlan) -> list[str]:
     return [rule.text() for rule in plan.layer_rules]
 
 
+def cached_routes(pv: PlanPreview) -> str:
+    """The preview's cache count, with its unit: routes, not points."""
+    return f"{pv.cached} of {pv.routes} route{'' if pv.routes == 1 else 's'} cached"
+
+
 def describe(plan: SweepPlan, pv: PlanPreview, max_skip_lines: int | None = None) -> list[str]:
     values = [f"{v:g}" if isinstance(v, float) else str(v) for v in plan.x_values]
     if len(values) > 12:
         values = [*values[:5], "…", *values[-5:]]
-    estimate = (f"{pv.cached} cached · about {format_duration(pv.seconds)}" if pv.known
+    estimate = (f"{cached_routes(pv)} · about {format_duration(pv.seconds)}" if pv.known
                 else "cache estimate pending")
     head = [
         (f"x: {plan.x_param}, {pv.x_count} values · {pv.curves} curves · {pv.routes} routes "

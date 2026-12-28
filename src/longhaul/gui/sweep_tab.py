@@ -89,6 +89,7 @@ from longhaul.sweep import (
     PlanPreview,
     PointResult,
     SweepPlan,
+    cached_routes,
     describe,
     fixed_defaults,
     format_duration,
@@ -1589,7 +1590,7 @@ class SweepTab(QWidget):
         if isinstance(payload, str):
             estimate_text = f"cache estimate unavailable ({payload})"
         elif estimate.known:
-            estimate_text = f"{estimate.cached} cached · about {format_duration(estimate.seconds)}"
+            estimate_text = f"{cached_routes(estimate)} · about {format_duration(estimate.seconds)}"
         else:
             estimate_text = "cache estimate pending"
         head = (f"x: {setting_label(plan.x_param)}, "
@@ -1890,16 +1891,20 @@ class SweepTab(QWidget):
             return
         plan = run.plan
         plotted = sum(p.status != "cancelled" for p in run.points)
-        cached = sum(p.result.cached for p in run.points if p.result is not None)
+        # Counted in points, as the status line counts its cache hits.
+        cached = sum(1 for p in run.points
+                     if p.result is not None and not p.result.simulated)
         if isinstance(run.preview, PlanPreview) and run.preview.known:
-            estimate = f"about {format_duration(run.preview.seconds)}"
+            label = "estimated" if run.finished else "cache estimate"
+            estimate = f"{label} about {format_duration(run.preview.seconds)} · "
         else:
-            estimate = "pending" if run.preview is None and not run.finished else "unavailable"
+            pending = run.preview is None and not run.finished
+            estimate = f"cache estimate {'pending' if pending else 'unavailable'} · "
         self.summary_label.setText(
             f"{gui_format.count_noun(len(plan.routes), 'route')} · "
             f"{plotted} of {gui_format.count_noun(plan.point_count, 'point')} plotted · "
-            f"cache estimate {estimate} · "
-            f"{gui_format.count_noun(cached, 'cached solve')} · "
+            f"{estimate}"
+            f"{gui_format.count_noun(cached, 'cached point')} · "
             f"{len(plan.skipped)} skipped · elapsed {run.elapsed:.1f} s")
 
     def run(self) -> None:

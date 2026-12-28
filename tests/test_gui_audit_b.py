@@ -309,8 +309,12 @@ def test_sweep_single_point_and_route_are_singular(qtbot, win):
     assert tab.status_label.text().startswith("done: 1 point")
     summary = tab.summary_label.text()
     assert "1 route" in summary and "1 of 1 point plotted" in summary
-    assert "cached solves" in summary
-    assert gui_format.count_noun(1, "cached solve") == "1 cached solve"
+    # Counted in points, like the status line's cache hits; the preview counts
+    # routes and says so. A finished run's estimate is labelled as one.
+    hits = tab.status_label.text().split(", ")[-1].split(" ")[0]
+    assert f"{hits} cached point" in summary
+    assert "cache estimate" not in summary
+    assert " of 1 route cached" in preview or "cache estimate" in preview
 
 
 def test_optimize_single_cut_is_singular(win, tmp_path):
