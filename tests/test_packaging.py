@@ -4,6 +4,7 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import tarfile
 import sys
 import tomllib
 import zipfile
@@ -336,6 +337,35 @@ def test_smoke_prebuilt_reducer_stays_fast(tmp_path):
     prebuilt = copy / "src/longhaul/demo/bin/spice-subckt-rc-reduce"
     assert f"LONGHAUL_REDUCER={prebuilt.resolve()}" in result.stdout
     assert not (tmp_path / "cargo-called").exists()
+
+
+def test_smoke_names_packaged_files_that_are_not_committed(tmp_path):
+    """uv builds the working tree: a local edit must not reach a release unseen."""
+    copy, _ = _smoke_copy(tmp_path, prebuilt_works=True)
+    (copy / "configs").mkdir()
+    for name in ("edited.toml", "clean.toml", "unpackaged.toml"):
+        (copy / "configs" / name).write_text("value = 1\n")
+    git = ["git", "-C", str(copy), "-c", "user.name=test",
+           "-c", "user.email=test@example.invalid"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
+    for name in ("edited.toml", "unpackaged.toml"):
+        (copy / "configs" / name).write_text("value = 2\n")
+
+    sdist = tmp_path / "longhaul-1.tar.gz"
+    with tarfile.open(sdist, "w:gz") as archive:
+        for name in ("edited.toml", "clean.toml"):
+            archive.add(copy / "configs" / name, f"longhaul-1/configs/{name}")
+    result = subprocess.run(
+        ["bash", str(copy / "scripts/smoke_install.sh")], cwd=copy,
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, "LONGHAUL_SMOKE_SDIST_CHECK": str(sdist),
+             "SMOKE_DIR": str(tmp_path / "smoke")})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "WARNING" in result.stderr and "configs/edited.toml" in result.stderr
+    assert "clean.toml" not in result.stderr
+    assert "unpackaged.toml" not in result.stderr
 
 
 def test_locked_qt_wheels_are_manylinux_2_28():

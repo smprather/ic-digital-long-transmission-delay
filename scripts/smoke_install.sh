@@ -42,6 +42,25 @@ select_reducer() {
     echo "smoke: RC reducer located at $LONGHAUL_REDUCER"
 }
 
+# uv builds the working tree, so name any packaged file that is not what is
+# committed: a release must not carry local edits.
+warn_uncommitted() {
+    local top dirty
+    top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null) || return 0
+    [ "$top" = "$(cd "$ROOT" && pwd -P)" ] || return 0
+    dirty=$(LC_ALL=C comm -12 \
+        <(tar -tzf "$1" | sed 's|^[^/]*/||' | LC_ALL=C sort) \
+        <(git -C "$ROOT" status --porcelain --untracked-files=all | cut -c4- | LC_ALL=C sort))
+    [ -n "$dirty" ] || return 0
+    echo "smoke: WARNING: the packages hold uncommitted files; do not publish them:" >&2
+    sed 's/^/smoke:   /' <<<"$dirty" >&2
+}
+
+if [ -n "${LONGHAUL_SMOKE_SDIST_CHECK:-}" ]; then
+    warn_uncommitted "$LONGHAUL_SMOKE_SDIST_CHECK"
+    exit 0
+fi
+
 # A focused reducer-selection check for tests and disposable copies; it needs
 # neither uv nor network access.
 if [ "${LONGHAUL_SMOKE_REDUCER_CHECK:-0}" = 1 ]; then
@@ -70,6 +89,7 @@ longhaul_wheel=$(find "$SCRATCH/dist" -maxdepth 1 -name 'longhaul-*.whl' -print 
 sdist=$(find "$SCRATCH/dist" -maxdepth 1 -name 'longhaul-*.tar.gz' -print -quit)
 [ -n "$longhaul_wheel" ] || fail "longhaul wheel was not built"
 [ -n "$sdist" ] || fail "longhaul sdist was not built"
+warn_uncommitted "$sdist"
 
 echo "smoke: installing into $SCRATCH/venv (resolves open-eda-file-tools from vendor/wheels)"
 uv venv --python "$PYTHON" "$SCRATCH/venv" >/dev/null
