@@ -347,44 +347,40 @@ def test_plot_series_and_error_roles():
     assert _rgb_distance(racing.warning, "#e30118") > 100
 
 
-def test_racing_uses_red_in_semantic_slots():
+def test_racing_gives_each_livery_color_one_job():
+    from dataclasses import fields
+
     from longhaul.gui.theme import _stylesheet
 
     racing = THEMES["racing"]
-    red = "#e30118"
-    assert racing.accent == "#fdd900"  # primary button stays yellow
-    assert racing.result_value == racing.link == racing.log_info == "#fdd900"
-    assert racing.slider_handle == "#fdd900"
-    assert racing.focus_text == "#fdd900"
-    assert racing.heading == red and racing.heading_bold is True
-    assert racing.tab_selected == red
-    assert racing.tab_selected_fg == "#ffffff"
-    assert racing.tab_selected_hover == "#e81329"
-    assert racing.tab_selected_border == red
-    assert racing.tab_selected_focus_bg == red
-    assert racing.tab_selected_focus_fg == "#ffffff"
-    assert racing.tab_hover == "#e81329" and racing.tab_hover_fg == "#ffffff"
-    assert racing.slider_groove_active == red
-    assert racing.check_indicator == racing.focus_ring == red
-    assert racing.scrollbar_hover == racing.splitter_hover == red
-    assert racing.menu_selection == "#3a1530"
+    red, yellow, silver = "#e30118", "#fdd900", "#c0bfbf"
+    # Red is one stripe under the selected tab, and nothing else.
+    red_slots = [f.name for f in fields(racing) if getattr(racing, f.name) == red]
+    assert red_slots == ["tab_selected_border"]
+    assert [f.name for f in fields(racing.schematic)
+            if f.name != "is_dark"
+            and getattr(racing.schematic, f.name).name() == red] == []
+    # Yellow is the working accent.
+    for slot in ("accent", "heading", "result_value", "link", "log_info", "slider_handle",
+                 "check_indicator", "focus_ring", "focus_text", "status_running",
+                 "tab_selected_focus_bg", "padlock_locked"):
+        assert getattr(racing, slot) == yellow, slot
+    assert racing.heading_bold is True
+    assert racing.padlock_unlocked == silver
+    assert racing.tab_selected == racing.panel and racing.tab_hover == racing.hover
     assert racing.scatter_best == racing.scatter_front == "#73ead3"
     assert racing.plot.series[1] == "#f4c474"
     assert racing.plot.reference == racing.muted
-    assert racing.status_running == red
-    assert racing.padlock_locked == red
-    assert racing.padlock_unlocked == "#c0bfbf"
-    assert racing.schematic.victim.name() == "#fdd900"
-    for field in ("panel_border", "heading", "driver", "highlight"):
-        assert getattr(racing.schematic, field).name() == red, field
+    assert racing.schematic.victim.name() == racing.schematic.driver.name() == yellow
+    assert racing.schematic.highlight.name() == silver
     css = _stylesheet(racing)
-    assert "QTabBar::tab:selected:hover { color: #ffffff; background: #e81329; }" in css
-    assert f"QTabBar::tab:selected {{ color: #ffffff; background: {red};" in css
-    assert "QLabel[role=\"heading\"] { color: #e30118; font-weight: 700; }" in css
-    assert "QPushButton:focus, QToolButton:focus { border-color: #e30118; }" in css
-    assert "QScrollBar::handle:hover { background: #e30118; }" in css
-    assert "QLabel[role=\"heading\"] { color: #73ead3; font-weight: 600; }" in _stylesheet(
-        THEMES["longhaul"])
+    assert f"QTabBar::tab:selected {{ color: #ffffff; background: {racing.panel};" in css
+    assert "QTabWidget#modeTabs > QTabBar::tab { border-bottom-width: 3px; }" in css
+    assert f"QLabel[role=\"heading\"] {{ color: {yellow}; font-weight: 700; }}" in css
+    assert f"QPushButton:focus, QToolButton:focus {{ border-color: {yellow}; }}" in css
+    longhaul_css = _stylesheet(THEMES["longhaul"])
+    assert "QLabel[role=\"heading\"] { color: #73ead3; font-weight: 600; }" in longhaul_css
+    assert "border-bottom-width" not in longhaul_css
 
 
 def test_low_contrast_headings_are_bold():
@@ -427,14 +423,14 @@ def test_waveform_trace_text_slot_is_body_text():
     assert _contrast(racing_text[1], shade_hex) >= 4.5
 
 
-def test_racing_padlock_locked_red_and_unlocked_silver(qapp):
+def test_racing_padlock_locked_yellow_and_unlocked_silver(qapp):
     from longhaul.gui.optimize_tab import _padlock_icon
     from longhaul.gui.theme import install_theme
 
     install_theme(qapp, "racing")
     locked = _padlock_icon(False).pixmap(48).toImage().pixelColor(17, 38)
     unlocked = _padlock_icon(True).pixmap(48).toImage().pixelColor(17, 38)
-    assert locked.name() == "#e30118"
+    assert locked.name() == "#fdd900"
     assert unlocked.name() == "#c0bfbf"
 
 
@@ -447,7 +443,7 @@ def test_running_indicator_uses_theme_slot(qapp):
     label = QLabel("running")
     install_theme(qapp, "racing")
     set_running_indicator(label, True)
-    assert "color: #e30118" in label.styleSheet()
+    assert "color: #fdd900" in label.styleSheet()
     set_running_indicator(label, False)
     assert label.styleSheet() == ""
     install_theme(qapp, "longhaul")

@@ -1552,7 +1552,7 @@ uv run longhaul gui --config X --cache-from 'longhaul/runs/*'
 ```
 
 `--root` chooses the workspace umbrella. `--theme NAME` chooses `longhaul`
-(the default palette) or `racing` (dark navy, red/yellow/silver) for this
+(the default palette) or `racing` (dark navy and yellow, silver detail, a red tab stripe) for this
 session only, overriding `[gui] theme` without writing the config. `--resume`
 cannot be combined with `--root`, `--solve`, `--sweep` or `--opt`; with
 `--resume`, `--config` is optional when the saved snapshot carries
@@ -1633,7 +1633,7 @@ config for one session without saving it.
 
 The Racing theme:
 
-![The Solve tab in the Racing theme: the same 5 mm route and met result, on a dark navy window with red headings, tab, slider fills and schematic panels, yellow buttons and results, and silver text](docs/images/solve-racing.png)
+![The Solve tab in the Racing theme: the same 5 mm route and met result, on a dark navy window with yellow headings, buttons and results, silver text and slider fills, and a red stripe under the selected tabs](docs/images/solve-racing.png)
 
 **Load…**, **Save** and **Save as…** act on the current tab and use the
 standard Open, Save and Save As shortcuts. Each tab's bottom bar has the same

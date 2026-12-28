@@ -549,54 +549,57 @@ _LONGHAUL_COLORS = {
 }
 
 # Racing: the livery palette as published by third-party color references
-# (no official guide exists): navy #131e39 (panels), yellow #fdd900 (accent)
-# and silver #c0bfbf (muted text). The other tokens are derived from them
-# for contrast; warning is orange so it never reads as the accent.
+# (no official guide exists): navy #131e39 (panels), yellow #fdd900 (accent),
+# silver #c0bfbf (muted text) and red #e30118. One job each: navy is every
+# surface, yellow is the one working accent (buttons, handles, checks, focus,
+# values, headings, running), silver is quiet detail, and red is a single
+# stripe under the selected tab. The other tokens are derived for contrast;
+# warning is orange so it never reads as the accent.
 _RACING_COLORS = {
     "name": "racing",
     "label": "Racing",
-    "window": "#0b1430",
-    "base": "#0a1128",
+    "window": "#0b1226",
+    "base": "#080e1f",
     "panel": "#131e39",
-    "control": "#18264f",
-    "hover": "#22346a",
-    "border": "#6375a5",
-    "indicator_border": "#b9c4dd",
-    "grid": "#243458",
+    "control": "#1b2847",
+    "hover": "#26365c",
+    "border": "#34466f",
+    "indicator_border": "#7f8fb8",
+    "grid": "#223258",
     "ink": "#f1f5ff",
     "muted": "#c0bfbf",
-    "disabled": "#8793b0",
+    "disabled": "#7a87a8",
     "accent": "#fdd900",
     "accent_hover": "#ffe54d",
     "accent_pressed": "#d9b800",
-    "on_accent": "#0b1430",
-    "selection": "#2a4d9b",
+    "on_accent": "#0b1226",
+    "selection": "#2c4374",
     "warning": "#ff9f43",
     "error": "#ffb3c1",
-    "heading": "#e30118",
-    "tab_selected": "#e30118",
+    "heading": "#fdd900",
+    "tab_selected": "#131e39",
     "tab_selected_fg": "#ffffff",
-    "tab_selected_hover": "#e81329",
+    "tab_selected_hover": "#131e39",
     "tab_selected_border": "#e30118",
-    "tab_selected_focus_bg": "#e30118",
-    "tab_selected_focus_fg": "#ffffff",
-    "tab_hover": "#e81329",
-    "tab_hover_fg": "#ffffff",
+    "tab_selected_focus_bg": "#fdd900",
+    "tab_selected_focus_fg": "#0b1226",
+    "tab_hover": "#26365c",
+    "tab_hover_fg": "#f1f5ff",
     "slider_handle": "#fdd900",
-    "slider_groove": "#6375a5",
-    "slider_groove_active": "#e30118",
-    "check_indicator": "#e30118",
-    "focus_ring": "#e30118",
+    "slider_groove": "#34466f",
+    "slider_groove_active": "#8793b0",
+    "check_indicator": "#fdd900",
+    "focus_ring": "#fdd900",
     "focus_text": "#fdd900",
-    "scrollbar_hover": "#e30118",
-    "menu_selection": "#3a1530",
+    "scrollbar_hover": "#c0bfbf",
+    "menu_selection": "#26365c",
     "result_value": "#fdd900",
     "link": "#fdd900",
     "link_visited": "#fdd900",
     "log_info": "#fdd900",
-    "status_running": "#e30118",
-    "splitter_hover": "#e30118",
-    "padlock_locked": "#e30118",
+    "status_running": "#fdd900",
+    "splitter_hover": "#8793b0",
+    "padlock_locked": "#fdd900",
     "padlock_unlocked": "#c0bfbf",
 }
 
@@ -662,10 +665,10 @@ def _racing_theme() -> Theme:
         schematic=SchematicColors(
             bg=QColor(colors["window"]),
             panel=QColor(colors["panel"]),
-            panel_border=QColor(colors["heading"]),
+            panel_border=QColor("#6375a5"),
             heading=QColor(colors["heading"]),
-            driver=QColor(colors["heading"]),
-            highlight=QColor(colors["heading"]),
+            driver=QColor(colors["accent"]),
+            highlight=QColor(colors["muted"]),
             victim=QColor(colors["accent"]),
             neighbor=QColor("#4da3ff"),
             outer=QColor("#6375a5"),
@@ -820,6 +823,9 @@ def _extra_rules(theme: Theme) -> str:
     Kept empty for Longhaul so its stylesheet is byte-identical to before the
     semantic slots existed."""
     rules = []
+    if theme.tab_selected_border != theme.tab_selected_fg:
+        # A stripe in its own colour is a livery line: give the mode tabs room for it.
+        rules.append("QTabWidget#modeTabs > QTabBar::tab { border-bottom-width: 3px; }")
     if theme.tab_selected_hover != theme.tab_selected:
         rules.append(
             f"QTabBar::tab:selected:hover {{ color: {theme.tab_selected_fg}; "

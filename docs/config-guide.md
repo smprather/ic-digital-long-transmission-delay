@@ -472,7 +472,7 @@ scheduler calls made during its sample.
 
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
-| `gui.theme` | No | `str` | `"longhaul"` | Desktop color theme: `"longhaul"` (default) or `"racing"` (dark navy/red/yellow). Unknown names are ignored with one warning naming the valid themes and the default is used. `gui --theme NAME` overrides it for one session; **View → Theme** saves it. View-only: never enters the probe key, run settings or technology revision. | No |
+| `gui.theme` | No | `str` | `"longhaul"` | Desktop color theme: `"longhaul"` (default) or `"racing"` (dark navy and yellow with a red tab stripe). Unknown names are ignored with one warning naming the valid themes and the default is used. `gui --theme NAME` overrides it for one session; **View → Theme** saves it. View-only: never enters the probe key, run settings or technology revision. | No |
 | `gui.optimize_column_order` | No | `list[str]` | `[]` (default order) | Stable Optimize table column ids, first to last. Unknown ids are ignored with one warning; `check --update` removes them. Ids missing from the list go right after their nearest preceding default-order column. | No |
 | `gui.optimize_hidden_columns` | No | `list[str]` | `[]` (all shown) | Stable Optimize table column ids hidden from the table. Unknown ids are ignored with one warning; `check --update` removes them. At least one non-Rank column stays shown. | No |
 
