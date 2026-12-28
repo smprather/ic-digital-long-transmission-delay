@@ -27,7 +27,7 @@ from longhaul.execution import (
 )
 from longhaul.grid import spaced
 from longhaul.logging_setup import logger
-from longhaul.model import RouteInputs, track_geometry, validate_route
+from longhaul.model import PLANE_SCALES, RouteInputs, track_geometry, validate_route
 from longhaul.ngspice import CancelToken
 from longhaul.optimize_spec import (
     CATEGORICAL,
@@ -970,11 +970,16 @@ def apply(problem: Problem, stack, route: RouteInputs, rules: dict | None = None
     if route.shielded and changes.get("shielded") is False:
         changes["sides"] = problem.sides
     out = replace(route, **changes)
+    source = problem.locked if rules is None else rules
     if "layer" in changes:
-        source = problem.locked if rules is None else rules
         for knob in ("below_layer", "above_layer"):
             if knob in source:
                 out = replace(out, **{knob: source[knob]})
+    if changes.keys() & {"layer", "below_layer", "above_layer"}:
+        # The route before the move may have had no plane, and so no scale.
+        out = replace(out, **{knob: source[knob] for knob in PLANE_SCALES
+                              if knob in source and knob not in changes
+                              and knob not in problem.free})
     return resolve_rules(out, stack)
 
 

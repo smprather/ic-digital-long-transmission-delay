@@ -495,9 +495,9 @@ def _solve(args) -> int:
         sigma = solve_file.values.get("sigma")
         max_tran_ns = (args.max_tran_ns if args.max_tran_ns is not None
                        else solve_file.values.get("max_tran_ns", tech.cfg.default_max_tran_ns))
-        named = set(overrides) | set(solve_file.values)
-        route = resolve_config_planes(route, tech.cfg, tech.stack, named)
-        if "via_cuts" not in named:
+        given = {**solve_file.values, **overrides}
+        route = resolve_config_planes(route, tech.cfg, tech.stack, given)
+        if "via_cuts" not in given:
             route = promote_via_cuts(tech.cfg, tech.stack, route)
         if getattr(args, "accurate", False):
             return _print_accurate(args, *_run_accurate(tech, route, max_tran_ns, sigma=sigma))

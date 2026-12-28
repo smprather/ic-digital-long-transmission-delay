@@ -2,8 +2,9 @@
 
 import math
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields, replace
+from typing import Any
 
 from longhaul import grid
 from longhaul.catalog import Catalog, Cell
@@ -400,6 +401,10 @@ def concrete_plane_error(layers: Iterable[str], below_rule: str, above_rule: str
     return None
 
 
+# The scale of each plane; meaningless, and held at 1.0, on a route without it.
+PLANE_SCALES = ("below_scale", "above_scale")
+
+
 def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInputs:
     vth = catalog.vths()[0]
     default_decap = catalog.resolve_decap(getattr(cfg, "decap_default_cell", "auto"))
@@ -432,25 +437,33 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
 
 
 def resolve_config_planes(route: RouteInputs, cfg: Config, stack: LayerStack,
-                          named=()) -> RouteInputs:
+                          given: Mapping[str, Any] | None = None) -> RouteInputs:
     """`route` with its planes resolved against its own layer, last.
 
-    A plane the caller did not name (`named` holds the field names it set)
-    goes back to the config's rule first: `default_route` resolved that rule
+    `given` holds the fields the caller set, with their values. A plane not in
+    it goes back to the config's rule first: `default_route` resolved that rule
     against the config's layer, which is wrong once a Solve file or `--set`
-    moved the route to another layer. A plane the caller named keeps its
-    value, resolved only when it is itself relative (`one_below` /
-    `one_above`); an explicit layer name is never re-resolved. An unknown
-    layer keeps the restored rules, for validation to refuse downstream.
+    moved the route to another layer. A given plane keeps its value, resolved
+    only when it is itself relative (`one_below` / `one_above`); an explicit
+    layer name is never re-resolved. An unknown layer keeps the restored
+    rules, for validation to refuse downstream.
+
+    The below and above scales are applied once the planes are final, from
+    `given` or else the config: a `RouteInputs` without a plane holds no scale
+    for it, so an earlier step may have dropped the value.
     """
+    given = {} if given is None else given
     restored = replace(route, **{
         name: getattr(cfg, name)
-        for name in ("below_layer", "above_layer") if name not in named})
+        for name in ("below_layer", "above_layer") if name not in given})
     if restored.layer not in stack.names():
         return restored
+    scales = {name: given[name] if name in given else getattr(cfg, name).default
+              for name in PLANE_SCALES}
     return replace(restored,
                    below_layer=resolve_below(stack, restored.layer, restored.below_layer),
-                   above_layer=resolve_above(stack, restored.layer, restored.above_layer))
+                   above_layer=resolve_above(stack, restored.layer, restored.above_layer),
+                   **scales)
 
 
 def promote_via_cuts(cfg: Config, stack: LayerStack,

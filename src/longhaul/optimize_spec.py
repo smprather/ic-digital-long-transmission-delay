@@ -12,6 +12,7 @@ from longhaul.config import Range
 from longhaul.errors import PlanError, RouteError
 from longhaul.logging_setup import logger
 from longhaul.model import (
+    PLANE_SCALES,
     ROUTE_SCALAR_FIELDS,
     RcGeometry,
     RouteInputs,
@@ -156,9 +157,13 @@ class Problem:
 
         An explicit lock wins over the config's raw default. Keeping the rule
         (rather than a layer resolved against today's layer) is what lets it
-        follow every candidate layer the search tries."""
-        return {knob: self.locked.get(knob, getattr(cfg, knob))
-                for knob in ("below_layer", "above_layer")}
+        follow every candidate layer the search tries. The scales travel with
+        them: a candidate on a layer without a plane holds no scale for it."""
+        rules = {knob: self.locked.get(knob, getattr(cfg, knob))
+                 for knob in ("below_layer", "above_layer")}
+        for knob in PLANE_SCALES:
+            rules[knob] = self.locked.get(knob, getattr(cfg, knob).default)
+        return rules
 
     def base_route(self, cfg, catalog, stack) -> RouteInputs:
         route = default_route(cfg, catalog, stack)
@@ -166,9 +171,11 @@ class Problem:
                                   if k != "max_tran_ns"})
         # default_route may already have resolved the config's below/above rule
         # against the config's layer; put the raw rule back before resolving it here.
-        route = replace(route, **self.rules(cfg))
+        rules = self.rules(cfg)
+        scales = {knob: rules.pop(knob) for knob in PLANE_SCALES}
+        route = replace(route, **rules)
         route = replace(route, sides=self.sides)
-        return resolve_rules(route, stack)
+        return replace(resolve_rules(route, stack), **scales)
 
     @property
     def fixed(self) -> dict:

@@ -8,6 +8,7 @@ from helpers import fake_tech
 from longhaul.catalog import Catalog
 from longhaul.errors import PlanError, RouteError
 from longhaul.model import default_route
+from longhaul.optimize import apply
 from longhaul.optimize_spec import (
     KnobRange,
     check_problem,
@@ -471,7 +472,9 @@ def test_inherited_rules_survive_until_the_candidate_layer_is_known(pdk, tmp_pat
     problem = load_problem(write(tmp_path, text))
     assert problem.rules(tech.cfg) == {
         "below_layer": tech.cfg.below_layer,
-        "above_layer": tech.cfg.above_layer}
+        "above_layer": tech.cfg.above_layer,
+        # BASE locks both scales; they travel with the rules.
+        "below_scale": 1.0, "above_scale": 1.0}
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     assert (base.layer, base.below_layer, base.above_layer) == ("Metal4", "Metal3", "TopMetal1")
     # The concrete below_layer (Metal3) inherited from the config would drop
@@ -856,3 +859,24 @@ def test_a_bad_sigma_is_refused(tmp_path, value):
                         f'[optimize]\nname = "t"\nsigma = {value!r}\n')
     with pytest.raises(PlanError, match=r"optimize\.sigma"):
         load_problem(write(tmp_path, text))
+
+
+def test_scales_follow_candidates_off_a_layer_that_had_no_such_plane(pdk, tmp_path):
+    cfg = replace(pdk.cfg, layer="TopMetal1")
+    text = BASE.replace("below_scale = 1.0", "below_scale = 0.5").replace(
+        "above_scale = 1.0", "above_scale = 0.5")
+    problem = load_problem(write(tmp_path, text))
+    rules = problem.rules(cfg)
+    base = problem.base_route(cfg, pdk.catalog, pdk.stack)
+    assert (base.layer, base.above_layer, base.above_scale) == ("TopMetal1", "none", 1.0)
+
+    lower = apply(problem, pdk.stack, base, rules, layer="Metal4")
+    assert (lower.above_layer, lower.above_scale, lower.below_scale) == ("TopMetal1", 0.5, 0.5)
+    bottom = apply(problem, pdk.stack, lower, rules, layer="Metal1")
+    assert (bottom.below_layer, bottom.below_scale) == ("FOX", 1.0)
+    again = apply(problem, pdk.stack, bottom, rules, layer="Metal4")
+    assert (again.above_scale, again.below_scale) == (0.5, 0.5)
+
+    fixed_layer = replace(problem, locked={**problem.locked, "layer": "Metal4"},
+                          free={k: v for k, v in problem.free.items() if k != "layer"})
+    assert fixed_layer.base_route(cfg, pdk.catalog, pdk.stack).above_scale == 0.5

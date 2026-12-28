@@ -1531,8 +1531,12 @@ class MainWindow(QMainWindow):
         effective ones. Schedules one solve.
         """
         route = f.route(self.route())
+        # A scale the file does not name keeps its slider's value, which the
+        # current route may not hold (no plane there).
+        scales = {"below_scale": self.below_scale_slider.value(),
+                  "above_scale": self.above_scale_slider.value()}
         route = resolve_config_planes(route, self.tech.cfg, self.tech.stack,
-                                      set(f.values))
+                                      {**scales, **f.values})
         limit = f.values.get("max_tran_ns", self.max_tran_ns())
         self.show_route(route, limit)
         self.side_routes.set_settings(f.sides)

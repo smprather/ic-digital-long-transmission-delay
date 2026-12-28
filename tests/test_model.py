@@ -19,6 +19,7 @@ from longhaul.model import (
     plane_pair_supported,
     resolve_above,
     resolve_below,
+    resolve_config_planes,
     route_facts,
     tran_bounds_ns,
     validate_route,
@@ -534,3 +535,24 @@ def test_the_base_neighbor_width_is_the_victim_width_for_signals(pdk):
     r = route(pdk, layer="Metal4", width_factor=2.0)
     assert neighbor_width_um(pdk.stack, r) == pytest.approx(0.4)
     assert neighbor_width_um(pdk.stack, replace(r, shielded=True)) == pytest.approx(0.2)
+
+
+def test_scales_survive_a_move_off_a_layer_that_had_no_such_plane(pdk):
+    """The top layer has nothing above it, so its route has no above_scale; a
+    route moved down from there takes the caller's scale, else the config's."""
+    cfg = replace(pdk.cfg, layer="TopMetal1", above_layer="one_above",
+                  above_scale=replace(pdk.cfg.above_scale, default=0.5))
+    base = default_route(cfg, pdk.catalog, pdk.stack)
+    assert (base.above_layer, base.above_scale) == ("none", 1.0)
+
+    given = {"layer": "Metal4"}
+    moved = resolve_config_planes(replace(base, **given), cfg, pdk.stack, given)
+    assert (moved.above_layer, moved.above_scale) == ("TopMetal1", 0.5)
+
+    given = {"layer": "Metal4", "above_scale": 1.5}
+    moved = resolve_config_planes(replace(base, **given), cfg, pdk.stack, given)
+    assert moved.above_scale == 1.5
+
+    given = {"layer": "Metal4", "above_layer": "none", "above_scale": 1.5}
+    bare = resolve_config_planes(replace(base, **given), cfg, pdk.stack, given)
+    assert (bare.above_layer, bare.above_scale) == ("none", 1.0)

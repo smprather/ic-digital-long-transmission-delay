@@ -800,10 +800,10 @@ def _configured_plane_rule(stack: Any, cfg_layer: str, value: str, *,
 
 
 def _make_route(base: RouteInputs, cfg: Any, stack: Any, layer: str, drive: int,
-                overrides: Mapping[str, Any], named: set[str],
+                overrides: Mapping[str, Any],
                 plane_cfg: Any | None = None) -> RouteInputs:
     route = replace(base, layer=layer, drive=drive)
-    route = resolve_config_planes(route, plane_cfg or cfg, stack, named)
+    route = resolve_config_planes(route, plane_cfg or cfg, stack, overrides)
     if "via_cuts" not in overrides:
         route = promote_via_cuts(cfg, stack, route)
     return route
@@ -1260,11 +1260,10 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
                                            below=False),
     )
     # Validate every route before any simulation starts.
-    named = set(overrides)
     routes: dict[tuple[str, int], RouteInputs] = {}
     for layer in selected_layers:
         for drive in drives:
-            route = _make_route(pre, cfg, stack, layer, drive, overrides, named,
+            route = _make_route(pre, cfg, stack, layer, drive, overrides,
                                 plane_cfg=plane_cfg)
             validate_route(cfg, catalog, stack, route,
                            wire_rc_backend=getattr(tech, "wire_rc_backend", None))
