@@ -836,6 +836,39 @@ def test_doctor_fails_fast_on_an_exit_127_pilot_with_the_pool_message(tmp_path):
         in text
 
 
+def test_doctor_waits_for_a_slow_bsub_before_asking_why_a_pilot_pends(tmp_path):
+    """The grace period counts from the submission, not from before bsub returns."""
+    import time
+
+    from longhaul.doctor import _wait_pilot_start
+    from longhaul.pilot import PilotStats
+
+    started = time.monotonic()
+
+    class Pool:
+        jobs_dir = tmp_path / "jobs"
+
+        def stats(self):
+            return PilotStats(running=0, total=1, pending=0)
+
+        def unconnected_pilots(self):
+            submitted = time.monotonic() - started > 1.3
+            return [("12", "longhaul-pilot-slow")] if submitted else []
+
+    class Scheduler:
+        def status_details(self, job_ids):
+            return {"12": ("pending", "longhaul-pilot-slow", None)}
+
+        def pending_reason(self, job_id, cancel=None):
+            return "no host matches select"
+
+    said = []
+    reason = _wait_pilot_start(
+        Pool(), Scheduler(), _lsf_settings(timeout_s=5), said.append, None)
+    assert reason == "no host matches select"
+    assert said == ["LSF pilot job 12: pending: no host matches select"]
+
+
 def test_doctor_names_a_pending_limit_kill(tmp_path):
     from longhaul.doctor import _wait_pilot_start
     from longhaul.pilot import PilotStats

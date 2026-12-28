@@ -587,21 +587,34 @@ def _farm_executor(settings, tech, *, farm: _Farm, run: RunPaths,
                          scheduler=scheduler), None
 
 
+# The longest the sample waits for `bsub` itself, which a busy cluster can slow.
+_SUBMIT_WAIT_S = 30.0
+
+
 def _wait_pilot_start(pool, scheduler, settings, emit, cancel):
     """Give the 1-pilot sample a moment to connect, or fail fast if it ended.
 
     Returns the pending reason text when the pilot is still queued after the
-    short grace period (the sample then waits in the queue as configured).
+    short grace period (the sample then waits in the queue as configured). The
+    pool submits from its own thread, so the period starts once it has.
     """
-    deadline = time.monotonic() + min(1.0, max(0.05, float(settings.timeout_s)))
-    while time.monotonic() < deadline:
+    ids_fn = getattr(pool, "unconnected_pilots", None)
+    submit_by = time.monotonic() + min(_SUBMIT_WAIT_S, float(settings.timeout_s))
+    deadline = None
+    while True:
         if cancel is not None and cancel.cancelled:
             raise Cancelled("cancelled")
         stats = pool.stats()
         if stats.running > 0 or stats.via_files > 0:
             return None
+        now = time.monotonic()
+        if deadline is None:
+            if (not callable(ids_fn) or ids_fn() or now >= submit_by
+                    or getattr(pool, "submit_error", None)):
+                deadline = now + min(1.0, max(0.05, float(settings.timeout_s)))
+        elif now >= deadline:
+            break
         time.sleep(0.05)
-    ids_fn = getattr(pool, "unconnected_pilots", None)
     if not callable(ids_fn) or scheduler is None:
         return None
     pilots = ids_fn()

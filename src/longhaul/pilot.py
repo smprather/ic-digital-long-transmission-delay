@@ -440,6 +440,12 @@ class PilotPool:
         with self._lock:
             return dict(self._unreadable_collateral)
 
+    @property
+    def submit_error(self) -> str | None:
+        """Why the last pilot submission failed, or None when it did not."""
+        with self._lock:
+            return self._submit_error
+
     def unconnected_pilots(self) -> list[tuple[str, str]]:
         """(job_id, name) of submitted pilots not connected and not in file mode."""
         with self._lock:
