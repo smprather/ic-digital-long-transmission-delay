@@ -4196,6 +4196,19 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     assert saved_run.weights["delay"] == 1.0
     assert saved_run.final_weights == changed
 
+    # Editing anything else in the study after the run makes it a new study: it
+    # keeps the weights on the sliders and none of the old run's schedule.
+    tab.knobs["spacing_factor"].set_locked(2.0)
+    edited_knob_file = tmp_path / "edited-knob.optimize.toml"
+    tab.save_to(edited_knob_file)
+    saved_knob = load_problem(edited_knob_file)
+    assert saved_knob.weights == tab.problem().weights
+    assert saved_knob.weight_changes == ()
+    # Putting the study back the way it ran restores the run's history.
+    tab.knobs["spacing_factor"].set_locked(1.0)
+    tab.save_to(run_file)
+    assert load_problem(run_file).final_weights == changed
+
     # The new objective must remain in force when the saved draft runs.
     tab.weight_delay.setValue(0.5)
     edited_file = tmp_path / "edited.optimize.toml"

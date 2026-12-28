@@ -3575,6 +3575,7 @@ class OptimizeTab(QWidget):
         # Preserve the starting objective for replay. A new or edited draft
         # carries its own weights and any schedule explicitly loaded with it.
         if (self._weight_history_owned and self._weight_changes and self._problem is not None
+                and _study_inputs(problem) == _study_inputs(self._problem)
                 and problem.weights in (_weights_for_sliders(self._problem.weights),
                                         _weights_for_sliders(self._run_weights or {}))):
             problem = _objective_for_sliders(replace(
@@ -4175,6 +4176,13 @@ def _symbol_points(symbol_col: _Column | None, points: list[ScoredCandidate]):
     mapping, entries = category_symbols(categories)
     return (tuple(mapping[label] for label in labels),
             SymbolKey(symbol_col.header, entries))
+
+
+def _study_inputs(problem: Problem) -> tuple:
+    """What a recorded weight schedule was recorded against: everything that
+    steers the search apart from the weights themselves."""
+    return (problem.locked, problem.free, problem.max_tran_ns, problem.seed_max,
+            problem.sigma, problem.sides, problem.search, problem.explore_fraction)
 
 
 def _shown(value: float | None, metric: str) -> str:
