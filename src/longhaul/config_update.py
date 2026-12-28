@@ -231,8 +231,14 @@ def updated_line(missing: Missing, backup: Path | str | None = None) -> str:
 
 
 def config_hint(path: Path) -> str:
-    """The two lines appended wherever a bad config stops a command."""
+    """The two lines appended wherever a bad config stops a command. Empty when
+    there is no config to check: a missing or unreadable file, or not TOML."""
     path = Path(path)
+    try:
+        with path.expanduser().open("rb") as f:
+            tomllib.load(f)
+    except (OSError, ValueError):
+        return ""
     return (f"run: longhaul check --config {path}   "
             "(lists every problem and the options this config lacks)\n"
             f"run: longhaul check --config {path} --update   "

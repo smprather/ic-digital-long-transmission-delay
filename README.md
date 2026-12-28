@@ -1239,7 +1239,8 @@ run: longhaul check --config <path>   (lists every problem and the options this 
 run: longhaul check --config <path> --update   (adds the missing options at their defaults; needs a config that otherwise validates)
 ```
 
-and the GUI shows the same two commands in its load-error message.
+and the GUI shows the same two commands in its load-error message. Neither
+suggests them for a file that is missing, unreadable or not TOML.
 
 ### Abort on the first failure
 

@@ -1249,7 +1249,8 @@ class MainWindow(QMainWindow):
             message = (f"Saving the theme to {self.session.config_path} failed:\n"
                        f"{error}")
             if isinstance(error, ConfigError):
-                message += "\n" + config_update.config_hint(self.session.config_path)
+                hint = config_update.config_hint(self.session.config_path)
+                message = "\n".join(filter(None, (message, hint)))
             QMessageBox.warning(self, "Theme", message)
             self._sync_theme_actions()
             return
@@ -2866,7 +2867,8 @@ class MainWindow(QMainWindow):
             return
         message = f"Reloading the config failed:\n{error}"
         if isinstance(error, ConfigError) and self.session is not None:
-            message += "\n" + config_update.config_hint(self.session.config_path)
+            hint = config_update.config_hint(self.session.config_path)
+            message = "\n".join(filter(None, (message, hint)))
         QMessageBox.warning(self, "Reload config", message)
         self._reload_action.setEnabled(True)
         text, rich = self._status()

@@ -1116,6 +1116,18 @@ def test_a_bad_config_ends_with_both_check_commands(tmp_path, capsys, mutate):
                          "that otherwise validates)")
 
 
+@pytest.mark.parametrize("text", [None, "[liberty\n"],
+                         ids=["no such file", "not TOML"])
+def test_a_config_that_cannot_be_read_suggests_no_check_commands(tmp_path, capsys, text):
+    path = tmp_path / "longhaul.toml"
+    if text is not None:
+        path.write_text(text)
+    assert main(["check", "--config", str(path)]) == 1
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "run: longhaul check" not in err
+
+
 @pytest.mark.parametrize("subcmd", ["check", "solve", "sweep", "optimize", "gui", "demo"])
 @pytest.mark.parametrize("flag", ["-v", "--verbose", "--debug"])
 def test_removed_verbose_and_debug_flags(subcmd, flag):

@@ -1344,8 +1344,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {e}" + (f" (log: {log_path})" if log_path is not None else ""),
               file=sys.stderr)
         config_path = getattr(args, "config", None)
-        if config_path is not None:
-            print(config_update.config_hint(Path(config_path)), file=sys.stderr)
+        hint = ("" if config_path is None
+                else config_update.config_hint(Path(config_path)))
+        if hint:
+            print(hint, file=sys.stderr)
         return 1
     except (RouteError, PlanError) as e:
         logger("cli").info("plan/route error: %s", e, exc_info=True)

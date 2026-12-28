@@ -512,6 +512,7 @@ def test_a_bad_config_startup_error_names_the_check_commands(
     shown = []
     monkeypatch.setattr(QCoreApplication, "exit", lambda *_a: None)
     monkeypatch.setattr("longhaul.gui.show_startup_error", shown.append)
+    (tmp_path / "cfg.toml").write_text("bogus = true\n")
     session = GuiSession(tmp_path / "cfg.toml")
     session._fail_start(ConfigError("bogus"), None)
     assert shown == [session.startup_error]

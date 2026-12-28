@@ -403,7 +403,8 @@ class GuiSession:
     def _fail_start(self, error, loading) -> None:
         self.startup_error = str(error)
         if isinstance(error, ConfigError):
-            self.startup_error += "\n" + config_update.config_hint(self.config_path)
+            hint = config_update.config_hint(self.config_path)
+            self.startup_error = "\n".join(filter(None, (self.startup_error, hint)))
         if loading is not None:
             loading.close_finished()
         from longhaul.gui import show_startup_error
