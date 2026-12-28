@@ -14,7 +14,7 @@ import threading
 from collections.abc import Generator, Mapping, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 LAUNCH_DIR: Path = Path.cwd().resolve()
@@ -114,7 +114,7 @@ def create_run_paths(root: Path | str | None = None, *,
     """Create a fresh run directory (atomically, so concurrent launches in
     the same second never collide) and, by default, pin it as active."""
     umbrella = resolve_umbrella(root, launch_dir=launch_dir, environ=environ)
-    base = _run_id(datetime.now(UTC) if now is None else now)
+    base = _run_id(datetime.now() if now is None else now)
     attempt = 0
     while True:
         run_id = base if attempt == 0 else f"{base}-{attempt}"
@@ -209,5 +209,5 @@ def current_run_paths() -> RunPaths:
         umbrella = resolve_umbrella()
         if _auto is None or _auto.root != umbrella:
             _auto = RunPaths(root=umbrella,
-                             run_id=_run_id(datetime.now(UTC)))
+                             run_id=_run_id(datetime.now()))
         return _auto

@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -82,6 +83,21 @@ def test_create_run_paths_creates_unique_run_dir_and_activates(tmp_path):
     assert paths.run_id == f"20261215-010203-{os.getpid()}"
     assert paths.run_dir.is_dir()
     assert current_run_paths() is paths
+
+
+def test_a_run_folder_is_named_in_local_time(tmp_path, monkeypatch):
+    """As the log lines inside it and the sweep folders are."""
+    monkeypatch.setenv("TZ", "Etc/GMT-9")  # UTC+9
+    time.tzset()
+    try:
+        before = datetime.now().replace(microsecond=0)
+        run_id = create_run_paths(tmp_path, activate=False).run_id
+        after = datetime.now()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    named = datetime.strptime(run_id.rsplit("-", 1)[0], "%Y%m%d-%H%M%S")
+    assert before <= named <= after
 
 
 def test_create_run_paths_never_collides_in_the_same_second(tmp_path):

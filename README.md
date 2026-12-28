@@ -2952,6 +2952,8 @@ aliases).
 Every CLI invocation creates a fresh run workspace under an umbrella root taken
 from `--root PATH`, else `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`:
 
+The time in a run folder's name is local time, as in its logs.
+
 ```
 <root>/runs/<YYYYMMDD-HHMMSS>-<pid>/
   cache/          # probes.jsonl, solves.jsonl, probes/<key>/, drive/<key>.json, seed-probes/, magic/, lpe/, lpe_views/, lpe_reduced/

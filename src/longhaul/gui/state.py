@@ -109,7 +109,8 @@ def _saved_sort_key(state_file: Path, dir_name: str) -> tuple[float, float, str]
     dir_ts = 0.0
     head = "-".join(dir_name.split("-")[:2])
     try:
-        dir_ts = datetime.strptime(head, "%Y%m%d-%H%M%S").replace(tzinfo=UTC).timestamp()
+        # Run folders are named in local time.
+        dir_ts = datetime.strptime(head, "%Y%m%d-%H%M%S").timestamp()
     except ValueError:
         dir_ts = 0.0
     primary = saved_ts if saved_ts is not None else max(dir_ts, mtime)
