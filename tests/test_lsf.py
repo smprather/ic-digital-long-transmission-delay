@@ -1146,6 +1146,26 @@ def test_pending_timeout_does_not_sleep_past_the_deadline(tmp_path):
     assert sched.cancelled == ["100"]
 
 
+def test_a_response_written_before_the_deadline_is_not_a_timeout(tmp_path):
+    """The job finishes between the last poll and the deadline."""
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += float(seconds)
+
+    sched = FakeScheduler(["running"] * 1000)
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    ex = executor(tmp_path, sched, timeout_s=10.0, poll_interval_s=5.0,
+                  clock=lambda: clock[0], sleep=sleep)
+    try:
+        out = ex.run_probe(probe_job(), work_dir(tmp_path))
+    finally:
+        ex.close()
+    assert out.farm.job_id == "100"
+    assert clock[0] >= 10.0
+    assert sched.cancelled == []
+
+
 def test_a_transient_status_error_is_retried(tmp_path):
     sched = FakeScheduler(["running", "done"])
     sched.status_error = SimulationFailed("bjobs hiccup")

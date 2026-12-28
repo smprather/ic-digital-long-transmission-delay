@@ -1307,6 +1307,7 @@ class LsfExecutor(ProbeExecutor):
             purged = False
             pending_reason_text = None
             pending_asked_at = None
+            response_path = directory / "response.json"
 
             def timeout_failure() -> SimulationFailed:
                 still_pending = (
@@ -1321,13 +1322,23 @@ class LsfExecutor(ProbeExecutor):
                 if cancel is not None and cancel.cancelled:
                     raise Cancelled("cancelled")
                 if self.clock() >= deadline:
-                    raise timeout_failure()
+                    # A job can finish between the last poll and the deadline:
+                    # its response decides, not a poll we no longer make.
+                    if not response_path.is_file():
+                        raise timeout_failure()
+                    owned_live = False
+                    done_at = self.clock()
+                    break
                 try:
                     status, reported = self._status(job_id, cancel, deadline=deadline)
                 except Cancelled:
                     raise
                 except TimeoutError:
-                    raise timeout_failure() from None
+                    if not response_path.is_file():
+                        raise timeout_failure() from None
+                    owned_live = False
+                    done_at = self.clock()
+                    break
                 except SimulationFailed as error:
                     if self.clock() >= deadline:
                         raise SimulationFailed(
@@ -1372,9 +1383,7 @@ class LsfExecutor(ProbeExecutor):
                     raise SimulationFailed(
                         f"LSF job {job_id} ended with status {status}; "
                         f"see {directory / 'scheduler.log'}")
-                if self.clock() >= deadline:
-                    raise timeout_failure()
-                self._wait_poll(cancel, max_s=deadline - self.clock())
+                self._wait_poll(cancel, max_s=max(0.0, deadline - self.clock()))
 
         except BaseException:
             if owned_live:
@@ -1383,7 +1392,6 @@ class LsfExecutor(ProbeExecutor):
 
         # A scheduler DONE is not a result: wait for the response to become
         # visible on the shared filesystem, whether the job finished or was purged.
-        response_path = directory / "response.json"
         grace_end = self.clock() + self.settings.grace_s
         while not response_path.is_file():
             if cancel is not None and cancel.cancelled:
