@@ -10,6 +10,7 @@ import pytest
 
 from longhaul.pilot_protocol import (
     MAX_MESSAGE_BYTES,
+    PREAUTH_MAX_BYTES,
     AuthenticationError,
     Channel,
     ProtocolError,
@@ -157,5 +158,47 @@ def test_oversized_frame_is_refused_before_reading_it():
     reader = Channel(left, SECRET, NONCE)
     with pytest.raises(ProtocolError):
         reader.recv_message(deadline=None)
+    left.close()
+    right.close()
+
+
+def test_handshake_refuses_a_large_frame_before_authentication():
+    """An unknown peer must not be able to make us buffer a full-size frame."""
+    left, right = _pair()
+    result = {}
+
+    def server():
+        try:
+            server_handshake(left, SECRET, NONCE, timeout_s=30)
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            result["error"] = error
+
+    thread = threading.Thread(target=server, daemon=True)
+    thread.start()
+    challenge = Channel(right, SECRET, NONCE).recv_message(deadline=None)
+    assert challenge is not None and challenge.type == "challenge"
+    # Only the length prefix: the refusal must not wait for the body.
+    right.sendall(struct.pack(">I", PREAUTH_MAX_BYTES + 1))
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert isinstance(result.get("error"), AuthenticationError)
+    assert "too large" in str(result["error"])
+    right.close()
+
+
+def test_authentication_lifts_the_frame_limit():
+    left, right = _pair()
+    result = {}
+
+    def server():
+        channel = server_handshake(left, SECRET, NONCE, timeout_s=5)
+        result["message"] = channel.recv_message(deadline=None)
+
+    thread = threading.Thread(target=server, daemon=True)
+    thread.start()
+    channel = client_handshake(right, SECRET, NONCE, timeout_s=5)
+    channel.send_message("result", {}, {"waveform": b"x" * (4 * PREAUTH_MAX_BYTES)})
+    thread.join(timeout=5)
+    assert len(result["message"].blobs["waveform"]) == 4 * PREAUTH_MAX_BYTES
     left.close()
     right.close()

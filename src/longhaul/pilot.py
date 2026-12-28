@@ -120,6 +120,9 @@ BJOB_INITIAL_DELAY_S = 30.0
 # Server loop pacing.
 ACCEPT_TIMEOUT_S = 0.2
 ACCEPT_BACKLOG = 64
+# Connections that have not finished authenticating; past this new ones are closed.
+# Real pilots authenticate in milliseconds, so they never accumulate.
+MAX_UNAUTHENTICATED = 256
 
 _ORIG_LSF_SCHEDULER = lsf_module.LsfScheduler
 LsfScheduler = _ORIG_LSF_SCHEDULER
@@ -370,6 +373,8 @@ class PilotPool:
         self._pilots: dict[str, _Pilot] = {}
         self._connections: set[_Connection] = set()
         self._requests: dict[str, _PoolRequest] = {}
+        self._unauthenticated = 0
+        self._warned_unauthenticated = False
         self._pending: deque[_PoolRequest] = deque()
         self._started = False
         self._closed = False
@@ -964,10 +969,30 @@ class PilotPool:
                 continue
             except OSError:
                 return
+            if not self._reserve_handshake():
+                sock.close()
+                continue
             thread = threading.Thread(
                 target=self._serve_connection, args=(sock, address), daemon=True,
                 name=f"lsf-pilot-connection-{self._pool_id}")
             thread.start()
+
+    def _reserve_handshake(self) -> bool:
+        """Count one more peer that has not authenticated, if there is room."""
+        with self._lock:
+            if self._unauthenticated < MAX_UNAUTHENTICATED:
+                self._unauthenticated += 1
+                return True
+            warn, self._warned_unauthenticated = not self._warned_unauthenticated, True
+        if warn:
+            logger("lsf").warning(
+                "LSF pilots: %d connections are waiting to authenticate; "
+                "closing further ones", MAX_UNAUTHENTICATED)
+        return False
+
+    def _release_handshake(self) -> None:
+        with self._lock:
+            self._unauthenticated -= 1
 
     def _serve_connection(self, sock: socket.socket, address) -> None:
         peer = (f"{address[0]}:{address[1]}"
@@ -1012,6 +1037,8 @@ class PilotPool:
                 except OSError:
                     pass
             return
+        finally:
+            self._release_handshake()
         if hello is None or hello.type != "hello":
             logger("lsf").warning(
                 "LSF pilots: refused peer %s: expected hello, got %r", peer,

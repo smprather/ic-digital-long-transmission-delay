@@ -3,6 +3,7 @@
 import json
 import logging
 import socket
+import time
 
 import pytest
 from conftest import CONFIG
@@ -342,4 +343,35 @@ def test_explicit_localhost_stays_on_loopback(tmp_path, monkeypatch):
         assert pool._endpoint is not None
         assert pool._endpoint["host"] == "localhost"
     finally:
+        pool.close()
+
+
+def test_connections_waiting_to_authenticate_are_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot_module, "MAX_UNAUTHENTICATED", 2)
+    pool = _make_pool(tmp_path, "127.0.0.1")
+    peers = []
+    try:
+        pool._start_server()
+        address = ("127.0.0.1", pool._endpoint["port"])
+        for _ in range(3):
+            peer = socket.create_connection(address, timeout=5)
+            peer.settimeout(5)
+            peers.append(peer)
+        # The first two hold the slots and are challenged; the third is closed unheard.
+        assert peers[0].recv(4) and peers[1].recv(4)
+        assert peers[2].recv(4) == b""
+        # A finished handshake attempt frees its slot.
+        peers[0].close()
+        deadline = time.monotonic() + 5
+        while True:
+            late = socket.create_connection(address, timeout=5)
+            late.settimeout(5)
+            peers.append(late)
+            if late.recv(4):
+                break
+            assert time.monotonic() < deadline, "the closed peer never freed its slot"
+            time.sleep(0.05)
+    finally:
+        for peer in peers:
+            peer.close()
         pool.close()

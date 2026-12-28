@@ -34,6 +34,9 @@ PROTOCOL_VERSION = 1
 MAC_SIZE = hashlib.sha256().digest_size
 # One request payload and its files, or a failure's capped packrat (50 MB).
 MAX_MESSAGE_BYTES = 256 * 1024 * 1024
+# All a peer may send before it has proved it holds the secret: the auth answer is
+# a few hundred bytes, so nothing unknown can make us buffer more than this.
+PREAUTH_MAX_BYTES = 4096
 # Both sides send a heartbeat this often while a connection is quiet.
 HEARTBEAT_S = 5.0
 # No message (heartbeat included) for this long means the peer is dead.
@@ -156,15 +159,16 @@ class FrameReader:
 
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
+        self.limit = MAX_MESSAGE_BYTES
         self._buffer = bytearray()
 
     def _pop_frame(self) -> bytes | None:
         if len(self._buffer) < _LENGTH.size:
             return None
         body_length = _LENGTH.unpack(self._buffer[:_LENGTH.size])[0]
-        if body_length > MAX_MESSAGE_BYTES:
+        if body_length > self.limit:
             raise ProtocolError(
-                f"incoming message is too large ({body_length} > {MAX_MESSAGE_BYTES})")
+                f"incoming message is too large ({body_length} > {self.limit})")
         total = _LENGTH.size + body_length + MAC_SIZE
         if len(self._buffer) < total:
             return None
@@ -217,6 +221,10 @@ class Channel:
         self._send_seq = 0
         self._recv_seq = -1
         self._closed = False
+
+    def limit_incoming(self, limit: int) -> None:
+        """Refuse any later frame whose declared length exceeds `limit` bytes."""
+        self._reader.limit = limit
 
     @property
     def next_send_seq(self) -> int:
@@ -283,6 +291,7 @@ def server_handshake(sock: socket.socket, secret: bytes, nonce: str, *,
                      timeout_s: float = AUTH_TIMEOUT_S) -> Channel:
     """Challenge the connecting peer and return its authenticated channel."""
     channel = Channel(sock, secret, nonce)
+    channel.limit_incoming(PREAUTH_MAX_BYTES)
     try:
         challenge = os.urandom(32)
         channel.send_message("challenge", {"challenge": challenge.hex()}, seq=0)
@@ -294,6 +303,7 @@ def server_handshake(sock: socket.socket, secret: bytes, nonce: str, *,
         expected = auth_answer(secret, nonce, challenge)
         if not isinstance(response, str) or not hmac.compare_digest(response, expected):
             raise AuthenticationError("wrong challenge answer")
+        channel.limit_incoming(MAX_MESSAGE_BYTES)
         channel.send_message("auth_ok", {"heartbeat_s": HEARTBEAT_S}, seq=1)
     except AuthenticationError:
         channel.close()
