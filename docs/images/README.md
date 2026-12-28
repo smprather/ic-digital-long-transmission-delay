@@ -1,6 +1,6 @@
 # README screenshots
 
-Taken 2026-12-21 from longhaul 2026.12.11 at commit `70200e123d`, by `scripts/readme_shots.py` on the packaged demo config with real ngspice solves (Qt offscreen). Retake them all with:
+Taken 2026-12-28 from longhaul 2026.12.14 at commit `9746a7b11d`, by `scripts/readme_shots.py` on the packaged demo config with real ngspice solves (Qt offscreen). Retake them all with:
 
 ```sh
 uv run python -I scripts/readme_shots.py /tmp/shots
