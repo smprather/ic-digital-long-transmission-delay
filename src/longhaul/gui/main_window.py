@@ -30,6 +30,7 @@ from PyQt6.QtGui import (
     QGuiApplication,
     QKeySequence,
     QPalette,
+    QShortcut,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -83,7 +84,12 @@ from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tool
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
 from longhaul.gui.netlist_window import NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
-from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
+from longhaul.gui.route_diagram import (
+    RouteDiagramData,
+    RouteDiagramWidget,
+    SchematicDialog,
+    make_schematic_zoom_controls,
+)
 from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.solve_report import default_report_filename, export_solve_report
@@ -631,6 +637,7 @@ class MainWindow(QMainWindow):
         self.study_log_label.setVisible(False)
         self.summary_metrics = _SummaryMetrics()
         self.diagram = RouteDiagramWidget()
+        self._schematic_dialog: SchematicDialog | None = None
         self.diagram_heading = QLabel()
         self.diagram_facts = QLabel()
         self.diagram_note = QLabel()
@@ -641,6 +648,31 @@ class MainWindow(QMainWindow):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.hide()
+        (
+            self.diagram_zoom_out_button,
+            self.diagram_zoom_reset_button,
+            self.diagram_zoom_in_button,
+            expand_btn,
+        ) = make_schematic_zoom_controls(
+            self.diagram, on_expand=self._open_schematic_dialog)
+        assert expand_btn is not None
+        self.diagram_expand_button = expand_btn
+        self.diagram_header_bar = QWidget()
+        header_row = QHBoxLayout(self.diagram_header_bar)
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(4)
+        header_row.addWidget(self.diagram_heading, 1)
+        header_row.addWidget(self.diagram_zoom_out_button)
+        header_row.addWidget(self.diagram_zoom_reset_button)
+        header_row.addWidget(self.diagram_zoom_in_button)
+        header_row.addWidget(self.diagram_expand_button)
+        self.diagram_header_bar.hide()
+        self._diagram_escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._diagram_escape_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._diagram_escape_shortcut.setEnabled(False)
+        self._diagram_escape_shortcut.activated.connect(self.diagram.reset_zoom)
+        self.diagram.zoom_changed.connect(
+            lambda _z: self._diagram_escape_shortcut.setEnabled(self.diagram.is_zoomed))
         self.wave_figure = Figure(figsize=(6, 2.5))
         # What the waveform last drew, so showing its tab can redraw it once
         # (see _apply_wave_layout: a hidden canvas must not be laid out).
@@ -724,7 +756,7 @@ class MainWindow(QMainWindow):
         schematic = QVBoxLayout(card)
         schematic.setContentsMargins(11, 8, 11, 8)
         schematic.setSpacing(3)
-        schematic.addWidget(self.diagram_heading)
+        schematic.addWidget(self.diagram_header_bar)
         schematic.addWidget(self.diagram, 1)
         schematic.addWidget(self.diagram_facts)
         schematic.addWidget(self.diagram_note)
@@ -2152,9 +2184,12 @@ class MainWindow(QMainWindow):
         self.diagram.set_data(diagram, state)
         self.export_schematic_button.setEnabled(diagram is not None)
         if diagram is None:
+            self.diagram_header_bar.hide()
             self.diagram_heading.hide()
             self.diagram_facts.hide()
             self.diagram_note.hide()
+            if self._schematic_dialog is not None:
+                self._schematic_dialog.close()
             total_h = max(480, self.right_splitter.height())
             self.right_splitter.setSizes([72, max(PANEL_MIN_HEIGHT, total_h - 72)])
             return
@@ -2168,9 +2203,15 @@ class MainWindow(QMainWindow):
         self.diagram_heading.setText(heading)
         self.diagram_facts.setText(" · ".join(diagram.facts))
         self.diagram_note.setText(" · ".join(diagram.notes))
+        self.diagram_header_bar.show()
         self.diagram_heading.show()
         self.diagram_facts.show()
         self.diagram_note.setVisible(bool(diagram.notes))
+        if self._schematic_dialog is not None:
+            self._schematic_dialog.diagram.set_data(diagram, state)
+            self._schematic_dialog.diagram.select_stage(self.diagram.selected_stage)
+            self._schematic_dialog.setWindowTitle(
+                f"Route schematic \u2014 {diagram.title}")
         if not had_diagram:
             total_h = max(780, self.right_splitter.height())
             wanted = min(430, max(360, int(total_h * 0.39)))
@@ -2681,6 +2722,35 @@ class MainWindow(QMainWindow):
         selected_files = dialog.selectedFiles()
         chosen = selected_files[0] if selected_files else ""
         return chosen, dialog.selectedNameFilter(), open_check.isChecked()
+
+    def _open_schematic_dialog(self) -> None:
+        data = self.diagram.data
+        if data is None:
+            return
+        if self._schematic_dialog is not None:
+            self._schematic_dialog.raise_()
+            self._schematic_dialog.activateWindow()
+            return
+        dialog = SchematicDialog(
+            data,
+            state=self.diagram.state,
+            selected_stage=self.diagram.selected_stage,
+            parent=self,
+        )
+        dialog.diagram.stage_selected.connect(self.diagram.select_stage)
+        self.diagram.stage_selected.connect(dialog.diagram.select_stage)
+
+        def _on_destroyed(_obj=None) -> None:
+            try:
+                self.diagram.stage_selected.disconnect(dialog.diagram.select_stage)
+            except (TypeError, RuntimeError):
+                pass
+            if self._schematic_dialog is dialog:
+                self._schematic_dialog = None
+
+        dialog.destroyed.connect(_on_destroyed)
+        self._schematic_dialog = dialog
+        dialog.show()
 
     def export_schematic_to(self, path: Path | str, *, theme_mode: str | None = None) -> None:
         """Export the current schematic to `path` (SVG or PNG)."""

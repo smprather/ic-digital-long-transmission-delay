@@ -35,7 +35,15 @@ from PyQt6.QtGui import (
     QPen,
 )
 from PyQt6.QtSvg import QSvgGenerator
-from PyQt6.QtWidgets import QSizePolicy, QWidget
+from PyQt6.QtWidgets import (
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from longhaul import outputs
 from longhaul.gui import format as gui_format
@@ -68,6 +76,10 @@ EXPORT_HEIGHT = 760
 MIN_DRAW_WIDTH = 920.0
 MIN_DRAW_HEIGHT_3LANE = 345.0
 MIN_DRAW_HEIGHT_5LANE = 380.0
+ZOOM_MIN = 1.0
+ZOOM_MAX = 4.0
+ZOOM_STEPS = (1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)
+_DRAG_THRESHOLD_PX = 4.0
 
 _POLARITY_WORDS = {
     "restorer": "polarity restored",
@@ -2501,6 +2513,7 @@ class RouteDiagramWidget(QWidget):
     """Interactive Overview + Zoom route schematic, theme-aware and accessible."""
 
     stage_selected = pyqtSignal(int)
+    zoom_changed = pyqtSignal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2511,6 +2524,12 @@ class RouteDiagramWidget(QWidget):
         self._name_scale = 1.0
         self._selected_stage = 1
         self._last_scene: SchematicScene | None = None
+        self._zoom = ZOOM_MIN
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._press_pos: QPointF | None = None
+        self._press_pan = (0.0, 0.0)
+        self._dragging = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
@@ -2525,15 +2544,83 @@ class RouteDiagramWidget(QWidget):
             self._state = "awaiting" if state == "current" else state
             self._selected_stage = 1
             self._last_scene = None
+            self.reset_zoom()
         else:
             self._state = state
             self._selected_stage = data.default_stage
+            self._clamp_pan()
         self._name_scale = NAME_SCALES[-1]
         minimum = 120 if data is None else ceil(self._needed(data.elided(2)))
         self.setMinimumWidth(minimum)
         self.updateGeometry()
         self._relayout()
         self._sync()
+
+    @property
+    def zoom(self) -> float:
+        return self._zoom
+
+    @property
+    def is_zoomed(self) -> bool:
+        return self._zoom > ZOOM_MIN + 1e-6
+
+    @property
+    def pan(self) -> tuple[float, float]:
+        return (self._pan_x, self._pan_y)
+
+    def set_zoom(self, factor: float, *, anchor: QPointF | None = None) -> None:
+        """Set view zoom relative to Fit (`1.0` = Fit, up to `ZOOM_MAX`)."""
+        new_zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(factor)))
+        if abs(new_zoom - ZOOM_MIN) <= 1e-6:
+            new_zoom = ZOOM_MIN
+        old_zoom = self._zoom
+        if abs(new_zoom - old_zoom) <= 1e-6:
+            return
+        if new_zoom == ZOOM_MIN:
+            self._pan_x = 0.0
+            self._pan_y = 0.0
+        else:
+            ax = self.width() / 2.0 if anchor is None else anchor.x()
+            ay = self.height() / 2.0 if anchor is None else anchor.y()
+            content_x = (self._pan_x + ax) / old_zoom
+            content_y = (self._pan_y + ay) / old_zoom
+            self._pan_x = content_x * new_zoom - ax
+            self._pan_y = content_y * new_zoom - ay
+        self._zoom = new_zoom
+        self._clamp_pan()
+        self._update_cursor()
+        self.zoom_changed.emit(self._zoom)
+        self.update()
+
+    def zoom_in(self, *, anchor: QPointF | None = None) -> None:
+        for step in ZOOM_STEPS:
+            if step > self._zoom + 1e-6:
+                self.set_zoom(step, anchor=anchor)
+                return
+        self.set_zoom(ZOOM_MAX, anchor=anchor)
+
+    def zoom_out(self, *, anchor: QPointF | None = None) -> None:
+        for step in reversed(ZOOM_STEPS):
+            if step < self._zoom - 1e-6:
+                self.set_zoom(step, anchor=anchor)
+                return
+        self.set_zoom(ZOOM_MIN, anchor=anchor)
+
+    def reset_zoom(self) -> None:
+        had_pan = self._pan_x != 0.0 or self._pan_y != 0.0
+        if self.is_zoomed or had_pan:
+            self._zoom = ZOOM_MIN
+            self._pan_x = 0.0
+            self._pan_y = 0.0
+            self._update_cursor()
+            self.zoom_changed.emit(self._zoom)
+            self.update()
+
+    def _clamp_pan(self) -> None:
+        max_x = max(0.0, float(self.width()) * (self._zoom - 1.0))
+        max_y = max(0.0, float(self.height()) * (self._zoom - 1.0))
+        self._pan_x = max(0.0, min(max_x, self._pan_x))
+        self._pan_y = max(0.0, min(max_y, self._pan_y))
 
     @property
     def data(self) -> RouteDiagramData | None:
@@ -2658,6 +2745,7 @@ class RouteDiagramWidget(QWidget):
         self.update()
 
     def resizeEvent(self, event) -> None:
+        self._clamp_pan()
         self._relayout()
         super().resizeEvent(event)
 
@@ -2665,19 +2753,43 @@ class RouteDiagramWidget(QWidget):
         self.update()
         super().changeEvent(event)
 
-    # -- interaction (click a stage in the overview to zoom it) -------------------
+    # -- interaction (click a stage in the overview to zoom it; drag/wheel to pan) --
+
+    def _to_scene_pos(self, pos: QPointF) -> QPointF:
+        return QPointF(
+            (pos.x() + self._pan_x) / self._zoom,
+            (pos.y() + self._pan_y) / self._zoom,
+        )
 
     def _stage_at(self, pos: QPointF) -> int | None:
         if self._last_scene is None:
             return None
+        scene_pos = self._to_scene_pos(pos)
         for stage, box in self._last_scene.stage_hitboxes:
-            if box.contains(pos):
+            if box.contains(scene_pos):
                 return stage
         return None
 
+    def _update_cursor(self, pos: QPointF | None = None) -> None:
+        if self._dragging:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if pos is not None and self._stage_at(pos) is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        self.setCursor(Qt.CursorShape.OpenHandCursor
+                       if self.is_zoomed else Qt.CursorShape.ArrowCursor)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            hit = self._stage_at(event.position())
+            pos = event.position()
+            if self.is_zoomed:
+                self._press_pos = pos
+                self._press_pan = (self._pan_x, self._pan_y)
+                self._dragging = False
+                event.accept()
+                return
+            hit = self._stage_at(pos)
             if hit is not None:
                 self.select_stage(hit)
                 event.accept()
@@ -2685,10 +2797,63 @@ class RouteDiagramWidget(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
-        hit = self._stage_at(event.position())
-        self.setCursor(Qt.CursorShape.PointingHandCursor
-                       if hit is not None else Qt.CursorShape.ArrowCursor)
+        pos = event.position()
+        if self._press_pos is not None and self.is_zoomed:
+            dx = pos.x() - self._press_pos.x()
+            dy = pos.y() - self._press_pos.y()
+            if self._dragging or math.hypot(dx, dy) >= _DRAG_THRESHOLD_PX:
+                self._dragging = True
+                self._pan_x = self._press_pan[0] - dx
+                self._pan_y = self._press_pan[1] - dy
+                self._clamp_pan()
+                self._update_cursor(pos)
+                self.update()
+                event.accept()
+                return
+        self._update_cursor(pos)
         super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
+            was_drag = self._dragging
+            self._press_pos = None
+            self._dragging = False
+            pos = event.position()
+            if not was_drag:
+                hit = self._stage_at(pos)
+                if hit is not None:
+                    self.select_stage(hit)
+            self._update_cursor(pos)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        if self._data is None:
+            super().wheelEvent(event)
+            return
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self.set_zoom(self._zoom * 1.25, anchor=event.position())
+            elif delta < 0:
+                self.set_zoom(self._zoom / 1.25, anchor=event.position())
+            event.accept()
+            return
+        if self.is_zoomed:
+            pixel = event.pixelDelta()
+            if not pixel.isNull():
+                dx, dy = float(pixel.x()), float(pixel.y())
+            else:
+                angle = event.angleDelta()
+                dx, dy = angle.x() / 3.0, angle.y() / 3.0
+            self._pan_x -= dx
+            self._pan_y -= dy
+            self._clamp_pan()
+            self.update()
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     # -- accessibility ------------------------------------------------------------
 
@@ -2728,6 +2893,10 @@ class RouteDiagramWidget(QWidget):
                              _STATE_MESSAGES.get(self._state, "awaiting a result \u2026"))
             painter.end()
             return
+        painter.setClipRect(self.rect())
+        if self.is_zoomed:
+            painter.translate(-self._pan_x, -self._pan_y)
+            painter.scale(self._zoom, self._zoom)
         self._last_scene = draw_schematic(
             painter, self._data, QRectF(0.0, 0.0, float(self.width()), float(self.height())),
             colors, selected_stage=self._selected_stage, font=self.font(),
@@ -2735,3 +2904,130 @@ class RouteDiagramWidget(QWidget):
             shown_override=self._shown,
         )
         painter.end()
+
+
+def make_schematic_zoom_controls(
+    diagram: RouteDiagramWidget,
+    *,
+    on_expand=None,
+) -> tuple[QToolButton, QToolButton, QToolButton, QToolButton | None]:
+    """Build compact `-` / `Fit` / `+` (and optional `Expand`) buttons bound to `diagram`."""
+    zoom_out_btn = QToolButton()
+    zoom_out_btn.setText("\u2212")
+    zoom_out_btn.setToolTip("Zoom out schematic (Ctrl+scroll down)")
+    zoom_out_btn.setAccessibleName("Zoom out schematic")
+    zoom_out_btn.setAutoRaise(False)
+    zoom_out_btn.clicked.connect(lambda: diagram.zoom_out())
+
+    reset_btn = QToolButton()
+    reset_btn.setText("Fit")
+    reset_btn.setMinimumWidth(46)
+    reset_btn.setToolTip("Reset schematic zoom to Fit (Esc when zoomed)")
+    reset_btn.setAccessibleName("Reset schematic zoom to Fit")
+    reset_btn.clicked.connect(diagram.reset_zoom)
+
+    zoom_in_btn = QToolButton()
+    zoom_in_btn.setText("+")
+    zoom_in_btn.setToolTip("Zoom in schematic (Ctrl+scroll up)")
+    zoom_in_btn.setAccessibleName("Zoom in schematic")
+    zoom_in_btn.clicked.connect(lambda: diagram.zoom_in())
+
+    expand_btn: QToolButton | None = None
+    if on_expand is not None:
+        expand_btn = QToolButton()
+        expand_btn.setText("Expand")
+        expand_btn.setToolTip("Open the schematic in a larger window")
+        expand_btn.setAccessibleName("Expand schematic")
+        expand_btn.clicked.connect(on_expand)
+
+    for btn in (zoom_out_btn, reset_btn, zoom_in_btn, *(
+        (expand_btn,) if expand_btn is not None else ()
+    )):
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def sync(factor: float) -> None:
+        zoomed = factor > ZOOM_MIN + 1e-6
+        reset_btn.setText(f"{round(factor * 100)}%" if zoomed else "Fit")
+        reset_btn.setEnabled(zoomed)
+        zoom_out_btn.setEnabled(zoomed)
+        zoom_in_btn.setEnabled(factor < ZOOM_MAX - 1e-6)
+
+    diagram.zoom_changed.connect(sync)
+    sync(diagram.zoom)
+    return zoom_out_btn, reset_btn, zoom_in_btn, expand_btn
+
+
+class SchematicDialog(QDialog):
+    """Expanded schematic viewer with zoom, pan, stage selection, and Esc handling."""
+
+    def __init__(
+        self,
+        data: RouteDiagramData,
+        *,
+        state: str = "current",
+        selected_stage: int | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Route schematic \u2014 {data.title}")
+        self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        self.diagram = RouteDiagramWidget(self)
+        self.diagram.set_data(data, state)
+        if selected_stage is not None:
+            self.diagram.select_stage(selected_stage)
+
+        heading = QLabel(f"{data.title} \u00b7 {data.subtitle}")
+        heading.setProperty("role", "heading")
+        zoom_out_btn, reset_btn, zoom_in_btn, _ = make_schematic_zoom_controls(
+            self.diagram)
+        close_btn = QToolButton()
+        close_btn.setText("Close")
+        close_btn.setToolTip("Close expanded schematic (Esc)")
+        close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close_btn.clicked.connect(self.close)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
+        header.addWidget(heading, 1)
+        header.addWidget(zoom_out_btn)
+        header.addWidget(reset_btn)
+        header.addWidget(zoom_in_btn)
+        header.addWidget(close_btn)
+
+        facts = QLabel(" \u00b7 ".join(data.facts))
+        facts.setProperty("role", "muted")
+        facts.setWordWrap(True)
+        note = QLabel(" \u00b7 ".join(data.notes))
+        note.setProperty("role", "warning")
+        note.setWordWrap(True)
+        note.setVisible(bool(data.notes))
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+        layout.addLayout(header)
+        layout.addWidget(self.diagram, 1)
+        layout.addWidget(facts)
+        layout.addWidget(note)
+
+        # Size comfortably in landscape so Overview + Zoom headers never elide.
+        target_w, target_h = 1280, 740
+        if parent is not None:
+            target_w = max(1265, min(1400, int(parent.width() * 1.15)))
+            target_h = max(560, min(760, int(parent.height() * 0.96)))
+        screen = self.screen() or (parent.screen() if parent is not None else None)
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(target_w, avail.width() - 40)
+            target_h = min(target_h, avail.height() - 60)
+        self.resize(max(640, target_w), max(420, target_h))
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self.diagram.is_zoomed:
+            self.diagram.reset_zoom()
+            event.accept()
+            return
+        super().keyPressEvent(event)

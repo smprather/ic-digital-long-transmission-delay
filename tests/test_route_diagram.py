@@ -955,3 +955,130 @@ def test_the_cg_footnote_names_the_plane_on_each_side(pdk):
     assert data is not None
     names = [name for name, _value in data.cg_split]
     assert names == ["Metal3 below", "TopMetal1 above", "substrate"]
+
+
+def test_diagram_zoom_controls_pan_and_stage_hit_testing(qtbot, pdk):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+
+    from longhaul.gui.route_diagram import make_schematic_zoom_controls
+
+    data = RouteDiagramData.from_result(pdk, make_result(pdk, 5))
+    widget = RouteDiagramWidget()
+    qtbot.addWidget(widget)
+    widget.set_data(data, state="current")
+    widget.resize(1000, 400)
+    zoom_out_btn, reset_btn, zoom_in_btn, expand_btn = make_schematic_zoom_controls(widget)
+    assert expand_btn is None
+    assert not zoom_out_btn.isEnabled()
+    assert not reset_btn.isEnabled()
+    assert reset_btn.text() == "Fit"
+    assert zoom_in_btn.isEnabled()
+
+    with qtbot.waitExposed(widget):
+        widget.show()
+    qtbot.waitUntil(lambda: widget.scene is not None, timeout=5000)
+
+    zoom_in_btn.click()
+    assert widget.zoom == 1.25
+    assert widget.is_zoomed
+    assert reset_btn.text() == "125%"
+    assert reset_btn.isEnabled()
+    assert zoom_out_btn.isEnabled()
+
+    # Clicking a stage while zoomed and panned still resolves through the view transform.
+    zoom_in_btn.click()
+    assert widget.zoom == 1.5
+    boxes = dict(widget.scene.stage_hitboxes)
+    center = boxes[4].center()
+    # Center the view on stage 4 via set_zoom anchor math, or directly click transformed pos.
+    pan_x, pan_y = widget.pan
+    click_x = int(center.x() * widget.zoom - pan_x)
+    click_y = int(center.y() * widget.zoom - pan_y)
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier,
+                       QPoint(click_x, click_y))
+    qtbot.waitUntil(lambda: widget.selected_stage == 4, timeout=5000)
+
+    # Dragging pans and clamps inside widget bounds.
+    start = QPoint(200, 200)
+    QTest.mousePress(widget, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    QTest.mouseMove(widget, QPoint(140, 170))
+    QTest.mouseRelease(widget, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(140, 170))
+    px, py = widget.pan
+    assert 0.0 <= px <= widget.width() * (widget.zoom - 1.0)
+    assert 0.0 <= py <= widget.height() * (widget.zoom - 1.0)
+
+    reset_btn.click()
+    assert widget.zoom == 1.0
+    assert widget.pan == (0.0, 0.0)
+    assert not widget.is_zoomed
+    assert reset_btn.text() == "Fit"
+
+
+def test_schematic_dialog_esc_unzooms_before_closing(qtbot, pdk):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    from longhaul.gui.route_diagram import SchematicDialog
+
+    data = RouteDiagramData.from_result(pdk, make_result(pdk, 5))
+    dialog = SchematicDialog(data, state="current", selected_stage=2)
+    qtbot.addWidget(dialog)
+    with qtbot.waitExposed(dialog):
+        dialog.show()
+
+    dialog.diagram.zoom_in()
+    assert dialog.diagram.is_zoomed
+
+    # First Esc un-zooms without closing the dialog.
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    assert not dialog.diagram.is_zoomed
+    assert dialog.isVisible()
+
+    # Second Esc (already at Fit) closes the dialog.
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=5000)
+
+
+def test_main_window_schematic_zoom_expand_and_esc(qtbot, gui_tech, pdk):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    from helpers import keep_alive
+    from longhaul.gui.main_window import MainWindow
+
+    result = make_result(pdk, 5)
+    w = MainWindow(gui_tech, solve_fn=lambda *a, **k: result, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    with qtbot.waitExposed(w):
+        w.show()
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
+
+    assert w.diagram_header_bar.isVisible()
+    assert w.diagram_zoom_in_button.isEnabled()
+    assert not w.diagram_zoom_out_button.isEnabled()
+    assert not w._diagram_escape_shortcut.isEnabled()
+
+    w.diagram_zoom_in_button.click()
+    assert w.diagram.is_zoomed
+    assert w._diagram_escape_shortcut.isEnabled()
+
+    # Esc un-zooms the inline schematic.
+    w._diagram_escape_shortcut.activated.emit()
+    assert not w.diagram.is_zoomed
+    assert not w._diagram_escape_shortcut.isEnabled()
+
+    # Expand opens a synced dialog and mirrors stage selection.
+    w.diagram_expand_button.click()
+    dlg = w._schematic_dialog
+    assert dlg is not None and dlg.isVisible()
+    dlg.diagram.select_stage(4)
+    assert w.diagram.selected_stage == 4
+    w.diagram.select_stage(2)
+    assert dlg.diagram.selected_stage == 2
+    dlg.diagram.zoom_in()
+    QTest.keyClick(dlg, Qt.Key.Key_Escape)
+    assert not dlg.diagram.is_zoomed and dlg.isVisible()
+    QTest.keyClick(dlg, Qt.Key.Key_Escape)
+    qtbot.waitUntil(lambda: w._schematic_dialog is None, timeout=5000)
