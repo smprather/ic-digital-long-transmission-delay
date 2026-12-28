@@ -63,6 +63,11 @@ NAME_SCALES = (1.0, 0.9, 0.8, 0.7)
 # Default presentation slide size for PNG/SVG exports.
 EXPORT_WIDTH = 1280
 EXPORT_HEIGHT = 760
+# Minimum virtual canvas size at which the Overview + Zoom labels stay legible;
+# smaller widgets lay out at this size (preserving aspect) and scale uniformly.
+MIN_DRAW_WIDTH = 920.0
+MIN_DRAW_HEIGHT_3LANE = 345.0
+MIN_DRAW_HEIGHT_5LANE = 380.0
 
 _POLARITY_WORDS = {
     "restorer": "polarity restored",
@@ -1870,8 +1875,20 @@ def draw_schematic(
     if fill_background:
         painter.fillRect(QRectF(0.0, 0.0, rect.width(), rect.height()), colors.bg)
 
+    min_h = MIN_DRAW_HEIGHT_5LANE if (data.left_has_outer or data.right_has_outer) else MIN_DRAW_HEIGHT_3LANE
+    fit_s = 1.0
+    virt_w = rect.width()
+    virt_h = rect.height()
+    if rect.width() > 0.0 and rect.height() > 0.0 and (
+        rect.width() < MIN_DRAW_WIDTH or rect.height() < min_h
+    ):
+        fit_s = min(rect.width() / MIN_DRAW_WIDTH, rect.height() / min_h)
+        virt_w = rect.width() / fit_s
+        virt_h = rect.height() / fit_s
+        painter.scale(fit_s, fit_s)
+
     scene = build_schematic_scene(
-        data, rect.width(), rect.height(),
+        data, virt_w, virt_h,
         selected_stage=selected_stage,
         show_header=show_header,
         interactive_hint=interactive_hint,
@@ -1879,7 +1896,7 @@ def draw_schematic(
     )
 
     # Scale typography smoothly between compact widget (~300px tall) and slide (~760px tall).
-    scale = max(0.86, min(1.22, rect.height() / 360.0))
+    scale = max(0.86, min(1.22, virt_h / 360.0))
     f_header = _make_font(font, 1.32 * scale, bold=True)
     f_sub = _make_font(font, 0.88 * scale)
     f_label = _make_font(font, 0.86 * scale)
@@ -2308,6 +2325,29 @@ def draw_schematic(
             )
 
     painter.restore()
+    if fit_s != 1.0:
+        scene = replace(
+            scene,
+            width=scene.width * fit_s,
+            height=scene.height * fit_s,
+            items=tuple(
+                replace(
+                    item,
+                    x=item.x * fit_s,
+                    y=item.y * fit_s,
+                    width=item.width * fit_s,
+                    height=item.height * fit_s,
+                    x2=None if item.x2 is None else item.x2 * fit_s,
+                    y2=None if item.y2 is None else item.y2 * fit_s,
+                )
+                for item in scene.items
+            ),
+            stage_hitboxes=tuple(
+                (st, QRectF(box.x() * fit_s, box.y() * fit_s,
+                            box.width() * fit_s, box.height() * fit_s))
+                for st, box in scene.stage_hitboxes
+            ),
+        )
     return scene
 
 
