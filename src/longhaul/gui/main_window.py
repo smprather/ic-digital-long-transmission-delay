@@ -2246,7 +2246,9 @@ class MainWindow(QMainWindow):
                     f"{result.seconds:.1f} s"), False
         if state == "cannot_meet":
             if result.best_n is None:
-                return "cannot meet: no stage count was tried", False
+                why = next((w for w in result.warnings
+                            if w.startswith("no stage count can meet")), None)
+                return f"cannot meet: {why or 'no stage count was tried'}", False
             return (f"cannot meet: best "
                     f"{gui_format.count_noun(result.best_n, 'stage')}, "
                     f"worst {gui_format.format_time(result.best_worst_tran_s)}"), False

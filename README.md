@@ -334,6 +334,10 @@ rc:
 simulated: 0, cached: 12, seconds: 0.03431
 ```
 
+The `log:` line is printed before the solve starts. While it runs, progress
+lines go to stderr (preparing, the stage counts being simulated, and each
+one's worst transition), so stdout holds only the log line and the result.
+
 (The numbers above are illustrative; labels and group order match the current
 text summary.) Within one run, probes are cached and reused; separate CLI
 invocations create isolated run directories. Change any scalar `RouteInputs`
@@ -715,6 +719,17 @@ cached results (`cache/seed-probes/`), including from `gui --cache-from`.
 A backend that cannot run `very_low` runs the same W-ary search at configured
 accuracy first with one INFO log line naming why.
 
+A very tight limit is checked before any of that. When the limit is below ten
+times the cell's own `ln 9 · R_drive · C_in`, one stage with `length_um /
+max_stages` of wire is simulated: the fastest stage any count can have. If it
+already takes more than twice the limit, the result is `cannot_meet` at once,
+with a warning naming that stage's transition. Nothing else is simulated, so
+there is no best count.
+
+A solve reports what it is doing while it runs (the CLI on stderr, the GUI in
+its status bar): the counts being simulated and each one's worst transition,
+with the coarse pass's lines marked `coarse search:`.
+
 While no probed count is feasible, the infeasible counts are holes rather than
 bounds: the coarse pass refines the largest gaps (W counts per round) until a
 feasible count appears or every gap is at most 4 counts. If still no count is
@@ -725,8 +740,8 @@ count with the smallest worst transition and `max_stages`. Both verified counts
 failing decides `cannot_meet`; a verified count that is feasible (the
 all-infeasible case) or passes (the feasible-but-none-passing case) falls back
 to the full configured search. The solve record carries
-`fast_seed.decision` (`coarse_start`, `coarse_cannot_meet`, or
-`configured_search`) and the verified counts (`fast_seed.verified_counts`).
+`fast_seed.decision` (`coarse_start`, `coarse_cannot_meet`, `below_one_stage`,
+or `configured_search`) and the verified counts (`fast_seed.verified_counts`).
 
 The coarse pass also hands the configured solver the worst stage transition
 it measured at every N it probed (`fast_seed.tran_worst_s`). A configured
@@ -765,7 +780,7 @@ bracket's high end, the smallest verified count after a coarse cannot-meet, or
 1 when no coarse pass started the configured search).
 
 `solve.max_stages` caps the search; when nothing passes, the result is
-`cannot_meet` with the best `N` found.
+`cannot_meet` with the best `N` found (none when the limit was below one stage).
 [Transient backend accuracy guide](docs/transient-backend-guide.md)
 
 ### Cell variation

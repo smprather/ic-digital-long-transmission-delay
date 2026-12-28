@@ -424,20 +424,23 @@ def _run_cancellable[T](work: Callable[[CancelToken], T]) -> tuple[T | None, boo
     return box.get("result"), state["interrupted"]
 
 
+def _say_progress(message: str) -> None:
+    """One line of what a running solve is doing; stdout stays the result."""
+    print(message, file=sys.stderr, flush=True)
+
+
 def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                sigma: float | None = None) -> tuple[SolveResult | None, bool]:
     """Run solve in a worker thread; on Ctrl-C cancel it and wait. Returns (result, interrupted)."""
-    if sigma is None:
-        return _run_cancellable(lambda cancel: solve(tech, route, max_tran_ns, cancel=cancel))
     return _run_cancellable(lambda cancel: solve(tech, route, max_tran_ns, cancel=cancel,
-                                                 sigma=sigma))
+                                                 progress=_say_progress, sigma=sigma))
 
 
 def _run_accurate(tech: Tech, route: RouteInputs, max_tran_ns: float,
                   sigma: float | None = None) -> tuple[AccurateComparison | None, bool]:
     """`_run_solve` for the accurate comparison."""
-    return _run_cancellable(lambda cancel: accurate_solve(tech, route, max_tran_ns,
-                                                          cancel=cancel, sigma=sigma))
+    return _run_cancellable(lambda cancel: accurate_solve(
+        tech, route, max_tran_ns, cancel=cancel, sigma=sigma, progress=_say_progress))
 
 
 def _print_summary(result: SolveResult, stream=None) -> None:
@@ -465,7 +468,9 @@ def _print_summary(result: SolveResult, stream=None) -> None:
         say(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")
     elif result.status == "cannot_meet":
         if result.best_worst_tran_s is None:
-            say("best: no feasible stage count")
+            searched = (result.fast_seed is None
+                        or result.fast_seed.decision != "below_one_stage")
+            say(f"best: {'no feasible stage count' if searched else 'not searched'}")
         else:
             say(f"best: {result.best_n} stages, worst transition "
                 f"{result.best_worst_tran_s * 1e9:.4g} ns")
@@ -499,12 +504,14 @@ def _solve(args) -> int:
         route = resolve_config_planes(route, tech.cfg, tech.stack, given)
         if "via_cuts" not in given:
             route = promote_via_cuts(tech.cfg, tech.stack, route)
+        # JSON mode keeps stdout to one document; the human rendering goes to stderr.
+        # The log path comes before the solve, so it can be followed while it runs.
+        if (log_path := _active_log(args)) is not None:
+            print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout,
+                  flush=True)
         if getattr(args, "accurate", False):
             return _print_accurate(args, *_run_accurate(tech, route, max_tran_ns, sigma=sigma))
         result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
-        # JSON mode keeps stdout to one document; the human rendering goes to stderr.
-        if (log_path := _active_log(args)) is not None:
-            print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
         if args.json and result is not None:
             print(json.dumps(result.to_json(), indent=2))
         if result is not None:
@@ -518,8 +525,6 @@ def _solve(args) -> int:
 
 def _print_accurate(args, comparison: AccurateComparison | None, interrupted: bool) -> int:
     """`solve --accurate`: the comparison table, or its JSON with the table on stderr."""
-    if (log_path := _active_log(args)) is not None:
-        print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
     if comparison is None:
         return 130
     if args.json:

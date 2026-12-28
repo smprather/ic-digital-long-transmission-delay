@@ -348,7 +348,7 @@ def test_progress(tmp_tech, route, monkeypatch):
     msgs = []
     solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020, progress=msgs.append,
           simulate_fn=fake({1: 10, 2: 10}))
-    assert "probing N=1..4" in msgs
+    assert "simulating N=1..4" in msgs
     assert any(m.startswith("N=1: worst") for m in msgs)
 
 
@@ -1326,9 +1326,9 @@ def test_preparation_and_probing_are_distinct_progress_phases(tmp_tech, route):
     solve(tmp_tech, route, 0.020, progress=messages.append,
           simulate_fn=fake({1: 10, 2: 10}))
     assert any(m.startswith("preparing:") for m in messages)
-    assert any(m.startswith("probing") for m in messages)
+    assert any(m.startswith("simulating") for m in messages)
     assert messages.index(next(m for m in messages if m.startswith("preparing:"))) < (
-        messages.index(next(m for m in messages if m.startswith("probing"))))
+        messages.index(next(m for m in messages if m.startswith("simulating"))))
 
 
 # --- Task 8: the scan stops dispatching once a winner is certifiable ---------

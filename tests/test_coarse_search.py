@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+import re
 import threading
 from pathlib import Path
 from typing import Any, cast
@@ -16,6 +17,7 @@ from longhaul.lsf import LsfExecutor, Scheduler
 from longhaul.model import default_route, end_spec
 from longhaul.ngspice import RunOutput
 from longhaul.probe import ProbeLedger
+from longhaul.solve import solve
 
 _ANY: Any = None
 
@@ -119,6 +121,52 @@ def test_a_failed_coarse_probe_keeps_its_logs_and_falls_back(tech, tmp_path):
     assert seed(cell, tech.wire(route), route, 0.5, 12) is None
     assert "coarse deck failed" in (seed.fallback or "")
     assert list(directory.rglob("n.log"))  # kept for the report
+
+
+@pytest.mark.slow
+def test_the_seed_reports_each_coarse_simulation(tech, tmp_path):
+    """The coarse pass is the long part of a tight solve; it must not be silent."""
+    route = dataclasses.replace(_route(tech), length_um=2468.0)
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    said = []
+    seed = FastStageSeed(tech, tmp_path / "seed", progress=said.append)
+    assert seed(cell, tech.wire(route), route, 0.5, 12) is not None, seed.fallback
+    assert any(m.startswith("coarse search: simulating N=") for m in said), said
+    assert any(re.match(r"coarse search: N=\d+: worst \d", m) for m in said), said
+
+
+@pytest.mark.slow
+def test_a_limit_far_below_one_stage_is_answered_by_one_simulation(tech, tmp_path):
+    route = dataclasses.replace(_route(tech), length_um=2469.0)
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    measure_drive_ohms(tech, cell)
+    executor = _Recording(LocalExecutor(tech.transient_backend, client=tech.client()))
+    seed = FastStageSeed(tech, tmp_path / "seed", executor=executor)
+    plan = seed(cell, tech.wire(route), route, 0.001, 12)
+    assert plan is not None, seed.fallback
+    assert len(executor.jobs) == 1
+    assert seed.probes == [1]
+    # One stage with a twelfth of the route: the fastest stage the solve allows.
+    assert plan.fastest_stage_s is not None and plan.fastest_stage_s > 2 * 0.001e-9
+    assert plan.stage_um == pytest.approx(2469.0 / 12)
+
+
+@pytest.mark.slow
+def test_solve_says_why_an_impossible_limit_was_not_searched(tech):
+    route = dataclasses.replace(_route(tech), length_um=2470.0)
+    said = []
+    result = solve(tech, route, 0.001, progress=said.append)
+    assert result.status == "cannot_meet" and result.best_n is None
+    assert result.fast_seed is not None
+    assert result.fast_seed.decision == "below_one_stage"
+    assert result.probe_keys == ()  # nothing was simulated at full accuracy
+    # The check is what this solve did: a sweep must not count it as a cache hit.
+    assert (result.simulated, result.cached) == (1, 0)
+    again = solve(tech, route, 0.001)
+    assert (again.simulated, again.cached) == (0, 1)
+    warning, = [w for w in result.warnings if "no stage count can meet" in w]
+    assert re.search(r"can meet 0\.001 ns: one stage with [\d.]+ um of wire "
+                     r"already takes [\d.]+ ns", warning), warning
 
 
 def test_a_coarse_spectre_job_round_trips_through_the_farm_as_its_coarse_backend(
@@ -244,8 +292,12 @@ def test_seed_key_tracks_extra_includes_and_their_dependencies(pdk, tmp_path):
 
 
 def test_attached_caches_are_read_for_coarse_seeds_without_writing(
-        pdk, tmp_path):
+        pdk, tmp_path, monkeypatch):
     import json
+
+    # The one-stage check for a tight limit is another cached coarse deck; this
+    # test fills the cache with the search's decks only.
+    monkeypatch.setattr("longhaul.coarse_search._ASK_ONE_STAGE", 0.0)
 
     from helpers import cycle_values, fake_tech
 

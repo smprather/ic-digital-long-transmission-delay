@@ -583,6 +583,16 @@ def test_cannot_meet_with_no_best_does_not_raise(qtbot, gui_tech):
                     timeout=15000)
 
 
+def test_a_limit_below_one_stage_is_explained_in_the_status(qtbot, gui_tech):
+    why = "no stage count can meet 0.001 ns: one stage with 78 um of wire already takes 0.14 ns"
+
+    def hopeless(tech, route, max_tran_ns, cancel=None, progress=None):
+        return dataclasses.replace(canned(route, max_tran_ns, "cannot_meet"),
+                                   best_n=None, best_worst_tran_s=None, warnings=(why,))
+    w = window(qtbot, gui_tech, hopeless)
+    qtbot.waitUntil(lambda: w.status_text() == f"cannot meet: {why}", timeout=15000)
+
+
 def test_cannot_meet_clears_old_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech,
                scaled_solver(lambda route: "met" if route.length_um == 5000.0

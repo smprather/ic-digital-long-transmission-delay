@@ -45,8 +45,8 @@ class FastSeedEvaluation:
     fallback: str | None
     configured_met: bool | None
     configured_min_n: int | None
-    # Which path decided a coarse handover (`coarse_start`,
-    # `coarse_cannot_meet`, or `configured_search`), and the configured counts
+    # Which path decided a coarse handover (`coarse_start`, `coarse_cannot_meet`,
+    # `below_one_stage`, or `configured_search`), and the configured counts
     # verified for a coarse cannot-meet.
     decision: str | None = None
     verified_counts: tuple[int, ...] = ()
@@ -252,8 +252,8 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                     launched.append(n)
                 if say is not None and launched:
                     first, last = min(launched), max(launched)
-                    say(f"probing N={first}" if first == last
-                        else f"probing N={first}..{last}")
+                    say(f"simulating N={first}" if first == last
+                        else f"simulating N={first}..{last}")
             if not pending:
                 break
             wait([future for future, _ in pending.values()], return_when=FIRST_COMPLETED)
@@ -717,8 +717,8 @@ def _dispatch_round(jobs, *, slots: int, cancel: CancelToken | None, stop,
                 ns = [key for key in launched if isinstance(key, int)]
                 if ns:
                     first, last = min(ns), max(ns)
-                    say(f"probing N={first}" if first == last
-                        else f"probing N={first}..{last}")
+                    say(f"simulating N={first}" if first == last
+                        else f"simulating N={first}..{last}")
             if not pending:
                 break
             wait([f for f, _ in pending.values()], return_when=FIRST_COMPLETED)
@@ -1270,9 +1270,11 @@ def _solve_impl(tech: Tech, route: RouteInputs, max_tran_ns: float,
     coarse_n = None
     coarse_verify: tuple[int, ...] = ()
     coarse_all_infeasible = False
+    fastest_stage_s: float | None = None  # set when no count can meet the limit
     if seed_fn is not None and wire is not None and not (cancel and cancel.cancelled):
         requested = seed_fn(cell, wire, route, max_tran_ns, max_stages)
         if requested is not None:
+            fastest_stage_s = getattr(requested, "fastest_stage_s", None)
             if hasattr(requested, "verify"):
                 coarse_verify = tuple(int(n) for n in getattr(requested, "verify", ()))
                 coarse_all_infeasible = bool(getattr(requested, "all_infeasible", False))
@@ -1317,7 +1319,15 @@ def _solve_impl(tech: Tech, route: RouteInputs, max_tran_ns: float,
     width = max(batch, int(getattr(tech.cfg, "probe_window", 2)))
     polarity_cache: dict = {}
     decision = None
-    if coarse_verify:
+    if fastest_stage_s is not None:
+        status, chosen, error, error_logs = "cannot_meet", None, None, ()
+        decision = "below_one_stage"
+        message = (f"no stage count can meet {max_tran_ns:g} ns: one stage with "
+                   f"{requested.stage_um:.3g} um of wire already takes "
+                   f"{fastest_stage_s * 1e9:.3g} ns")
+        warnings.append(message)
+        log.info(message)
+    elif coarse_verify:
         to_verify = [n for n in coarse_verify if n not in done and n not in failures]
         cancelled = False
         if to_verify:
@@ -1493,6 +1503,10 @@ def _solve_impl(tech: Tech, route: RouteInputs, max_tran_ns: float,
         cached = sum(p.cached for p in probes)
         # A cached probe reports the runs that produced it; count only this solve's.
         ngspice_runs = sum(p.ngspice_runs for p in probes if not p.cached)
+
+    if decision == "below_one_stage" and fast_seed is not None:
+        # Only the check ran, so it is what this solve did.
+        simulated, cached = len(fast_seed.probes), fast_seed.cached
 
     result = SolveResult(
         route=route, max_tran_s=max_tran_s, status=status,

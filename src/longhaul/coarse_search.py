@@ -52,15 +52,28 @@ class CoarsePlan:
     configured counts to verify before deciding cannot_meet (path
     `coarse_cannot_meet`); `all_infeasible` says the coarse pass saw no
     feasible count, so any feasible verified count disagrees and falls back to
-    the full configured search.
+    the full configured search. `fastest_stage_s` says nothing needs searching:
+    one stage with `stage_um` of wire already takes too long for the limit.
     """
     start_n: int | None = None
     verify: tuple[int, ...] = ()
     all_infeasible: bool = False
+    fastest_stage_s: float | None = None
+    stage_um: float | None = None
+
+
+# A limit this many times the cell's own `ln 9 * R * Cin` is never impossible
+# enough to be worth asking about.
+_ASK_ONE_STAGE = 10.0
+# How far over the limit one minimal stage must be before the search is skipped:
+# wide, so that only a plainly impossible limit is answered this way.
+_ONE_STAGE_MARGIN = 2.0
+_STEP_CELLS = 4.0  # the check's step: a third of the cell's `ln 9 * R * Cin`
 
 
 def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *,
-              mesh_pieces: int | None = 2, executor=None, progress=None, cancel=None):
+              mesh_pieces: int | None = 2, executor=None, progress=None, cancel=None,
+              step_ns: float | None = None):
     # Resolve all crossing times from the full two-cycle stimulus. Mesh landmarks
     # still include staggered repeater positions and the configured shield taps.
     cfg = (tech.cfg if mesh_pieces is None else
@@ -80,7 +93,8 @@ def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *,
                       waveform=(), header=(), include_notes=(), model_note="",
                       nodeset_note=(), tran_note=(), measure_notes=())
     backend = tech.transient_backend
-    deck = backend.build_search_deck(cfg, circuit, max_tran_ns=limit_ns,
+    # The stimulus above follows the limit; `step_ns` only sizes the time step.
+    deck = backend.build_search_deck(cfg, circuit, max_tran_ns=step_ns or limit_ns,
                                      accuracy=AccuracyMode.VERY_LOW)
     if deck.accuracy != AccuracyMode.VERY_LOW:
         raise ConfigError(f"{backend.name} did not apply very_low search accuracy")
@@ -253,10 +267,12 @@ class FastStageSeed:
                     return None
             timing = CycleTiming(QUIET_S, route.sides.period_ns * 1e-9)
 
-            def seed_probe(tech, _route, n, cancel, *, ledger=None, **_kwargs):
-                deck = slew_deck(tech, reduced, wire, end, netlists, n, limit_ns,
-                                 mesh_pieces=self.mesh_pieces, executor=self.executor,
-                                 progress=self.progress, cancel=cancel)
+            def seed_probe(tech, _route, n, cancel, *, ledger=None,
+                           stage_route=None, step_ns=None, **_kwargs):
+                deck = slew_deck(tech, stage_route or reduced, wire, end, netlists, n,
+                                 limit_ns, mesh_pieces=self.mesh_pieces,
+                                 executor=self.executor, progress=self.progress,
+                                 cancel=cancel, step_ns=step_ns)
                 args = backend.args_for_deck(deck)
                 key = seed_key(tech, deck, args)
                 path = cache / f"{key}.json"
@@ -285,15 +301,25 @@ class FastStageSeed:
                     probe = SlewProbe(n, worst / deck.derate, None)
                 measured = (probe.slew_s if math.isfinite(probe.slew_s)
                             else probe.partial_slew_s)
-                if measured is not None and math.isfinite(measured) and measured > 0:
+                if (stage_route is None and measured is not None
+                        and math.isfinite(measured) and measured > 0):
                     self.tran_worst_s[n] = measured
                 return probe
+
+            impossible = self._one_stage_over(
+                cell, reduced, limit_ns, max_stages, seed_probe)
+            if impossible is not None:
+                return impossible
+
+            def heard(n, probe):
+                self._say(f"N={n}: infeasible" if probe.infeasible is not None
+                          else f"N={n}: worst {probe.slew_s * 1e9:.3f} ns")
 
             done, failures = {}, {}
             status, chosen, error, _logs = _wary_search(
                 tech, route, limit_ns * 1e-9, limit_ns, max_stages, self.width,
                 self.cancel, seed_probe, self.ledger, done, failures,
-                lambda *_: None, None, None,
+                lambda *_: None, heard, self._say,
                 on_warning=self.warnings.append, slots=self.slots,
             )
             if status == "met":
@@ -313,6 +339,37 @@ class FastStageSeed:
             self.keep_directory = True
             self._unavailable(str(error))
         return None
+
+    def _say(self, message: str) -> None:
+        if self.progress is not None:
+            self.progress(f"coarse search: {message}")
+
+    def _one_stage_over(self, cell, route, limit_ns, max_stages,
+                        seed_probe) -> CoarsePlan | None:
+        """A plan that skips the search when no stage count can meet the limit.
+
+        One stage with the shortest wire `max_stages` allows is the fastest stage
+        any count can have. Every count pays for its own long simulations, so a
+        limit far below that stage is answered by this one.
+        """
+        ohms = measure_drive_ohms(self.tech, cell, cancel=self.cancel,
+                                  executor=self.executor, progress=self.progress)
+        cell_ns = math.log(9) * ohms * cell.input_cap_f * 1e9
+        if limit_ns >= _ASK_ONE_STAGE * cell_ns:
+            return None
+        stage_um = route.length_um / max_stages
+        try:
+            # A step sized by the cell, not by the limit: a stage is never much
+            # faster than its cell, and a tiny limit would mean a huge deck.
+            probe = seed_probe(self.tech, route, 1, self.cancel, ledger=self.ledger,
+                               stage_route=replace(route, length_um=stage_um),
+                               step_ns=max(limit_ns, _STEP_CELLS * cell_ns))
+        except SimulationFailed as error:
+            logger("solve").info("one-stage check failed; searching: %s", error)
+            return None
+        if probe.infeasible is not None or probe.slew_s <= _ONE_STAGE_MARGIN * limit_ns * 1e-9:
+            return None
+        return CoarsePlan(fastest_stage_s=probe.slew_s, stage_um=stage_um)
 
     def _run(self, deck, key, args, n, ledger, cancel) -> dict[str, float]:
         """Run one coarse deck through the executor, recording its launch and

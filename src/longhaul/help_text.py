@@ -39,9 +39,11 @@ backup. --opt FILE and --sweep FILE are also validated and planned against
 --config, so domain errors (including a free/swept routing layer that a
 concrete Metal below or above would narrow) are reported with exit 2.""",
     "solve": f"""\
-Prints the result summary to stdout and the log: line first. With --json,
-stdout carries only the JSON document (json.loads works); the summary and
-log: line go to stderr. Exit 0 for met and for cannot_meet.
+Prints the log: line first, then the result summary, to stdout. While it
+runs, progress lines (preparing, the stage counts being simulated and each
+one's worst transition) go to stderr. With --json, stdout carries only the
+JSON document (json.loads works); the summary and log: line go to stderr.
+Exit 0 for met and for cannot_meet.
 {_LOG_LINE}
 Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError; 2 bad
 --set/--max-tran-ns/--solve input, RouteError, OSError or argparse error;
@@ -69,8 +71,10 @@ other run at once, as many as the solve has slots for (at least
 cancelled. The quick pass's measured transitions also set the automatic time
 step (solve.tran_step_divisor) and wire mesh (path.mesh,
 path.mesh_rc_fraction). A backend that cannot run `very_low` makes the quick
-pass at configured accuracy and says why in one INFO log line. README "The
-stage-count search" describes it in full.""",
+pass at configured accuracy and says why in one INFO log line. A limit that
+even one stage with the shortest wire misses by twice is answered cannot_meet
+at once, with a warning and no best count. README "The stage-count search"
+describes it in full.""",
     "calibrate": f"""\
 Calibrates solve.tran_step_divisor and path.mesh_rc_fraction for each
 routing layer against a fine reference (divisor 200, mesh_rc_fraction

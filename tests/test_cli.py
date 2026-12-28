@@ -1,5 +1,6 @@
 import _thread
 import csv
+import dataclasses
 import json
 import sys
 import time
@@ -158,7 +159,8 @@ def _canned_comparison(route, max_tran_ns):
 
 
 def _stub_accurate(monkeypatch, seen):
-    def accurate_solve(tech, route, max_tran_ns, cancel=None, sigma=None):
+    def accurate_solve(tech, route, max_tran_ns, cancel=None, sigma=None,
+                       progress=None):
         seen.append(route.length_um)
         return _canned_comparison(route, max_tran_ns)
 
@@ -284,6 +286,53 @@ def test_cli_solve_reads_a_solve_file(fake_solve_cli):
     assert route_.sides.period_ns == 5.0 and route_.sides.left.mode == "same"
     assert max_tran_ns == 0.4
     assert sigma == 2.5
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+def test_cli_solve_says_what_it_is_doing_while_it_runs(
+        fake_solve_cli, monkeypatch, capsys, json_mode):
+    """A long solve is not silent: the log path comes first, then progress on stderr."""
+    printed_before = []
+
+    def fake(tech_, route_, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             sigma=None):
+        printed_before.append(capsys.readouterr())
+        assert progress is not None
+        progress("simulating N=1..4")
+        return canned_result(route_, max_tran_ns, sweep_id=sweep_id)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    argv = ["solve", "--config", str(CONFIG)] + (["--json"] if json_mode else [])
+    assert main(argv) == 0
+    before, = printed_before
+    assert "log: " in (before.err if json_mode else before.out)
+    out, err = capsys.readouterr()
+    assert "simulating N=1..4\n" in err
+    assert "simulating" not in out
+    if json_mode:
+        json.loads(out)
+
+
+def test_cli_summary_does_not_claim_a_search_that_never_ran(
+        fake_solve_cli, monkeypatch, capsys):
+    why = "no stage count can meet 0.001 ns: one stage with 78 um of wire already takes 0.14 ns"
+
+    def fake(tech_, route_, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             sigma=None):
+        from longhaul.solve import FastSeedEvaluation
+
+        unsearched = FastSeedEvaluation(
+            seed_n=None, coarse_probes=1, fallback=None, configured_met=None,
+            configured_min_n=None, decision="below_one_stage")
+        result = canned_result(route_, max_tran_ns, status="cannot_meet")
+        return dataclasses.replace(result, best_n=None, warnings=(why,),
+                                   fast_seed=unsearched)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    assert main(["solve", "--config", str(CONFIG)]) == 0
+    out = capsys.readouterr().out
+    assert f"warning: {why}\n" in out
+    assert "best: not searched\n" in out
 
 
 def test_cli_set_overrides_the_solve_file(fake_solve_cli):

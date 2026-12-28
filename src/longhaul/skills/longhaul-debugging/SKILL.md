@@ -227,6 +227,10 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
   plans the study, so freeing/sweeping a routing layer with a concrete
   Metal below/above that would drop layers exits 2 naming the dropped
   layers and the fix.
+- `cannot_meet` with no best count and a `no stage count can meet ...`
+  warning: the limit is under half of what one stage with the shortest wire
+  takes, so nothing was searched (`fast_seed.decision = below_one_stage`).
+  Loosen the limit, or try a stronger drive.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
   period. The limit is part of the probe key (the stage-1 input is the
