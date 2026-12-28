@@ -1088,6 +1088,30 @@ def test_elastic_pool_never_releases_connected_pilots(tmp_path):
         pool.close()
 
 
+def test_initial_warm_fill_does_not_replace_pilot_exiting_mid_fill(tmp_path):
+    """If an early warm-fill pilot idles out and exits before all max_jobs
+    submissions complete, warm fill must stop at max_jobs total submitted."""
+    class ExitingDuringFillScheduler(RecordingScheduler):
+        def submit(self, spec):
+            job_id = super().submit(spec)
+            if len(self.submitted) == 2:
+                # Simulate pilot 1 connecting and idling out before submit 3+.
+                pool._pilots.pop("1", None)
+            return job_id
+
+    settings = _settings(max_jobs=4)
+    sched = ExitingDuringFillScheduler()
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    try:
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 4
+        assert pool._initial_fill_done
+        pool._fill_if_needed()
+        assert len(sched.submitted) == 4
+    finally:
+        pool.close()
+
+
 def test_initial_warm_fill_waits_for_first_request_then_releases_after_grace(tmp_path):
     now = [0.0]
     settings = _settings(max_jobs=4)

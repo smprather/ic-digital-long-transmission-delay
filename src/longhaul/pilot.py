@@ -388,6 +388,7 @@ class PilotPool:
         self._endpoint: dict | None = None
         self._session_heartbeat_counter = 0
         self._initial_fill_done = False
+        self._initial_submitted = 0
         self._burst_at: float | None = None
         self._burst_checked = False
         self._first_request_seen = False
@@ -1440,12 +1441,13 @@ class PilotPool:
                 alive = self._alive_count_locked()
                 if not self._initial_fill_done:
                     target = max_jobs
-                    wanted = alive < max_jobs
+                    wanted = alive < max_jobs and self._initial_submitted < max_jobs
                 else:
                     target = min(max_jobs, demand)
                     wanted = alive < target
                 if not wanted:
-                    if not self._initial_fill_done and alive >= max_jobs:
+                    if not self._initial_fill_done and (
+                            alive >= max_jobs or self._initial_submitted >= max_jobs):
                         self._initial_fill_done = True
                     self._update_release_timer_locked(now)
                     break
@@ -1639,6 +1641,9 @@ class PilotPool:
                 self._cv.notify_all()
                 return False
             self._early_exit_count = 0
+            self._initial_submitted += 1
+            if self._initial_submitted >= self.settings.max_jobs:
+                self._initial_fill_done = True
             record = _Pilot(
                 name=name, job_id=job_id, status=PENDING,
                 submitted_at=self._clock(),
