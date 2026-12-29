@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     # Pre-built EL8 wheels live in vendor/wheels (see vendor/PINNED.md and [tool.uv]).
-    "open-eda-file-tools==2026.12.19",
+    "open-eda-file-tools==2026.12.29",
     # The batch optimizer's Gaussian-process surrogate and sampling.
     "numpy>=1.25",
     # The CLI load progress bar (stderr only; nothing renders off a terminal).
