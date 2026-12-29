@@ -1158,3 +1158,94 @@ def test_skipping_ocv_sigma_on_a_live_tech_reloads_the_catalog(tmp_path):
     assert tech.begin_run() != before
     assert all(cell.variation is None for cell in tech.catalog.cells.values())
     assert _cell_digest(tech.catalog.cells[name], tech.revision) != stale
+
+
+def test_deck_fingerprint_filters_lib_sections_tracks_pre_osdi_and_aliases_cache(tmp_path):
+    """_deck_digest_and_files uses spice_tools.fingerprint_manifest:
+    unselected .lib sections are excluded, pre_osdi inside .control is tracked
+    with BLAKE3, and cache_dir prefixes rewrite to $LONGHAUL_CACHE."""
+    from longhaul.cache import _deck_digest_and_files
+
+    used = tmp_path / "used_ss.inc"
+    used.write_text("* ss\n")
+    unused = tmp_path / "unused_ff.inc"
+    unused.write_text("* ff\n")
+    lib = tmp_path / "models.lib"
+    lib.write_text(
+        ".lib ss\n"
+        ".include used_ss.inc\n"
+        ".endl ss\n"
+        ".lib ff\n"
+        ".include unused_ff.inc\n"
+        ".endl ff\n"
+    )
+    osdi = tmp_path / "dev.osdi"
+    osdi.write_bytes(b"osdi-v1")
+    cache_a = tmp_path / "cache-a"
+    cache_b = tmp_path / "cache-b"
+    for cache_dir in (cache_a, cache_b):
+        cache_dir.mkdir()
+        (cache_dir / "cell.spice").write_text(".subckt inv a y\n.ends\n")
+
+    def make_deck(cache_dir: Path):
+        text = (
+            "* title\n"
+            ".control\n"
+            f"pre_osdi {osdi}\n"
+            ".endc\n"
+            f".lib {lib} ss\n"
+            f".include {cache_dir / 'cell.spice'}\n"
+            ".end\n"
+        )
+        return types.SimpleNamespace(
+            text=text,
+            includes=(cache_dir / "cell.spice",),
+            models=(types.SimpleNamespace(path=lib, section="ss"),),
+        )
+
+    tech_a = types.SimpleNamespace(cache_dir=cache_a, cfg=types.SimpleNamespace(simulator="ngspice"))
+    tech_b = types.SimpleNamespace(cache_dir=cache_b, cfg=types.SimpleNamespace(simulator="ngspice"))
+
+    digest_a, files_a = _deck_digest_and_files(tech_a, make_deck(cache_a))
+    digest_b, files_b = _deck_digest_and_files(tech_b, make_deck(cache_b))
+    assert digest_a == digest_b
+    assert files_a == files_b
+    assert "$LONGHAUL_CACHE/cell.spice" in files_a
+    assert str(used.resolve()) in files_a
+    assert str(unused.resolve()) not in files_a
+    assert files_a[str(osdi.resolve())].startswith("blake3:")
+
+    # Editing an unused section's include must not change the deck inputs.
+    unused.write_text("* ff changed\n")
+    assert _deck_digest_and_files(tech_a, make_deck(cache_a)) == (digest_a, files_a)
+
+    # Editing pre_osdi or the selected section's include must change them.
+    osdi.write_bytes(b"osdi-v2")
+    _, files_after_osdi = _deck_digest_and_files(tech_a, make_deck(cache_a))
+    assert files_after_osdi[str(osdi.resolve())] != files_a[str(osdi.resolve())]
+
+
+def test_deck_fingerprint_preserves_symlink_parent_for_relative_includes(tmp_path):
+    """A relative include inside a symlinked .lib resolves beside the symlink."""
+    from longhaul.cache import _deck_digest_and_files
+
+    target_dir = tmp_path / "target"
+    link_dir = tmp_path / "link"
+    target_dir.mkdir()
+    link_dir.mkdir()
+    real_lib = target_dir / "models.lib"
+    real_lib.write_text(".lib tt\n.include sibling.inc\n.endl tt\n")
+    link_lib = link_dir / "models.lib"
+    link_lib.symlink_to(real_lib)
+    sibling = link_dir / "sibling.inc"
+    sibling.write_text("* beside symlink\n")
+
+    deck = types.SimpleNamespace(
+        text=f"* title\n.lib {link_lib} tt\n.end\n",
+        includes=(),
+        models=(types.SimpleNamespace(path=link_lib, section="tt"),),
+    )
+    tech = types.SimpleNamespace(cache_dir=None, cfg=types.SimpleNamespace(simulator="ngspice"))
+    _, files = _deck_digest_and_files(tech, deck)
+    assert str(sibling.resolve()) in files
+    assert str(real_lib.resolve()) in files

@@ -11,11 +11,14 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import spice_tools
 
 import longhaul
 from longhaul.catalog import lef_cell_candidates
@@ -509,11 +512,52 @@ def _deck_file_paths(deck) -> list[Path]:
     return spice_paths + osdi_paths
 
 
+def _deck_files_with_fingerprint(
+    deck_text: str,
+    *,
+    dialect: str,
+    cache_prefix: str | None,
+) -> dict[str, str]:
+    """Transitive input digests for `deck_text` via `spice_tools.fingerprint_manifest`.
+
+    Uses section-aware `.lib`/Spectre `include` traversal, symlink parent
+    preservation, ngspice `pre_osdi` detection, and `path_aliases` so cache-root
+    paths canonicalize to `$LONGHAUL_CACHE`. Raises `FingerprintError` if a
+    referenced file is missing or unparseable.
+    """
+    aliases = {cache_prefix: "$LONGHAUL_CACHE"} if cache_prefix is not None else None
+    suffix = ".scs" if dialect == "spectre" else ".sp"
+    with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as tmp:
+        tmp.write(deck_text)
+        tmp_path = Path(tmp.name)
+    try:
+        resolved_tmp = str(tmp_path.resolve())
+        aliased_tmp = resolved_tmp
+        if cache_prefix is not None and resolved_tmp.startswith(cache_prefix + os.sep):
+            aliased_tmp = "$LONGHAUL_CACHE" + resolved_tmp[len(cache_prefix):]
+        manifest = spice_tools.fingerprint_manifest(
+            tmp_path,
+            dialect=dialect,
+            mode="checksum",
+            path_aliases=aliases,
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return {
+        item["path"]: item["digest"]
+        for item in manifest["files"]
+        if item["path"] not in (resolved_tmp, aliased_tmp)
+    }
+
+
 def _deck_digest_and_files(tech: Tech, deck) -> tuple[str, dict[str, str]]:
     """Canonical deck digest and transitive inputs for probe, drive and seed keys.
 
     A generated netlist lives under a different cache root in each run.
     Preserve its relative name and content, resolving asset aliases first.
+    Uses `spice_tools.fingerprint_manifest` for section-aware transitive SPICE
+    and `pre_osdi` closures, falling back to `file_closure` + `_raw_digest`
+    only when a referenced file is missing (for synthetic unit-test decks).
     """
     cache_dir = getattr(tech, "cache_dir", None)
     cache_prefix = (str(Path(cache_dir).resolve())
@@ -533,17 +577,56 @@ def _deck_digest_and_files(tech: Tech, deck) -> tuple[str, dict[str, str]]:
             return "$LONGHAUL_CACHE" + path[len(cache_prefix):]
         return path
 
-    cache_text = cache_token_text(dealias_text(deck.text))
-    spice_paths, osdi_paths = _deck_paths(deck)
-    canonical_refs = [dealias_path(path) for path in spice_paths]
-    files: dict[str, str] = {}
-    for path in file_closure(canonical_refs):
-        canonical = dealias_path(path)
-        files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
-            if canonical.is_file() else "missing"
-    for path in osdi_paths:
-        normalized = dealias_path(path.parent.resolve() / path.name)
-        files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
+    dealiased_text = dealias_text(deck.text)
+    cache_text = cache_token_text(dealiased_text)
+    cfg = getattr(tech, "cfg", None)
+    is_spectre = (
+        getattr(cfg, "simulator", "") == "spectre"
+        or "simulator lang=spectre" in dealiased_text
+    )
+    dialect = "spectre" if is_spectre else "ngspice"
+    files: dict[str, str] | None = None
+    try:
+        files = _deck_files_with_fingerprint(
+            dealiased_text, dialect=dialect, cache_prefix=cache_prefix)
+    except (spice_tools.FingerprintError, OSError, ValueError):
+        files = None
+    if files is None:
+        files = {}
+        spice_paths, osdi_paths = _deck_paths(deck)
+        canonical_refs = [dealias_path(path) for path in spice_paths]
+        for path in file_closure(canonical_refs):
+            canonical = dealias_path(path)
+            files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
+                if canonical.is_file() else "missing"
+        for path in osdi_paths:
+            normalized = dealias_path(path.parent.resolve() / path.name)
+            files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
+    else:
+        # Include any metadata-only references not literally emitted in deck.text
+        # (e.g. synthetic decks in tests). Compare resolved paths because
+        # fingerprint_manifest deduplicates symlinks by realpath.
+        spice_paths, osdi_paths = _deck_paths(deck)
+        extra_refs = [
+            dealias_path(path)
+            for path in spice_paths
+            if cache_token_path(str(dealias_path(path).resolve())) not in files
+            and cache_token_path(str(dealias_path(path))) not in files
+        ]
+        if extra_refs:
+            for path in file_closure(extra_refs):
+                canonical = dealias_path(path)
+                key = cache_token_path(str(canonical))
+                if (key not in files
+                        and cache_token_path(str(canonical.resolve())) not in files):
+                    files[key] = parse_spice(canonical).digest \
+                        if canonical.is_file() else "missing"
+        for path in osdi_paths:
+            normalized = dealias_path(path.parent.resolve() / path.name)
+            resolved_key = cache_token_path(str(normalized.resolve()))
+            key = cache_token_path(str(normalized))
+            if resolved_key not in files and key not in files:
+                files[key] = _raw_digest(normalized)
     files = dict(sorted(files.items()))
     return deck_digest(cache_text), files
 
