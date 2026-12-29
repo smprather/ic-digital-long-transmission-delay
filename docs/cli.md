@@ -207,21 +207,30 @@ pex-tools nets --spef design.spef [--top 20] [--mode auto|stream] [--threads N] 
 ## `spice-tools`
 
 ```bash
+spice-tools command -- SIMULATOR [ARGS...]
+spice-tools references FILE [--dialect D]
+spice-tools fingerprint FILE [--dialect D] [--mode checksum|metadata] [--cache DB] \
+  [-I DIR] [--env NAME[=VALUE]] [--cwd DIR] [--simulator-version VER] \
+  [--command CMD] [--path-alias PREFIX=TOKEN] [--manifest]
 spice-tools summary FILE [--dialect auto|hspice|hsp|ngspice|ng|spectre|specter|ltspice|lt]
 spice-tools subckts FILE [--dialect D] [--output PATH]
 spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
 ```
 
-Structural placeholder scope only (title, dialect, subcircuits, instances,
-directives; `.subckt`/`.ends` and Spectre `[inline] subckt`/`ends` plus
-`parameters` lines, backslash/+ continuations, and mixed `simulator lang=`
-sections; no hierarchy, include following, expression evaluation, or
-connectivity). See [`docs/spice.md`](spice.md).
+Structural SPICE reader, simulator command parser, direct reference scanner,
+and recursive input fingerprinter (title, dialect, subcircuits, instances,
+directives; `.subckt`/`.ends`, native Spectre netlists and `[inline] subckt`/`ends`
+plus `parameters` lines, backslash/+ continuations, and mixed `simulator lang=`
+sections; no simulation, hierarchy, expression evaluation, or connectivity).
+See [`docs/spice.md`](spice.md).
 
+- `command` prints parsed simulator argv metadata (`simulator`, `profile`, `argv`, `arguments`) as JSON.
+- `references` prints direct file references and search directories (`line`, `kind`, `path`, `section`) as JSON, including ngspice `pre_osdi` loads inside `.control` blocks.
+- `fingerprint` prints a `blake3:` run key (or the full JSON graph with `--manifest`) covering resolved includes, libraries, Verilog-A includes, and data leaves. Symlinked files resolve relative includes beside the symlink's parent directory; repeatable `--path-alias PREFIX=TOKEN` maps directory/file prefixes to logical tokens before hashing for portable cross-run cache keys.
 - `summary` prints `file`, `dialect`, `title`, `subckts`, `instances`, and `directives` (top-level counts).
 - `subckts` prints TSV `name`, `ports`, `params`, `instances`, `directives`, `line`; lists within a column are comma-joined.
 - `instances` prints TSV `subckt`, `name`, `type`, `nodes`, `model_or_value`, `params`, `line` for top-level instances, or one subcircuit's body with `--subckt NAME` (case-insensitive).
-- Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, `simulator lang`, `subckt`, `inline subckt`, or `parameters`; `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped (unterminated block is an error); a top-level `.end` stops the file; `simulator lang=spice`/`spectre` switch dialect per section. Parse errors, a missing `--subckt`, and unwritable `--output` paths exit 1 with a one-line `Error:` message, no traceback.
+- Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, `simulator lang`, `subckt`, `inline subckt`, or `parameters`; `.control`/`.endc` (or bare `endc`) and `.protect`/`.unprotect` interiors are skipped (unterminated block is an error); a top-level `.end` stops the file; `simulator lang=spice`/`spectre` switch dialect per section. Parse errors, a missing `--subckt`, and unwritable `--output` paths exit 1 with a one-line `Error:` message, no traceback.
 
 ### `spicefmt` / `spice-netlist-ls` (separate release in `spice-netlist-ls/`)
 

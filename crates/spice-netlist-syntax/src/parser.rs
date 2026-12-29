@@ -446,59 +446,74 @@ pub fn subckt_definitions(input: &str, dialect: &dyn Dialect) -> Vec<(String, us
 }
 
 /// If the logical line covering 0-based `line` is a subckt instantiation
-/// (`X` instance), return the referenced subckt name.
+/// (SPICE X instance or Spectre device), return its master name.
 pub fn subckt_ref_at_line(input: &str, line: usize, dialect: &dyn Dialect) -> Option<String> {
     let (_, _, text) = logical_line_spans(input, dialect)
         .into_iter()
         .find(|(s, e, _)| line >= *s && line <= *e)?;
     match parse_logical_line(&text, dialect) {
-        Stmt::Instance(inst)
-            if inst
-                .name
-                .chars()
-                .next()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&'X')) =>
-        {
+        Stmt::Instance(inst) if dialect.is_spectre() || inst.name.starts_with(['X', 'x']) => {
             inst.model_or_value.map(|c| c.into_owned())
         }
         _ => None,
     }
 }
 
-/// File paths referenced by `.include`/`.inc`/`.lib` directives, in order.
-/// Surrounding quotes are stripped; `.lib` takes the path as its first arg.
+/// Reject ordinary device cards before tokenization. File parameters on
+/// Spectre sources and named analyses still go through the full grammar.
+pub fn dependency_candidate(line: &str, dialect: &dyn Dialect) -> bool {
+    if line.starts_with('.') {
+        return true;
+    }
+    if dialect.is_comment_line(line) {
+        return false;
+    }
+    let first = line.split_ascii_whitespace().next().unwrap_or("");
+    if !dialect.is_spectre() {
+        let end = [first.find("//"), first.find(';')]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(first.len());
+        let command = &first[..end];
+        return command.eq_ignore_ascii_case("pre_osdi") || command.eq_ignore_ascii_case("endc");
+    }
+    crate::spectre::file_keyword(first)
+        || matches!(first, "section" | "endsection")
+        || (line.contains('=')
+            && (line.contains("file") || line.contains("readic") || line.contains("readns")))
+}
+
+/// Netlist paths in source order. AHDL and DSPF inputs are separate
+/// languages, so the subcircuit walker must not parse them as netlists.
 pub fn include_paths(input: &str, dialect: &dyn Dialect) -> Vec<String> {
-    let mut out = Vec::new();
-    for (_, _, line) in logical_line_spans(input, dialect) {
-        let trimmed = line.trim();
-        // Cheap prefix filter so device cards never reach the full parser.
-        let Some(rest) = trimmed.strip_prefix(dialect.directive_prefix()) else {
-            continue;
-        };
-        let word = rest
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next()
-            .unwrap_or("");
-        if !(word.eq_ignore_ascii_case("include")
-            || word.eq_ignore_ascii_case("inc")
-            || word.eq_ignore_ascii_case("lib"))
-        {
-            continue;
+    logical_line_spans(input, dialect)
+        .into_iter()
+        .filter_map(|(_, _, line)| include_path(line.trim(), dialect))
+        .collect()
+}
+
+fn include_path(line: &str, dialect: &dyn Dialect) -> Option<String> {
+    let rest = line.strip_prefix(dialect.directive_prefix());
+    let candidate = match rest {
+        Some(body) => {
+            let word = body.split_ascii_whitespace().next()?;
+            ["include", "inc", "lib"]
+                .iter()
+                .any(|kw| word.eq_ignore_ascii_case(kw))
         }
-        if let Stmt::Directive(d) = parse_logical_line(trimmed, dialect)
-            && matches!(
-                d.name.to_ascii_lowercase().as_str(),
-                "include" | "inc" | "lib"
-            )
-            && let Some(first) = d.args.first()
-        {
-            let p = first.trim_matches(['"', '\'']);
-            if !p.is_empty() {
-                out.push(p.to_string());
-            }
+        None => dialect.is_spectre() && line.split_ascii_whitespace().next() == Some("include"),
+    };
+    if candidate && let Stmt::Directive(dir) = parse_logical_line(line, dialect) {
+        if dir.name.eq_ignore_ascii_case("lib") && dir.args.len() == 1 {
+            return None; // Library section definition, not a path.
+        }
+        let path = dir.args.first()?.trim_matches(['"', '\'']);
+        if !path.is_empty() {
+            return Some(path.to_string());
         }
     }
-    out
+    None
 }
 
 /// One pass collecting both `.subckt`/`subckt` definitions (lowercased name,
@@ -524,30 +539,8 @@ pub fn scan_subckt_defs_and_includes(
             }
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix(dialect.directive_prefix()) else {
-            continue;
-        };
-        let word = rest
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next()
-            .unwrap_or("");
-        let is_include = word.eq_ignore_ascii_case("include")
-            || word.eq_ignore_ascii_case("inc")
-            || word.eq_ignore_ascii_case("lib");
-        if !is_include {
-            continue;
-        }
-        if let Stmt::Directive(d) = parse_logical_line(trimmed, dialect)
-            && matches!(
-                d.name.to_ascii_lowercase().as_str(),
-                "include" | "inc" | "lib"
-            )
-            && let Some(first) = d.args.first()
-        {
-            let p = first.trim_matches(['"', '\'']);
-            if !p.is_empty() {
-                incs.push(p.to_string());
-            }
+        if let Some(path) = include_path(trimmed, dialect) {
+            incs.push(path);
         }
     }
     (defs, incs)
@@ -581,6 +574,8 @@ pub fn parse_logical_line<'a>(line: &'a str, dialect: &dyn Dialect) -> Stmt<'a> 
     if let Some(rest) = ends_rest(code_trim) {
         let args = tokenize(rest).into_iter().map(Cow::Borrowed).collect();
         return Stmt::Directive(Directive {
+            label: None,
+            spectre_source: None,
             name: Cow::Borrowed("ends"),
             args,
             params: Vec::new(),
@@ -591,6 +586,9 @@ pub fn parse_logical_line<'a>(line: &'a str, dialect: &dyn Dialect) -> Stmt<'a> 
         return parse_directive(code_trim, inline_comment);
     }
 
+    if dialect.is_spectre() {
+        return crate::spectre::parse_statement(code_trim, inline_comment);
+    }
     parse_instance(code_trim, inline_comment)
 }
 
@@ -647,6 +645,8 @@ fn parse_directive<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> S
     let mut tokens = tokenize(inner);
     if tokens.is_empty() {
         return Stmt::Directive(Directive {
+            label: None,
+            spectre_source: None,
             name: Cow::Borrowed(""),
             args: Vec::new(),
             params: Vec::new(),
@@ -656,6 +656,8 @@ fn parse_directive<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> S
     let name = tokens.remove(0);
     let (args, params) = split_args_params(tokens);
     Stmt::Directive(Directive {
+        label: None,
+        spectre_source: None,
         name: Cow::Borrowed(name),
         args,
         params,
@@ -690,11 +692,15 @@ fn parse_subckt<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> Stmt
         });
     }
     let name = tokens.remove(0);
-    let param_start = find_param_start(&tokens).unwrap_or(tokens.len());
-    let port_tokens = &tokens[..param_start];
-    let parenthesized_ports = port_tokens.first().is_some_and(|tok| tok.starts_with('('));
-    let ports = clean_port_tokens(port_tokens);
-    let (_, params) = split_args_params(tokens[param_start..].to_vec());
+    let (ports, params, parenthesized_ports) = if syntax == SubcktSyntax::Spectre {
+        crate::spectre::ports_and_params(inner[name.len()..].trim_start())
+    } else {
+        let param_start = find_param_start(&tokens).unwrap_or(tokens.len());
+        let port_tokens = &tokens[..param_start];
+        let parens = port_tokens.first().is_some_and(|tok| tok.starts_with('('));
+        let (_, params) = split_args_params(tokens[param_start..].to_vec());
+        (clean_port_tokens(port_tokens), params, parens)
+    };
     Stmt::Subckt(Subckt {
         name: Cow::Borrowed(name),
         ports,
@@ -740,6 +746,7 @@ fn parse_instance<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> St
         };
         let (model_or_value, params) = parse_tail_params(tail, etype_str);
         return Stmt::Instance(Instance {
+            parenthesized_nodes: false,
             name: Cow::Borrowed(name),
             positional,
             nodes,
@@ -766,6 +773,7 @@ fn parse_instance<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> St
         };
         let (_, params) = split_args_params(param_part.to_vec());
         return Stmt::Instance(Instance {
+            parenthesized_nodes: false,
             name: Cow::Borrowed(name),
             positional,
             nodes,
@@ -777,6 +785,7 @@ fn parse_instance<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> St
 
     if name.starts_with('.') {
         return Stmt::Instance(Instance {
+            parenthesized_nodes: false,
             name: Cow::Borrowed(name),
             positional,
             nodes: Vec::new(),
@@ -831,6 +840,7 @@ fn parse_instance<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> St
     };
 
     Stmt::Instance(Instance {
+        parenthesized_nodes: false,
         name: Cow::Borrowed(name),
         positional,
         nodes,
@@ -1111,6 +1121,33 @@ mod tests {
         let defs = subckt_definitions(input, hspice().as_ref());
         let name = subckt_ref_at_line(input, 2, hspice().as_ref()).unwrap();
         assert!(defs.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)));
+    }
+
+    #[test]
+    fn spectre_paths_and_arbitrary_instance_labels() {
+        let dialect = get_dialect(DialectKind::Spectre);
+        let text = r#"include "core models.scs" section=tt
+// include "comment.scs"
+vec_include "test.vec"
+ahdl_include "cell.va"
+include "part.scs" // trailing
+stage (in out) Driver
+"#;
+        let paths = include_paths(text, dialect.as_ref());
+        assert_eq!(paths, ["core models.scs", "part.scs"]);
+        assert_eq!(
+            scan_subckt_defs_and_includes(text, dialect.as_ref()).1,
+            paths
+        );
+        assert_eq!(
+            subckt_ref_at_line(text, 5, dialect.as_ref()).as_deref(),
+            Some("Driver")
+        );
+        assert_eq!(include_paths(text, hspice().as_ref()), Vec::<String>::new());
+        assert_eq!(
+            include_paths(".lib TT\n.lib 'deck' TT\n", hspice().as_ref()),
+            ["deck"]
+        );
     }
 
     #[test]

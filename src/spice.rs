@@ -84,6 +84,11 @@ pub struct SpiceDirective(spice::DirectiveData);
 #[pymethods]
 impl SpiceDirective {
     #[getter]
+    fn label(&self) -> Option<&str> {
+        self.0.label.as_deref()
+    }
+
+    #[getter]
     fn name(&self) -> &str {
         &self.0.name
     }
@@ -183,6 +188,10 @@ pub struct SpiceFile(spice::SpiceFile);
 
 #[pymethods]
 impl SpiceFile {
+    fn references(&self) -> Vec<ReferenceRow> {
+        reference_rows(self.0.references())
+    }
+
     #[getter]
     fn source(&self) -> &str {
         self.0.source()
@@ -242,6 +251,65 @@ fn core_error_to_py(err: open_eda_file_tools_core::Error) -> PyErr {
     }
 }
 
+type ReferenceRow = (usize, String, String, Option<String>);
+type ScanResult = (
+    String,
+    Option<String>,
+    Vec<ReferenceRow>,
+    Vec<(usize, usize, String)>,
+);
+
+fn reference_rows(items: Vec<spice::FileReference>) -> Vec<ReferenceRow> {
+    items
+        .into_iter()
+        .map(|item| {
+            (
+                item.line,
+                item.kind.as_str().to_owned(),
+                item.path,
+                item.section,
+            )
+        })
+        .collect()
+}
+
+#[pyfunction]
+fn _spice_scan(
+    py: Python<'_>,
+    path: PathBuf,
+    dialect: &str,
+    checksum: bool,
+) -> PyResult<ScanResult> {
+    let kind =
+        if dialect == "auto" {
+            None
+        } else {
+            Some(Dialect::parse(dialect).ok_or_else(|| {
+                PyValueError::new_err(format!("unknown SPICE dialect {dialect:?}"))
+            })?)
+        };
+    let scan = py
+        .detach(|| spice::scan_dependencies(&path, kind, checksum))
+        .map_err(core_error_to_py)?;
+    Ok((
+        scan.dialect.as_str().to_owned(),
+        scan.digest,
+        reference_rows(scan.references),
+        scan.sections,
+    ))
+}
+
+#[pyfunction]
+fn _spice_hash_file(py: Python<'_>, path: PathBuf) -> PyResult<String> {
+    py.detach(|| spice::hash_file(&path))
+        .map_err(core_error_to_py)
+}
+
+#[pyfunction]
+fn _spice_hash(data: &[u8]) -> String {
+    spice::hash_bytes(data)
+}
+
 #[pyfunction]
 #[pyo3(signature = (path, dialect=None))]
 fn parse_spice(py: Python<'_>, path: PathBuf, dialect: Option<&str>) -> PyResult<SpiceFile> {
@@ -264,6 +332,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SpiceInstance>()?;
     m.add_class::<SpiceSubckt>()?;
     m.add_class::<SpiceFile>()?;
+    m.add_function(wrap_pyfunction!(_spice_scan, m)?)?;
+    m.add_function(wrap_pyfunction!(_spice_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(_spice_hash_file, m)?)?;
     m.add_function(wrap_pyfunction!(parse_spice, m)?)?;
     Ok(())
 }

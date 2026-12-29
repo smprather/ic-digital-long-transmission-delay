@@ -22,6 +22,11 @@ pub enum Stmt<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Directive<'a> {
+    /// Analysis or control statement identifier, preserving case.
+    pub label: Option<Cow<'a, str>>,
+    /// Native statements can interleave flags, assignments and block delimiters.
+    /// Keep their code in written order for lossless formatting.
+    pub spectre_source: Option<Cow<'a, str>>,
     pub name: Cow<'a, str>,
     pub args: Vec<Cow<'a, str>>,
     pub params: Vec<Param<'a>>,
@@ -30,6 +35,7 @@ pub struct Directive<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instance<'a> {
+    pub parenthesized_nodes: bool,
     pub name: Cow<'a, str>,
     /// Every token after the instance name and before the first
     /// `name=value` parameter, in order. Unlike `nodes`/`model_or_value`
@@ -108,6 +114,8 @@ impl Stmt<'_> {
 impl Directive<'_> {
     pub fn into_owned(self) -> Directive<'static> {
         Directive {
+            label: self.label.map(owned),
+            spectre_source: self.spectre_source.map(owned),
             name: owned(self.name),
             args: self.args.into_iter().map(owned).collect(),
             params: self.params.into_iter().map(Param::into_owned).collect(),
@@ -119,6 +127,7 @@ impl Directive<'_> {
 impl Instance<'_> {
     pub fn into_owned(self) -> Instance<'static> {
         Instance {
+            parenthesized_nodes: self.parenthesized_nodes,
             name: owned(self.name),
             positional: self.positional.into_iter().map(owned).collect(),
             nodes: self.nodes.into_iter().map(owned).collect(),

@@ -545,3 +545,177 @@ def test_mixed_simulator_lang_sections_parse_both_subckt_syntaxes(tmp_path):
         ("INV2", ["A", "Y", "VDD", "VSS"]),
     ]
     assert [(p.name, p.value) for p in netlist.subckt("BUF").params] == [("w","2u")]
+
+
+def test_native_spectre_deck_and_dependencies(tmp_path):
+    text = r"""global 0 VSS
+include "my models/corners.scs" \
+  section = FF // corner
+ahdl_include "cell.va"
+vec_include "stim.vec"
+dspf_include "chip.dspf"
+parameters vn=1.0 gain=(1 + 2)
+model nf bsim4 type=n
+subckt buf (a q)
+parameters width = (gain * 1u)
+include "body.scs"
+stage (q a 0 0 t) nf w=width
+ends buf
+Drive (a 0) vsource type=pwl file="wave data.pwl"
+gainStage (a q) buf
+load q 0 capacitor c=1p
+simulatorOptions options temp=25
+RunFast tran stop=1u
+save q
+"""
+    path = _write(tmp_path, "native.scs", text)
+    deck = spice_tools.parse(path)
+    assert deck.dialect == "spectre" and deck.title is None
+    assert [d.name for d in deck.directives()] == [
+        "global",
+        "include",
+        "ahdl_include",
+        "vec_include",
+        "dspf_include",
+        "parameters",
+        "model",
+        "options",
+        "tran",
+        "save",
+    ]
+    include = deck.directives()[1]
+    assert include.args == ['"my models/corners.scs"']
+    assert (include.line, include.end_line) == (2, 3)
+    assert include.source == "".join(text.splitlines(keepends=True)[1:3])
+    assert deck.directives()[-2].label == "RunFast"
+    assert deck.directives()[5].params[1].value == "(1 + 2)"
+    assert [i.name for i in deck.instances()] == ["Drive", "gainStage", "load"]
+    assert deck.instances()[-1].model_or_value == "capacitor"
+    assert deck.instances()[-1].nodes == ["q", "0"]
+    sub = deck.subckt("buf")
+    assert sub.params[0].value == "(gain * 1u)"
+    assert sub.instances()[0].nodes == ["q", "a", "0", "0", "t"]
+    assert sub.instances()[0].model_or_value == "nf"
+    assert deck.references() == [
+        (2, "netlist", "my models/corners.scs", "FF"),
+        (4, "verilog", "cell.va", None),
+        (5, "leaf", "stim.vec", None),
+        (6, "leaf", "chip.dspf", None),
+        (11, "netlist", "body.scs", None),
+        (14, "leaf", "wave data.pwl", None),
+    ]
+
+
+def test_native_spectre_first_instance_and_sections(tmp_path):
+    path = _write(
+        tmp_path,
+        "corner.scs",
+        """Rload (out 0) resistor r=1k
+library Models
+section TT
+include "tt.scs"
+endsection TT
+endlibrary Models
+simulator lang=spice
+.include "common.inc"
+simulator lang=spectre
+include "extra.scs"
+""",
+    )
+    deck = spice_tools.parse(path)
+    assert deck.instances()[0].model_or_value == "resistor"
+    assert [d.name for d in deck.directives()] == [
+        "library",
+        "section",
+        "include",
+        "endsection",
+        "endlibrary",
+        "include",
+        "include",
+    ]
+    assert [r.path for r in deck.references()] == ["tt.scs", "common.inc", "extra.scs"]
+
+
+def test_reference_rules_follow_the_dialect(tmp_path):
+    path = _write(
+        tmp_path,
+        "input.sp",
+        """test
+.option search='model directory'
+.lib TT
+.lib 'corners.lib' TT
+.vec 'pattern.vec'
+.hdl "source.va"
+.end
+""",
+    )
+    assert spice_tools.parse(path, dialect="hspice").references() == [
+        (2, "search", "model directory", None),
+        (4, "netlist", "corners.lib", "TT"),
+        (5, "leaf", "pattern.vec", None),
+        (6, "verilog", "source.va", None),
+    ]
+    assert spice_tools.parse(path, dialect="ngspice").references() == [
+        (4, "netlist", "corners.lib", "TT"),
+    ]
+
+
+def test_native_spectre_transient_vectors_and_state_inputs(tmp_path):
+    path = _write(
+        tmp_path,
+        "run.scs",
+        """testSrc(in 0) vsource type=pwl wave=[0 0 1n 1]
+trMain tran stop=2u readns="old.ic" writefinal="new.ic"
+simulator lang=spice
+.vec 'spice.vec'
+simulator lang=spectre
+vec_include "digital.vec"
+""",
+    )
+    netlist = spice_tools.parse(path)
+    assert netlist.instances()[0].nodes == ["in", "0"]
+    assert netlist.instances()[0].params[-1].value == "[0 0 1n 1]"
+    assert netlist.references() == [
+        (2, "leaf", "old.ic", None),
+        (6, "leaf", "digital.vec", None),
+    ]
+
+
+def test_references_cli_source_order(tmp_path):
+    import json
+
+    from click.testing import CliRunner
+
+    from spice_tools.cli import main
+
+    deck = _write(tmp_path, "vec.scs", 'vec_include "part one.vec"\n')
+    result = CliRunner().invoke(main, ["references", str(deck)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == [
+        {"line": 1, "kind": "leaf", "path": "part one.vec", "section": None}
+    ]
+
+
+def test_ngspice_pre_osdi_in_control_and_bare_endc(tmp_path):
+    deck = _write(
+        tmp_path,
+        "osdi.cir",
+        """osdi demo
+.control
+  pre_osdi "model dir/bsimcmg.osdi"
+  PRE_OSDI 'asmhemt.osdi' extra.osdi ; load models
+  wrdata results.txt v(out)
+endc
+R1 in out 1k
+.end
+""",
+    )
+    netlist = spice_tools.parse(deck)
+    assert netlist.dialect == "ngspice"
+    assert [d.name for d in netlist.directives()] == ["control", "endc", "end"]
+    assert [i.name for i in netlist.instances()] == ["R1"]
+    assert netlist.references() == [
+        (3, "leaf", "model dir/bsimcmg.osdi", None),
+        (4, "leaf", "asmhemt.osdi", None),
+        (4, "leaf", "extra.osdi", None),
+    ]

@@ -740,6 +740,7 @@ class SpiceInstance:
 
 @final
 class SpiceDirective:
+    label: str | None
     name: str
     args: list[str]
     line: int
@@ -767,6 +768,7 @@ class SpiceSubckt:
 
 @final
 class SpiceFile:
+    def references(self) -> list[tuple[int, str, str, str | None]]: ...
     @property
     def digest(self) -> str: ...
     @property
@@ -777,6 +779,11 @@ class SpiceFile:
     def instances(self) -> list[SpiceInstance]: ...
     def directives(self) -> list[SpiceDirective]: ...
 
+def _spice_scan(
+    path: _StrPath, dialect: str, checksum: bool
+) -> tuple[str, str | None, list[tuple[int, str, str, str | None]], list[tuple[int, int, str]]]: ...
+def _spice_hash(data: bytes) -> str: ...
+def _spice_hash_file(path: _StrPath) -> str: ...
 def parse_spice(
     path: _StrPath, dialect: str | None = None
 ) -> SpiceFile: ...

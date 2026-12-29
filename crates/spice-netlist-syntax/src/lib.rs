@@ -3,6 +3,7 @@ pub mod dialect;
 pub mod ir;
 pub mod parser;
 pub mod segments;
+mod spectre;
 
 pub use detect::{DialectScores, detect_dialect, score_dialect};
 pub use dialect::{Dialect, DialectKind, get_dialect};

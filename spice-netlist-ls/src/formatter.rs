@@ -769,6 +769,10 @@ fn tokenize_for_wrap(line: &str) -> Vec<String> {
 }
 
 fn format_directive_into(d: &Directive, dialect: &dyn Dialect, out: &mut String, opts: &FormatOptions) {
+    if let Some(code) = &d.spectre_source {
+        out.push_str(code);
+        return;
+    }
     out.push('.');
     if opts.is_enabled(RULE_LOWERCASE_DIRECTIVE) {
         out.push_str(&d.name.to_ascii_lowercase());
@@ -787,9 +791,15 @@ fn format_directive_into(d: &Directive, dialect: &dyn Dialect, out: &mut String,
 
 fn format_instance_into(inst: &Instance, dialect: &dyn Dialect, out: &mut String, opts: &FormatOptions) {
     out.push_str(&inst.name);
-    for n in &inst.nodes {
-        out.push(' ');
-        out.push_str(n);
+    if inst.parenthesized_nodes {
+        out.push_str(" (");
+        out.push_str(&inst.nodes.join(" "));
+        out.push(')');
+    } else {
+        for n in &inst.nodes {
+            out.push(' ');
+            out.push_str(n);
+        }
     }
     if let Some(m) = &inst.model_or_value {
         out.push(' ');
