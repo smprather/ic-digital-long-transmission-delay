@@ -1049,6 +1049,32 @@ netlist.subckts() -> list[spice_tools.Subckt]   # file order, duplicates kept
 sub = netlist.subckt(name: str) -> spice_tools.Subckt   # ASCII case-insensitive; last declaration wins; KeyError if absent
 netlist.instances() -> list[spice_tools.Instance]       # top-level only
 netlist.directives() -> list[spice_tools.Directive]     # top-level only
+netlist.references() -> list[spice_tools.FileReference] # direct inputs/search dirs in line order (line, kind, path, section)
+
+# Simulator command parser & recursive input fingerprinting:
+cmd = spice_tools.parse_command(argv: Sequence[str] | str, *, simulator: str | None = None) -> spice_tools.Command
+# cmd.simulator, cmd.profile, cmd.argv, cmd.arguments (Argument(option, value, role)), cmd.netlists
+# Raises UnknownFileOption for an unknown switch with a path-like operand.
+key = spice_tools.fingerprint(path, **options) -> str   # blake3:<64 hex>
+manifest = spice_tools.fingerprint_manifest(
+    path: str | Path,
+    *,
+    dialect: str = "auto",
+    mode: str = "checksum",          # "checksum" (BLAKE3 bytes) | "metadata" (size + mtime_ns)
+    command: Command | str | Sequence[str] | None = None,
+    search_paths: Sequence[str | Path] = (),
+    env: Mapping[str, str] | None = None,
+    env_vars: Sequence[str] = (),
+    simulator_version: str | None = None,
+    cwd: str | Path | None = None,
+    cache: str | Path | None = None, # SQLite cache of unresolved scans
+    path_aliases: Mapping[str | Path, str] | None = None, # prefix -> logical token (longest prefix first)
+) -> dict[str, Any]
+# Relative includes inside a symlinked file resolve beside the symlink's parent
+# directory while content identity/dedup uses the resolved target path.
+# ngspice `pre_osdi <path>...` inside `.control` ... `.endc`/bare `endc` emits `leaf` references.
+# path_aliases rewrites paths/references/search_paths/working_directory/env/command tokens for portable cache keys.
+# Missing/unresolvable inputs raise FingerprintError (subclass of ValueError).
 
 sub.name -> str
 sub.ports -> list[str]
@@ -1086,12 +1112,18 @@ param.value -> str
 # stripped per physical line before joins, and simulator lang=spice/spectre
 # switch dialect per section (mixed files work; --dialect is the pre-switch
 # fallback).
-# .control/.endc and .protect/.unprotect interiors are skipped (boundary
-# cards kept as directives); a top-level .end is kept and stops the file.
+# .control/.endc (or bare endc) and .protect/.unprotect interiors are skipped
+# (boundary cards kept as directives; ngspice pre_osdi inside .control emits leaf refs);
+# a top-level .end is kept and stops the file.
 # An unterminated .control/.protect block or empty subckt name is a ValueError.
 # // comment lines, orphan + continuations, and simulator lang= headers are not records.
 # A nested subckt inside a body is a ValueError naming it and its line.
-# CLI: spice-tools summary FILE [--dialect D]
+# CLI: spice-tools command -- SIMULATOR [ARGS...]
+#      spice-tools references FILE [--dialect D]
+#      spice-tools fingerprint FILE [--dialect D] [--mode checksum|metadata] [--cache DB]
+#          [-I DIR] [--env NAME[=VAL]] [--cwd DIR] [--simulator-version V]
+#          [--command CMD] [--path-alias PREFIX=TOKEN] [--manifest]
+#      spice-tools summary FILE [--dialect D]
 #      spice-tools subckts FILE [--dialect D] [--output PATH]
 #      spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
 ```

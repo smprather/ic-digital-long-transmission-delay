@@ -5,8 +5,8 @@
 title, dialect, subcircuits with ports and default parameters, top-level
 instances, and directives. It accepts both SPICE dot-card subcircuits
 (`.subckt` / `.ends`) and Spectre keyword subcircuits (`[inline] subckt` /
-`ends`). This is a deliberately small placeholder slice — enough to answer
-"what subcircuits and instances are in this file?" and no more.
+`ends`). It also reads native Spectre devices, controls, analyses,
+library sections and direct file references.
 
 Tokenizing, continuations, comments, and dialect detection live in the
 canonical `spice-netlist-syntax` crate at `crates/spice-netlist-syntax`
@@ -32,7 +32,8 @@ netlist.source              # complete decoded text, preserving line endings
 netlist.subckts()           # list[Subckt], file order, duplicates kept
 netlist.subckt("inv")       # ASCII case-insensitive; last wins; KeyError if absent
 netlist.instances()         # top-level instances only
-netlist.directives()        # every other top-level dot-card
+netlist.directives()        # top-level dot-cards and native controls
+netlist.references()        # direct inputs and search directories, in line order
 ```
 
 `Subckt` exposes `name`, `ports`, `params`, `ends_name`, and `line`, plus
@@ -59,7 +60,7 @@ The plain-Rust API is `open_eda_file_tools_core::spice` with
 
 ## Title rule
 
-SPICE treats the first line as a title, and so does this reader. The
+Native Spectre accepts code on line one. SPICE uses the following title rule. The
 first content statement is consumed as the title unless its first
 physical line starts with `.`, `*`, `//`, `+`, `simulator lang=`,
 `subckt`, `inline subckt`, or `parameters`.
@@ -75,6 +76,53 @@ line to be code, so it is called out here rather than hidden.
 `//` comment lines and orphan `+` continuations produce no records in
 any dialect, and a `simulator lang=` header line (either spacing) is
 likewise not an instance.
+
+## Native Spectre netlists
+
+Auto mode uses Spectre for `.scs` and `.scs.gz` files. A first-line device is
+code. An explicit dialect selects the initial language. The `simulator lang=`
+headers switch the grammar within a file.
+
+```spectre
+include "process models.scs" section=tt
+global 0 vdd
+parameters bias=1.2
+Drive (in 0) vsource type=pwl file="pulse.pwl"
+stage (in out vdd 0) buffer
+RunFast tran stop=20n
+save out
+```
+
+The example has two instances. Spectre uses the last positional field as
+the master regardless of the instance name. `stage` has four nodes and master
+`buffer`. The analysis appears as a directive with `name="tran"` and
+`label="RunFast"`. Unlabeled statements have `label=None`. Quoted paths,
+bracketed vectors and parenthesized expressions stay intact.
+
+The reader recognizes library and section boundaries, model and parameter
+declarations, globals, saves, common named analyses and options, and
+statistical and conditional block markers. Block contents stay in source
+order in the current file or subcircuit. The reader collects both sides of
+conditions. Unrecognized native statements fall back to instance syntax.
+
+### Direct file references
+
+`netlist.references()` returns `FileReference(line, kind, path, section)`
+records, including subcircuit bodies. The line is 1-based. Paths lose one
+pair of surrounding quotes, with variables and relative components preserved.
+The example above yields `process models.scs` with section `tt`, then
+`pulse.pwl` as a leaf. Classification follows the referring statement.
+
+| Kind | Recognized sources |
+| --- | --- |
+| `netlist` | Spectre `include` with optional section, SPICE `.include`, `.inc` and external `.lib FILE CORNER` |
+| `leaf` | Spectre `vec_include`, `dspf_include`, `file` on vsource/isource/nport, `readic` and `readns` on tran/dc/options, HSPICE `.vec`, and ngspice `pre_osdi` (in `.control` blocks), `filesource`, `d_source` and `d_state` inputs |
+| `verilog` | Spectre `ahdl_include` and `vlog_include`, HSPICE `.hdl`. These inputs can have preprocessor includes. |
+| `search` | HSPICE `.option search=...` directories |
+
+Each call inspects one parsed file. The section on an include records the
+requested corner. References from all sections in a library file are visible.
+Use `fingerprint_manifest` to expand these dependencies recursively.
 
 ## Spectre subcircuits, continuations, and mixed sections
 
@@ -126,9 +174,10 @@ way. Tokens the parser leaves valueless (flags) appear with an empty
 
 ## Control blocks, protected blocks, and `.end`
 
-- `.control` … `.endc` interiors are simulator command language, not
+- `.control` … `.endc` (or bare `endc`) interiors are simulator command language, not
   netlist cards. They are skipped; the boundary cards are kept as
-  directives. A `.control`/`.protect` block with no closing card is an
+  directives, while ngspice `pre_osdi` loads inside `.control` are collected
+  as `leaf` references. A `.control`/`.protect` block with no closing card is an
   error rather than a silent truncation; if the closer appears inside
   an unterminated `.subckt` in the block, parsing recovers after it.
 - `.protect` … `.unprotect` interiors are skipped the same way.
@@ -159,15 +208,123 @@ device.params        # [("nch", ""), ("w", "1u")] — real model left valueless
 Spectre parenthesized node lists (`M1 (d g s b) nch`) are cleaned:
 the listing parens are stripped from `nodes` and `positional`.
 
+## Simulator command lines
+
+```python
+from spice_tools import parse_command
+
+run = parse_command(["spectre", "-I", "my models", "top.scs", "+mt=8", "+log", "run.log"])
+run.profile       # "spectre-1"
+run.netlists      # ("top.scs",)
+run.arguments     # ordered Argument(option, value, role) records
+```
+
+Use a token sequence for exact argument boundaries. A string uses POSIX
+quoting. With `simulator="hspice"` pass only arguments after the executable.
+The parser retains the original tokens, including repeated options, and
+never executes the command. Profile IDs track revisions of the parser tables.
+They cover a subset of the documented switches.
+
+| Profile | Selected options and roles |
+| --- | --- |
+| ngspice-1 | Positional decks, `-c` circuit, `-D` define, `-o` and `-r` outputs, short clusters and long spellings |
+| hspice-1 | `-i` deck, `-o` output, `-hdl` HDL, `-hdlpath` search directory, `-restore` checkpoint |
+| spectre-1 | `-I` search directory, `-D` define, `+pre_config` and `+config` decks, `+param` limits file, `+log` and `-raw` outputs |
+
+Unknown flags and scalar settings get the `unknown` role. An unknown
+option with a path-like operand raises `UnknownFileOption` with the option
+and value. The heuristic recognizes separators, extensions, environment
+prefixes and file-like option names. A lone deck-shaped positional argument
+after a new switch is treated as the deck. Use `--` to force positional inputs.
+An extensionless filename can be indistinguishable from a scalar.
+
+## Fingerprinting a run
+
+```python
+from spice_tools import fingerprint, fingerprint_manifest
+
+key = fingerprint("top.scs", command=["spectre", "top.scs", "+mt=8"])
+fast = fingerprint("top.scs", mode="metadata", cache="models.sqlite")
+report = fingerprint_manifest("top.scs", mode="metadata", cache="models.sqlite")
+assert fast == report["fingerprint"]
+for item in report["files"]:
+    print(item["path"], item["size"], item["mtime_ns"])
+```
+
+`fingerprint` returns one `blake3:` key with 64 lowercase hex digits.
+`fingerprint_manifest` adds an ordered reference graph, file identities,
+search paths and settings. For example, find a changed stimulus in `files`.
+Follow its `references` entries back through each parent and source line to
+the top deck. `SpiceFile.digest` continues to identify the source file alone.
+
+| Mode | Input identity | Repeat calls |
+| --- | --- | --- |
+| `checksum` (default) | BLAKE3 of each input's stored bytes, including compressed bytes for gzip | Reads every file. An optional cache can skip parsing after verifying the digest. |
+| `metadata` | Size in bytes and modification time in nanoseconds | Checks file metadata. Reuses the references for unchanged decks. Data leaves only need a stat. |
+
+Use `checksum` when same-size edits with restored timestamps must change the
+key. Metadata mode can miss those edits. The first pass uses the shared Rust
+grammar to discover dependencies, skipping ordinary device cards before
+tokenizing. Both modes cache scans in process. Use `cache=` for a persistent
+SQLite cache across CLI invocations. It stores unresolved statements, including
+paths and section selectors. Each walk repeats filename lookup to catch
+new files earlier on the search path.
+
+### Resolution and run identity
+
+- The top deck and command arguments resolve against `cwd`, which defaults
+  to the current directory. Relative references try the referring file's
+  logical parent directory (keeping a symlink's parent directory for relative
+  lookup while using the resolved target path for content identity and
+  deduplication), ordered search directories, then `cwd`. Supply search directories
+  with `search_paths=` or `-I`. The walker also recognizes simulator search
+  flags, HSPICE `.option search` and ngspice `NGSPICE_INPUT_DIR`.
+- Native Spectre `include ... section=tt` and SPICE `.lib FILE TT` select
+  the matching section and shared statements. Only those statements contribute
+  child references. Each reached file contributes its full identity, including
+  unselected library text. Repeated includes and cycles retain their edges.
+  A file, reader kind and section combination is expanded once.
+- Vector, waveform and other data inputs are leaves. HDL follows literal
+  Verilog preprocessor includes, skipping comments and strings. Missing files,
+  unresolved HDL include macros, missing sections and unset variables used
+  in paths raise `FingerprintError` with source context.
+- Paths accept `$NAME`, `${NAME}`, `$(NAME)` and `~/`. An explicit `env=`
+  mapping replaces the process environment. Referenced variables contribute
+  automatically. Use `env_vars=["CORNER"]` to include additional settings.
+  Unset and empty values have distinct keys. The JSON shows hashes for tracked
+  values and command arguments. Resolved paths remain visible.
+- The key includes schema, mode, absolute canonical paths, ordered edges,
+  sections, dialect, profile revision, search directories and ordered command
+  tokens, including unknown scalar switches. A command pins the simulator
+  dialect and working directory. `simulator_version=` adds a specific build
+  identifier. Command input files enter the graph. Output contents are ignored.
+  The parser never runs the simulator.
+- Pass `path_aliases={prefix: token}` (or repeatable `--path-alias PREFIX=TOKEN`
+  on the CLI) to rewrite directory or file prefixes—longest prefix first—to
+  logical tokens across `files`, `references`, `search_paths`,
+  `working_directory`, tracked `environment` values, and command tokens before
+  hashing, so callers can reuse the top-level `fingerprint` digest as a
+  portable cross-run cache key.
+
+This is static discovery. It conservatively scans both sides of unevaluated
+conditions. Computed filenames, implicit startup scripts, runtime script I/O
+and vendor-specific switches outside the documented profiles can require
+additional inputs. Use the manifest to check coverage on a new setup.
+
 ## CLI
 
 ```
+spice-tools command -- spectre top.scs +mt=8 -raw run.raw
+spice-tools references FILE
+spice-tools fingerprint top.scs --mode metadata --cache stack.sqlite
+spice-tools fingerprint top.scs --command "spectre top.scs +mt=8" --env CORNER --manifest
+spice-tools fingerprint top.cir --path-alias /path/to/run=<run> --path-alias /path/to/pdk=<pdk>
 spice-tools summary FILE
 spice-tools subckts FILE [--output PATH]
 spice-tools instances FILE [--subckt NAME] [--output PATH]
 ```
 
-Every command accepts `--dialect auto|hspice|ngspice|spectre|ltspice`
+File commands accept `--dialect auto|hspice|ngspice|spectre|ltspice`
 (aliases `hsp`/`ng`/`lt`/`specter`, any casing, on every surface)
 (default `auto`, detected). `subckts`/`instances` print TSV and accept
 `--output`; within a TSV column, ports/nodes/params are comma-joined.
@@ -180,19 +337,12 @@ raises `ValueError`.
 `SpiceFile.subckt(name)` raises `KeyError` when absent. The CLI turns
 these into a one-line `Error:` message with exit code 1.
 
-## Explicit non-goals (placeholder scope)
+## Scope
 
 No simulation or device-model semantics, no parameter expression
-evaluation, no `.include`/`.lib` following, no `X`-instance resolution
+evaluation, no `X`-instance resolution
 or port/arity checking, no hierarchy, no net connectivity or terminal
 roles, no linting/formatting/source rewriting, no `.if` evaluation, and
 no numeric suffix parsing (a value is the token the file contains).
-Spectre support covers keyword subcircuits, backslash continuations,
-`//` comments, and `parameters` lines; other Spectre-specific statements
-remain ordinary instance/directive records. Hierarchy,
-connectivity, include following, and expression evaluation are natural
-later steps, added only when a consumer exists — each building on the
-shared parser rather than adding grammar here.
-
 Reference sources and licensing notes are in
 [`docs/spice/README.md`](spice/README.md).

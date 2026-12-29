@@ -16,7 +16,7 @@ command-line tool for each. One package, one version, one install.
 | SDC `.sdc`, `.sdc.gz` | `sdc_tools` | `sdc-tools` | [docs/sdc.md](docs/sdc.md) |
 | OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `sta-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
 | SPEF / DSPF `.spef`, `.dspf` | `pex_tools` | `pex-tools` | [docs/pex.md](docs/pex.md) |
-| SPICE netlists `.sp`, `.cdl`, `.net`, `.cir` | `spice_tools` | `spice-tools` | [docs/spice.md](docs/spice.md) |
+| SPICE and Spectre netlists `.sp`, `.cdl`, `.net`, `.cir`, `.scs` | `spice_tools` | `spice-tools` | [docs/spice.md](docs/spice.md) |
 | Nutmeg simulation output `.raw` | `waveform_tools` | `waveform-tools` | [docs/waveform.md](docs/waveform.md) |
 
 The text-format readers accept plain or gzip-compressed input and detect
@@ -161,16 +161,20 @@ memory at a time when the file is larger than you want to load.
 ### SPICE netlists
 
 ```bash
+spice-tools command -- spectre top.scs +mt=8 -raw run.raw
+spice-tools fingerprint top.scs                 # one BLAKE3 run key
+spice-tools fingerprint top.scs --mode metadata --cache deck.sqlite
+spice-tools references top.scs                  # direct file references as JSON
 spice-tools summary cells.cdl                     # dialect, title, counts
 spice-tools subckts cells.cdl                     # name, ports, params, counts, line
 spice-tools instances cells.cdl --subckt inv      # one subcircuit's instances
 ```
 
-Structural placeholder scope: title, dialect, subcircuits, instances, and
-directives only — no hierarchy, includes, expressions, or connectivity.
-`.subckt`/`.ends` and Spectre `[inline] subckt`/`ends` definitions are both
-read, with backslash/+ continuations, `parameters` lines, and mixed
-`simulator lang=spice`/`spectre` sections. The grammar is the canonical
+The structural reader supports SPICE dot-cards and native Spectre devices,
+controls, analyses, subcircuits and mixed `simulator lang=` sections.
+It lists direct file inputs, library corners and search paths. Simulator
+command profiles interpret ngspice, HSPICE and Spectre arguments offline.
+The grammar is the canonical
 `spice-netlist-syntax` crate maintained in tree at
 `crates/spice-netlist-syntax` and shared by path with both `core` and the
 in-tree `spice-netlist-ls/` formatter/linter/LSP (`spicefmt`,

@@ -128,16 +128,10 @@ pub fn score_dialect(input: &str) -> DialectScores {
                     s.spectre += 2;
                 }
             }
-            Some(b'v') => {
-                if starts_with_ci(code, "variables ") {
-                    s.spectre += 2;
-                }
-            }
-            Some(b'i') => {
-                if starts_with_ci(code, "include \"") {
-                    s.spectre += 2;
-                }
-            }
+            Some(b'v') if starts_with_ci(code, "vec_include ") => s.spectre += DECISIVE,
+            Some(b'v') if starts_with_ci(code, "variables ") => s.spectre += 2,
+            Some(b'd') if starts_with_ci(code, "dspf_include ") => s.spectre += DECISIVE,
+            Some(b'i') if starts_with_ci(code, "include \"") => s.spectre += 2,
             _ => {}
         }
 

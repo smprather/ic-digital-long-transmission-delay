@@ -61,7 +61,7 @@ pub fn segments(input: &str, fallback: DialectKind) -> Vec<Section<'_>> {
         let text_end = pos + text.len();
         let next = if text_end < bytes.len() && bytes[text_end] == b'\n' {
             text_end + 1
-        } else if text_end + 1 <= bytes.len()
+        } else if text_end < bytes.len()
             && bytes.get(text_end) == Some(&b'\r')
             && bytes.get(text_end + 1) == Some(&b'\n')
         {

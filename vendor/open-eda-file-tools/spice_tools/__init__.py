@@ -1,4 +1,4 @@
-"""Structural SPICE netlist reader (placeholder scope).
+"""Structural SPICE netlist reader.
 
 Reads one plain or gzipped SPICE-family file into title, dialect,
 subcircuits (ports and default parameters), top-level instances, and
@@ -8,14 +8,15 @@ parenthesized ports, backslash continuations, and ``parameters`` lines) are
 recognized, and ``simulator lang=spice`` / ``simulator lang=spectre`` lines
 switch the dialect per section. This is a view over the local
 ``spice-netlist-syntax`` parser in ``crates/spice-netlist-syntax``, not an
-interpretation layer: there is no hierarchy resolution, ``.include``
-following, expression evaluation, connectivity, linting, or formatting. The
+interpretation layer. Use ``fingerprint`` for a run key or
+``fingerprint_manifest`` to inspect the resolved file graph. The
 grammar itself lives in that crate, not in this package.
 """
 
 from __future__ import annotations
 
 from os import PathLike
+from typing import NamedTuple
 
 from liberty_tools._native import SpiceDirective as _NativeDirective
 from liberty_tools._native import SpiceFile as _NativeSpiceFile
@@ -24,19 +25,29 @@ from liberty_tools._native import SpiceParam as _NativeParam
 from liberty_tools._native import SpiceSubckt as _NativeSubckt
 from liberty_tools._native import parse_spice as _parse_spice
 
+from .command import Argument, Command, UnknownFileOption, parse_command
+from .fingerprint import FingerprintError, fingerprint, fingerprint_manifest
 from .version import get_version
 
 __version__ = get_version()
 
 __all__ = [
+    "Argument",
+    "Command",
     "Directive",
+    "FileReference",
+    "FingerprintError",
     "Instance",
     "Param",
     "SpiceFile",
     "Subckt",
+    "UnknownFileOption",
     "__version__",
+    "fingerprint",
+    "fingerprint_manifest",
     "get_version",
     "parse",
+    "parse_command",
 ]
 
 _StrPath = str | PathLike[str]
@@ -93,7 +104,7 @@ class Instance:
 
     @property
     def nodes(self) -> list[str]:
-        """Node tokens by the shared parser's per-element heuristic."""
+        """Spectre terminals or SPICE node tokens by the shared parser's per-element heuristic."""
         return list(self._native.nodes)
 
     @property
@@ -124,7 +135,7 @@ class Instance:
 
 
 class Directive:
-    """One dot-card directive (``.model``, ``.param``, ``.include``, ...)."""
+    """One Spectre statement or dot-card directive (``.model``, ``.param``, ``.include``, ...)."""
 
     __slots__ = ("_native",)
 
@@ -135,6 +146,11 @@ class Directive:
     def name(self) -> str:
         """Directive name without the dot, lowercased."""
         return self._native.name
+
+    @property
+    def label(self) -> str | None:
+        """Identifier of a named Spectre statement, preserving case."""
+        return self._native.label
 
     @property
     def args(self) -> list[str]:
@@ -226,8 +242,17 @@ class Subckt:
         return f"Subckt({self.name!r}, line={self.line})"
 
 
+class FileReference(NamedTuple):
+    """Unresolved input or search directory, in source order."""
+
+    line: int
+    kind: str
+    path: str
+    section: str | None
+
+
 class SpiceFile:
-    """One parsed SPICE-family file: the structural placeholder model."""
+    """One parsed SPICE-family file: the structural model."""
 
     __slots__ = ("_native",)
 
@@ -253,6 +278,10 @@ class SpiceFile:
     def dialect(self) -> str:
         """``"hspice"``, ``"ngspice"``, ``"spectre"``, or ``"ltspice"``."""
         return self._native.dialect
+
+    def references(self) -> list[FileReference]:
+        """Direct references including subcircuit bodies, without opening files."""
+        return [FileReference(*entry) for entry in self._native.references()]
 
     def subckts(self) -> list[Subckt]:
         """Every ``.subckt``/``subckt`` declaration, in file order (duplicates kept)."""
@@ -293,7 +322,8 @@ def parse(path: _StrPath, dialect: str = "auto") -> SpiceFile:
         dialect: ``"auto"`` (detect), ``"hspice"``, ``"ngspice"``,
             ``"spectre"``, or ``"ltspice"``.
 
-    The first content statement is the title unless its first physical
+    Native .scs decks can start directly with code. For SPICE, the first
+    content statement is the title unless its first physical
     line starts with ``.``, ``*``, ``//``, ``+``, ``simulator lang=``,
     ``subckt``, ``inline subckt``, or ``parameters``;
     ``.control``/``.endc`` and ``.protect``/``.unprotect`` interiors are

@@ -1,4 +1,6 @@
-use open_eda_file_tools_core::spice::{Dialect, parse_text};
+use open_eda_file_tools_core::spice::{
+    Dialect, FileReference, ReferenceKind, parse_text, scan_dependencies,
+};
 
 #[test]
 fn parses_title_subckt_instances_and_nested_directives() {
@@ -254,4 +256,223 @@ ends BUF\n";
             ),
         ]
     );
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "spice_api_{}_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        name
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_file(dir: &std::path::Path, name: &str, text: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn leaf_paths(references: &[FileReference]) -> Vec<(usize, &str, ReferenceKind)> {
+    references
+        .iter()
+        .map(|item| (item.line, item.path.as_str(), item.kind))
+        .collect()
+}
+
+#[test]
+fn pre_osdi_references_inside_control_blocks() {
+    let cases = [
+        (
+            ".endc",
+            vec![
+                (2, "model.osdi", ReferenceKind::Leaf),
+                (3, "path with spaces/osdi.lib", ReferenceKind::Leaf),
+                (3, "single quoted.osdi", ReferenceKind::Leaf),
+                (3, "plain.osdi", ReferenceKind::Leaf),
+                (4, "/abs/model=name.osdi", ReferenceKind::Leaf),
+                (9, "after.inc", ReferenceKind::Netlist),
+                (11, "after.osdi", ReferenceKind::Leaf),
+            ],
+        ),
+        (
+            "endc",
+            vec![
+                (2, "model.osdi", ReferenceKind::Leaf),
+                (3, "path with spaces/osdi.lib", ReferenceKind::Leaf),
+                (3, "single quoted.osdi", ReferenceKind::Leaf),
+                (3, "plain.osdi", ReferenceKind::Leaf),
+                (4, "/abs/model=name.osdi", ReferenceKind::Leaf),
+                (9, "after.inc", ReferenceKind::Netlist),
+                (11, "after.osdi", ReferenceKind::Leaf),
+            ],
+        ),
+    ];
+    for (closer, expected) in cases {
+        let text = format!(
+            ".control\n\
+             pre_osdi model.osdi ; trailing semicolon\n\
+             PrE_OsDi \"path with spaces/osdi.lib\" 'single quoted.osdi' plain.osdi\n\
+             PRE_OSDI /abs/model=name.osdi // trailing slash comment\n\
+             wrdata ignored.dat\n\
+             write ignored.out\n\
+             .include ignored.inc\n\
+             {closer} // close control\n\
+             .include after.inc\n\
+             .control\n\
+             pre_osdi after.osdi\n\
+             .endc\n\
+             .end\n"
+        );
+        let file = parse_text(&text, Some(Dialect::Ngspice)).unwrap();
+        assert_eq!(
+            leaf_paths(&file.references()),
+            expected,
+            "parse_text closer: {closer}"
+        );
+
+        let dir = temp_dir("pre_osdi");
+        let path = write_file(&dir, "control.sp", &text);
+        let scan = scan_dependencies(&path, Some(Dialect::Ngspice), false).unwrap();
+        assert_eq!(
+            leaf_paths(&scan.references),
+            expected,
+            "scan_dependencies closer: {closer}"
+        );
+    }
+}
+
+#[test]
+fn bare_endc_closes_control_in_parser_and_scanner() {
+    let closers = [
+        "endc",
+        "ENDC",
+        "endc ; done",
+        "endc; done",
+        "endc // done",
+        "endc// done",
+    ];
+    for (index, closer) in closers.iter().enumerate() {
+        let text = format!(
+            ".control\n\
+             pre_osdi model.osdi\n\
+             {closer}\n\
+             R1 a b 1k\n\
+             .end\n"
+        );
+        let file = parse_text(&text, Some(Dialect::Ngspice)).unwrap();
+        assert_eq!(
+            file.directives
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["control", "endc", "end"],
+            "closer: {closer}"
+        );
+        assert_eq!(file.directives[1].line, 3, "closer: {closer}");
+        assert_eq!(file.instances.len(), 1, "closer: {closer}");
+        assert_eq!(file.instances[0].name, "R1", "closer: {closer}");
+        assert_eq!(file.instances[0].line, 4, "closer: {closer}");
+        assert_eq!(
+            leaf_paths(&file.references()),
+            [(2, "model.osdi", ReferenceKind::Leaf)],
+            "closer: {closer}"
+        );
+
+        let dir = temp_dir("bare_endc");
+        let path = write_file(&dir, &format!("case{index}.sp"), &text);
+        let scan = scan_dependencies(&path, Some(Dialect::Ngspice), false).unwrap();
+        assert_eq!(
+            leaf_paths(&scan.references),
+            [(2, "model.osdi", ReferenceKind::Leaf)],
+            "scan closer: {closer}"
+        );
+    }
+}
+
+#[test]
+fn control_outputs_other_dialects_and_missing_pre_osdi_path() {
+    let ignored = ".control\n\
+                   wrdata ignored.dat\n\
+                   write ignored.out\n\
+                   .include ignored.inc\n\
+                   pre_osdi kept.osdi\n\
+                   .endc\n";
+    let file = parse_text(ignored, Some(Dialect::Ngspice)).unwrap();
+    assert_eq!(
+        leaf_paths(&file.references()),
+        [(5, "kept.osdi", ReferenceKind::Leaf)]
+    );
+    let dir = temp_dir("control_ignored");
+    let path = write_file(&dir, "ignored.sp", ignored);
+    let scan = scan_dependencies(&path, Some(Dialect::Ngspice), false).unwrap();
+    assert_eq!(
+        leaf_paths(&scan.references),
+        [(5, "kept.osdi", ReferenceKind::Leaf)]
+    );
+
+    let hspice = ".control\npre_osdi ignored.osdi\n.endc\n";
+    let file = parse_text(hspice, Some(Dialect::Hspice)).unwrap();
+    assert!(file.references().is_empty());
+    let path = write_file(&dir, "ignored.sp", hspice);
+    let scan = scan_dependencies(&path, Some(Dialect::Hspice), false).unwrap();
+    assert!(scan.references.is_empty());
+
+    let outside = ".param x=1\n\
+                   pre_osdi outside.osdi\n\
+                   .control\n\
+                   pre_osdi inside.osdi\n\
+                   .endc\n\
+                   .end\n";
+    let file = parse_text(outside, Some(Dialect::Ngspice)).unwrap();
+    assert_eq!(
+        leaf_paths(&file.references()),
+        [(4, "inside.osdi", ReferenceKind::Leaf)]
+    );
+    let path = write_file(&dir, "outside.sp", outside);
+    let scan = scan_dependencies(&path, Some(Dialect::Ngspice), false).unwrap();
+    assert_eq!(
+        leaf_paths(&scan.references),
+        [(4, "inside.osdi", ReferenceKind::Leaf)]
+    );
+
+    let protected = ".protect\n\
+                     .control\n\
+                     pre_osdi hidden.osdi\n\
+                     .endc\n\
+                     .unprotect\n\
+                     .control\n\
+                     pre_osdi visible.osdi\n\
+                     .endc\n\
+                     .end\n";
+    let file = parse_text(protected, Some(Dialect::Ngspice)).unwrap();
+    assert_eq!(
+        leaf_paths(&file.references()),
+        [(7, "visible.osdi", ReferenceKind::Leaf)]
+    );
+    let path = write_file(&dir, "protected.sp", protected);
+    let scan = scan_dependencies(&path, Some(Dialect::Ngspice), false).unwrap();
+    assert_eq!(
+        leaf_paths(&scan.references),
+        [(7, "visible.osdi", ReferenceKind::Leaf)]
+    );
+
+    for text in [
+        ".control\npre_osdi\n.endc\n",
+        ".control\npre_osdi ; comment\n.endc\n",
+    ] {
+        let path = write_file(&dir, "missing.sp", text);
+        let err = match scan_dependencies(&path, Some(Dialect::Ngspice), false) {
+            Ok(_) => panic!("expected missing pre_osdi path error for {text:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("missing pre_osdi path at line 2"),
+            "{err}"
+        );
+    }
 }
