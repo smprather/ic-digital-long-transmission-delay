@@ -381,3 +381,35 @@ def test_tokenize_spice_netlist_consumes_oeft_highlight_tokens(monkeypatch):
     spans = tokenize_spice_netlist('* hdr\n.include "m.sp"', dialect="ngspice")
     assert seen == [('* hdr\n.include "m.sp"', "ngspice")]
     assert spans == [TokenSpan(0, 5, "comment"), TokenSpan(6, 8, "keyword")]
+
+
+def test_live_oeft_highlight_tokens_colors_built_netlist_tab(qtbot, pdk, tmp_path):
+    from longhaul.gui.netlist_highlight import TOKEN_ROLES, tokenize_spice_netlist
+
+    tech = fake_tech(pdk, tmp_path)
+    records = {}
+    w = _window(qtbot, tech, _met_solver(records))
+    w.tabs.setCurrentWidget(w.netlist_view)
+    _solve(w, qtbot)
+
+    deck_text = records["built"].decks["cycle"].text
+    spans = tokenize_spice_netlist(deck_text, dialect="ngspice")
+    roles = {s.role for s in spans}
+    assert spans, "expected live spice_tools.highlight_tokens() spans"
+    assert roles.issubset(set(TOKEN_ROLES))
+    assert {"comment", "keyword", "function", "number"}.issubset(roles)
+
+    editor = w.netlist_view.tabs.currentWidget()
+    assert isinstance(editor, QPlainTextEdit)
+    doc = editor.document()
+    assert doc is not None
+    formatted_blocks = sum(
+        1 for i in range(doc.blockCount()) if doc.findBlockByNumber(i).layout().formats()
+    )
+    assert formatted_blocks > 10
+
+    spectre_spans = tokenize_spice_netlist(
+        "// spectre\nsimulator lang=spectre\nX1 (in out) buf_4 m=2\n",
+        dialect="spectre",
+    )
+    assert {"comment", "keyword", "type", "number"}.issubset({s.role for s in spectre_spans})

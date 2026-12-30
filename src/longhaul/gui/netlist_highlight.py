@@ -18,7 +18,14 @@ from PyQt6.QtGui import (
     QTextDocument,
 )
 
-from longhaul.gui.theme import Theme, current_theme, relative_luminance
+from longhaul.gui.theme import (
+    DARK_SYNTAX_PALETTE,
+    LIGHT_SYNTAX_PALETTE,
+    SyntaxPalette,
+    Theme,
+    current_theme,
+    relative_luminance,
+)
 
 TOKEN_ROLES: tuple[str, ...] = (
     "variable",
@@ -43,51 +50,6 @@ class TokenSpan:
 
 
 TokenizeFn = Callable[[str, str], Sequence[TokenSpan]]
-
-
-@dataclass(frozen=True)
-class SyntaxPalette:
-    """Foreground colours for the nine semantic token roles."""
-
-    variable: str
-    type: str
-    function: str
-    keyword: str
-    property: str
-    string: str
-    number: str
-    comment: str
-    operator: str
-
-    def color_for(self, role: str) -> str | None:
-        return getattr(self, role, None)
-
-
-# Dark palette tuned to match Longhaul's report.css / dark surfaces (#101826, #080e1f)
-# with WCAG AA (>= 4.5:1) contrast on every role.
-DARK_SYNTAX_PALETTE = SyntaxPalette(
-    variable="#93b8ff",
-    type="#62d9f4",
-    function="#73ead3",
-    keyword="#c699ff",
-    property="#f4c474",
-    string="#b6d980",
-    number="#ff9b79",
-    comment="#8aa2bf",
-    operator="#c2d0e2",
-)
-
-LIGHT_SYNTAX_PALETTE = SyntaxPalette(
-    variable="#1e40af",
-    type="#0e7490",
-    function="#0b7a6b",
-    keyword="#6b21a8",
-    property="#9a3412",
-    string="#3f6212",
-    number="#b45309",
-    comment="#475569",
-    operator="#334155",
-)
 
 
 def palette_for_theme(theme: Theme | None = None) -> SyntaxPalette:
