@@ -599,16 +599,9 @@ class MainWindow(QMainWindow):
         self.decap_pin_slider.setToolTip(
             "VDD and VSS resistance between the driver and each decap cell instance"
         )
-        self.decap_neighbors_check = QCheckBox("Include neighbor routes")
-        self.decap_neighbors_check.setChecked(start.decap_neighbors)
-        self.decap_neighbors_check.setToolTip(
-            "When checked, instantiate decaps on active neighbor and outer stages as well as the victim"
-        )
-        self._labelled_row(primary, "", self.decap_neighbors_check)
         if not decap_names or decap_max <= 0:
             self.decap_count_slider.setEnabled(False)
             self.decap_pin_slider.setEnabled(False)
-            self.decap_neighbors_check.setEnabled(False)
         grid.setRowStretch(primary.take(), 1)
 
         control_scroll = self.settings_scroll = QScrollArea()
@@ -868,7 +861,6 @@ class MainWindow(QMainWindow):
         self.decap_combo.currentTextChanged.connect(self._schedule)
         self.decap_count_slider.valueChanged.connect(self._schedule)
         self.decap_pin_slider.valueChanged.connect(self._schedule)
-        self.decap_neighbors_check.toggled.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
         self.predriver_combo.currentTextChanged.connect(self._schedule)
         self.side_routes.changed.connect(self._on_side_settings_changed)
@@ -1203,8 +1195,6 @@ class MainWindow(QMainWindow):
                          if self.decap_count_slider.isEnabled() else 0),
             decap_pin_ohms=(self.decap_pin_slider.value()
                             if self.decap_pin_slider.isEnabled() else 0.0),
-            decap_neighbors=(self.decap_neighbors_check.isChecked()
-                             if self.decap_neighbors_check.isEnabled() else False),
             end_load=True,
             predriver=self.predriver_combo.currentText(),
             below_density=self.below_density_slider.value(),
@@ -1664,7 +1654,6 @@ class MainWindow(QMainWindow):
             self.decap_count_slider.setValue(float(route.decap_count), preserve_exact=True)
             self.decap_pin_slider.setValue(
                 float(route.decap_pin_ohms), preserve_exact=True)
-            self.decap_neighbors_check.setChecked(route.decap_neighbors)
             self._refresh_predrivers(route.vth, route.predriver)
             self.side_routes.set_settings(route.sides, shielded=route.shielded)
             self._refresh_tran_bounds()

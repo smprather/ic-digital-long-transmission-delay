@@ -181,7 +181,6 @@ def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
         decap_cell=str(data.get("decap_cell", "")),
         decap_count=int(data.get("decap_count", 0)),
         decap_pin_ohms=float(data.get("decap_pin_ohms", 0.0)),
-        decap_neighbors=bool(data.get("decap_neighbors", False)),
         shielded=shielded,
         predriver=str(data.get("predriver", "")),
         sides=parsed.sides,

@@ -401,7 +401,6 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "end_load_enabled": cfg.end_load_enabled,
             "decap_default_cell": cfg.decap_default_cell,
             "decap_count_default": cfg.decap_count_default,
-            "decap_neighbors_default": cfg.decap_neighbors_default,
         },
         "grid": {
             "length_step_um": cfg.length_step_um,
@@ -702,7 +701,6 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     if route.decap_count == 0:
         route_post["decap_cell"] = ""
         route_post["decap_pin_ohms"] = 0.0
-        route_post["decap_neighbors"] = False
     else:
         decap = tech.catalog.resolve_decap(route.decap_cell)
         if decap is not None:

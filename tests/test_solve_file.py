@@ -15,7 +15,7 @@ FULL_VALUES = {
     "sigma": 3.0, "vth": "std", "family": "buf", "drive": 4, "layer": "Metal4",
     "below_layer": "Metal3", "above_layer": "TopMetal1", "via_cuts": 1,
     "decap_cell": "sg13cmos5l_decap_4", "decap_count": 2,
-    "decap_pin_ohms": 50.0, "decap_neighbors": True, "shielded": False,
+    "decap_pin_ohms": 50.0, "shielded": False,
     "predriver": "sg13cmos5l_inv_2",
 }
 

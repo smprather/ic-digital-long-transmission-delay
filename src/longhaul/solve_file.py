@@ -70,7 +70,10 @@ def parse_solve(doc: dict, path: Path | None = None) -> SolveFile:
             raise PlanError("solve.ground_plane was renamed solve.below_layer")
         if "over_layer" in raw_solve:
             raise PlanError("solve.over_layer was renamed solve.above_layer")
-        raw_solve = {k: v for k, v in raw_solve.items() if k != "end_load"}
+        raw_solve = {
+            k: v for k, v in raw_solve.items()
+            if k not in ("end_load", "decap_neighbors")
+        }
     raw = _table(raw_solve, "solve", SOLVE_PARAMS)
     values = {k: _coerce_solve(k, v, f"solve.{k}") for k, v in raw.items()}
     if "max_tran_ns" in values and values["max_tran_ns"] <= 0:

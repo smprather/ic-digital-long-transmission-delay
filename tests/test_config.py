@@ -1353,18 +1353,17 @@ def test_decap_settings_on_demo_config():
     assert cfg.decap_count_default == 0
     assert cfg.decap_count_max == 8
     assert cfg.decap_pin_ohms == Range(default=0.0, min=0.0, max=500.0, step=50.0)
-    assert cfg.decap_neighbors_default is False
 
 
 def test_decap_no_preference_and_absent_section(tmp_path):
+    # Legacy decap.neighbors is accepted (ignored) so older configs load cleanly.
     no_pref = CONFIG.read_text().replace(
-        'default_cell = "auto"', 'default_cell = "no_preference"', 1).replace(
-        "neighbors = false", "neighbors = true", 1)
+        '\ndefault_cell = "auto"\n',
+        '\ndefault_cell = "no_preference"\nneighbors = true\n', 1)
     p1 = tmp_path / "nopref.toml"
     p1.write_text(no_pref)
     cfg1 = load_config(p1)
     assert cfg1.decap_default_cell == "auto"
-    assert cfg1.decap_neighbors_default is True
 
     stripped = re.sub(
         r"^\[decap\].*?(?=^\[execution\])", "", CONFIG.read_text(),

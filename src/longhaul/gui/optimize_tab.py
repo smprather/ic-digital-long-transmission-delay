@@ -1447,14 +1447,9 @@ class OptimizeTab(QWidget):
         self.decap_pin_slider.setToolTip(
             "VDD and VSS resistance between the driver and each decap cell instance"
         )
-        self.decap_neighbors_check = QCheckBox("Include neighbor routes")
-        self.decap_neighbors_check.setToolTip(
-            "When checked, instantiate decaps on active neighbor and outer stages as well as the victim"
-        )
         if not decap_names or decap_max <= 0:
             self.decap_count_slider.setEnabled(False)
             self.decap_pin_slider.setEnabled(False)
-            self.decap_neighbors_check.setEnabled(False)
         self.below_scale_slider = FloatSlider(
             "Scale", "×", tech.cfg.below_scale,
             editable_value=False)
@@ -1541,7 +1536,6 @@ class OptimizeTab(QWidget):
             label_width=fixed_label_w))
         content_layout.addWidget(self.decap_count_slider)
         content_layout.addWidget(self.decap_pin_slider)
-        content_layout.addWidget(self.decap_neighbors_check)
         fixed_layout.addWidget(fixed_content)
         self.fixed_content = fixed_content
         self.length_edit.editingFinished.connect(self._on_length_edited)
@@ -1570,10 +1564,6 @@ class OptimizeTab(QWidget):
             lambda value: self._set_fixed(
                 "decap_pin_ohms",
                 value if self.decap_pin_slider.isEnabled() else 0.0))
-        self.decap_neighbors_check.toggled.connect(
-            lambda checked: self._set_fixed(
-                "decap_neighbors",
-                bool(checked) if self.decap_neighbors_check.isEnabled() else False))
         self.below_scale_slider.valueChanged.connect(
             lambda value: self._set_fixed("below_scale", value))
         self.above_scale_slider.valueChanged.connect(
@@ -2388,7 +2378,7 @@ class OptimizeTab(QWidget):
                    self.below_density_slider, self.above_density_slider,
                    self.via_slider, self.supply_slider,
                    self.vdd_boost_slider, self.decap_combo, self.decap_count_slider,
-                   self.decap_pin_slider, self.decap_neighbors_check,
+                   self.decap_pin_slider,
                    self.below_scale_slider, self.above_scale_slider,
                    self.predriver_combo)
         for widget in widgets:
@@ -2413,7 +2403,6 @@ class OptimizeTab(QWidget):
             float(fixed["decap_count"]), preserve_exact=True)
         self.decap_pin_slider.setValue(
             float(fixed["decap_pin_ohms"]), preserve_exact=True)
-        self.decap_neighbors_check.setChecked(fixed["decap_neighbors"])
         self.below_scale_slider.setValue(fixed["below_scale"], preserve_exact=True)
         self.above_scale_slider.setValue(fixed["above_scale"], preserve_exact=True)
         if fixed["predriver"]:
@@ -2514,8 +2503,6 @@ class OptimizeTab(QWidget):
             decap_msg = f"decap {fixed['decap_count']}×{decap_label}"
             if fixed["decap_pin_ohms"] > 0:
                 decap_msg += f" ({format_value(fixed['decap_pin_ohms'])} Ω)"
-            if fixed["decap_neighbors"]:
-                decap_msg += " on victim + neighbors"
             parts.append(decap_msg)
         self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
 
@@ -4636,8 +4623,6 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         fixed.append((setting_label("decap_cell"), r.decap_cell or "auto"))
         fixed.append((setting_label("decap_count"), f"{r.decap_count}"))
         fixed.append((setting_label("decap_pin_ohms"), f"{r.decap_pin_ohms:g} Ω"))
-        fixed.append((setting_label("decap_neighbors"),
-                      "Victim and neighbors" if r.decap_neighbors else "Victim route only"))
     live = measured + [(label, value) for knob, label, value in knobs if knob in free]
     locked = [(label, value) for knob, label, value in knobs if knob not in free] + fixed
     by_label = dict(live)

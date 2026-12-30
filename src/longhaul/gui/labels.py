@@ -23,7 +23,6 @@ SETTING_LABELS = {
     "decap_cell": "Decap cell",
     "decap_count": "Decaps / stage",
     "decap_pin_ohms": "Decap R",
-    "decap_neighbors": "Neighbor decaps",
     "sigma": "N sigma",
     "predriver": "Pre-driver",
     "end_load": "End load",

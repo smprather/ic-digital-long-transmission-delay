@@ -978,7 +978,7 @@ def measure_coarse_tran(tech: Any, route: RouteInputs, n_stages: int,
         raise ConfigError("calibration requires a transient backend for coarse measurement")
     backend.require_search_accuracy(AccuracyMode.VERY_LOW)
     cfg = tech.cfg
-    reduced = replace(route, decap_count=0, decap_neighbors=False)
+    reduced = replace(route, decap_count=0)
     end = end_spec(cfg, tech.catalog, reduced)
     client_of = getattr(tech, "client", None)
     slot = (client_of().slot(PREPARATION, cancel)

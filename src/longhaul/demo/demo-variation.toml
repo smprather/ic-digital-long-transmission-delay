@@ -237,7 +237,6 @@ step = 1.0
 [decap]
 regex = '^sg13cmos5l_decap_\d+$'
 default_cell = "auto"
-neighbors = false
 
 [decap.count]
 default = 0

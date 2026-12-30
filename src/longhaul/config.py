@@ -280,7 +280,6 @@ class Config:
     decap_count_max: int = 0
     decap_pin_ohms: Range = field(
         default_factory=lambda: DEFAULT_DECAP_PIN_OHMS_RANGE)
-    decap_neighbors_default: bool = False
     variation_sigma_max: float = 6.0
     reduce_merge_devices: bool | None = None
     reduce_merge_key_params: tuple[str, ...] = ()
@@ -893,12 +892,12 @@ def _decap_pin_ohms_range(root: dict) -> Range:
     return rng
 
 
-def _decap_settings(root: dict) -> tuple[str, str, int, int, Range, bool]:
+def _decap_settings(root: dict) -> tuple[str, str, int, int, Range]:
     """Parse optional [decap], [decap.count], and [decap.pin_ohms] settings."""
     pin_ohms = _decap_pin_ohms_range(root)
     table = _optional_table(root, "decap")
     if table is None:
-        return "", "auto", 0, 0, pin_ohms, False
+        return "", "auto", 0, 0, pin_ohms
     regex = ""
     if "regex" in table:
         regex = _typed(table["regex"], "str", "decap.regex")
@@ -913,19 +912,15 @@ def _decap_settings(root: dict) -> tuple[str, str, int, int, Range, bool]:
         if not raw_cell:
             raise ConfigError("config key decap.default_cell must be non-empty")
         default_cell = "auto" if raw_cell == "no_preference" else raw_cell
-    neighbors = (
-        _typed(table["neighbors"], "bool", "decap.neighbors")
-        if "neighbors" in table else False
-    )
     count_table = _optional_table(root, "decap.count")
     if not regex:
         if default_cell not in ("auto", "no_preference"):
             raise ConfigError(
                 f"config key decap.default_cell {default_cell!r} requires decap.regex to be set")
         if count_table is None:
-            return "", default_cell, 0, 0, pin_ohms, neighbors
+            return "", default_cell, 0, 0, pin_ohms
     if count_table is None:
-        return regex, default_cell, 0, (DEFAULT_DECAP_COUNT_MAX if regex else 0), pin_ohms, neighbors
+        return regex, default_cell, 0, (DEFAULT_DECAP_COUNT_MAX if regex else 0), pin_ohms
     if "min" in count_table:
         low = _typed(count_table["min"], "int", "decap.count.min")
         if low != 0:
@@ -943,7 +938,7 @@ def _decap_settings(root: dict) -> tuple[str, str, int, int, Range, bool]:
         step = _typed(count_table["step"], "int", "decap.count.step")
         if step != 1:
             raise ConfigError(f"config key decap.count.step must be 1, got {step!r}")
-    return regex, default_cell, default, high, pin_ohms, neighbors
+    return regex, default_cell, default, high, pin_ohms
 
 
 def _optional_density_range(root: dict, dotted: str) -> Range:
@@ -1619,7 +1614,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
     mesh = _mesh_policy(root)
     rc_backend = _rc_backend(root)
     magic_keys = rc_backend == "magic"
-    decap_regex, decap_default_cell, decap_count_default, decap_count_max, decap_pin_ohms, decap_neighbors_default = _decap_settings(root)
+    decap_regex, decap_default_cell, decap_count_default, decap_count_max, decap_pin_ohms = _decap_settings(root)
     variation_sigma, variation_sigma_max = _variation_settings(root)
 
     merge_options = parse_reduce_merge_options(_table(root, "spice.lpe.reduce"))
@@ -1735,7 +1730,6 @@ def _config_from_root(path: Path, root: dict) -> Config:
         decap_count_default=decap_count_default,
         decap_count_max=decap_count_max,
         decap_pin_ohms=decap_pin_ohms,
-        decap_neighbors_default=decap_neighbors_default,
         theme=theme,
         time_unit=time_unit,
         length_unit=length_unit,

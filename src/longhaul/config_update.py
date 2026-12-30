@@ -164,6 +164,7 @@ OBSOLETE_KEYS: tuple[tuple[str, str], ...] = (
     ("solve.scan_start", "the stage search has one algorithm"),
     ("path.pi_per_span", "the wire mesh is set by path.mesh"),
     ("end_load.enabled", "the end load is always enabled"),
+    ("decap.neighbors", "decaps are always placed on all stage drivers"),
 )
 
 

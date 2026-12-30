@@ -202,7 +202,7 @@ the new symmetric form. GUI resume states with old sides follow the same rules.
 
 ### `[decap]`
 
-Optional section configuring decoupling-capacitor cells placed on each repeater stage's instance-side VDD/VSS rails.
+Optional section configuring decoupling-capacitor cells placed on every repeater stage driver's instance-side VDD/VSS rails (victim, neighbor, and outer stage drivers; no pre-driver or end-load).
 
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
@@ -212,7 +212,6 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `decap.count.min` | No | `int` | `0` (`must be 0`) | Minimum decaps per stage (`0` = no decaps) | — |
 | `decap.count.max` | No | `int` | `8` when `decap.regex` is set, else `0` | Maximum decaps per stage allowed in the GUI; required if `[decap.count]` is present (`> 0` requires `decap.regex`) | — |
 | `decap.pin_ohms` | No | Range | `default=0.0, min=0.0, max=500.0, step=50.0` (`min >= 0`) | VDD and VSS resistance between driver and each decap cell instance | — |
-| `decap.neighbors` | No | `bool` | `false` | Default for connecting decaps to neighbor routes as well as victim | — |
 
 ### `[solve]`, `[measure]`, `[end_load]`, `[polarity]`, `[variation]`
 

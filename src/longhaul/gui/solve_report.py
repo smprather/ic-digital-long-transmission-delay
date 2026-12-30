@@ -395,13 +395,11 @@ def _input_groups(
             decap_val = f"{route.decap_count} ({decap_area:.3g} µm² total)"
         else:
             decap_val = str(route.decap_count)
-        supply_rows.append(("Decaps / stage", decap_val,
-                            "Per-stage decoupling capacitors tied across the instance VDD/VSS rails"))
+        supply_rows.append((
+            "Decaps / stage", decap_val,
+            "Per-stage decoupling capacitors on all stage drivers (excluding pre-drivers and end loads)"))
         supply_rows.append(("Decap R", f"{route.decap_pin_ohms:g} Ω",
                             "VDD/VSS series resistance between the driver and each decap instance"))
-        supply_rows.append(("Decap scope",
-                            "Victim and neighbors" if route.decap_neighbors else "Victim route only",
-                            None))
     else:
         supply_rows.append(("Decaps / stage", "0 (none)", None))
 

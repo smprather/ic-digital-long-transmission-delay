@@ -1475,15 +1475,14 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     assert "Rvdg1 vdg1 vg1 20" in lines1
     for i in range(1, 4):
         assert f"Xd1_{i} vdp1 vdg1 sg13cmos5l_decap_4" in lines1
-    assert not any(line.startswith(("Xdl", "Xdr")) for line in lines1)
-
-    r_nbr = replace(r_ser, decap_neighbors=True)
-    d2 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_nbr,
-                    ctx.wire(r_nbr), 2, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
-    lines2 = d2.text.splitlines()
-    assert any(line.startswith("Xdl1_") for line in lines2)
-    assert any(line.startswith("Xdr1_") for line in lines2)
-    assert any(line.startswith("Xdlx1_") for line in lines2)
+    # Decaps are always placed on all main stage drivers (victim, neighbors, outer),
+    # never on pre-drivers or end-loads.
+    assert any(line.startswith("Xdl1_") for line in lines1)
+    assert any(line.startswith("Xdr1_") for line in lines1)
+    assert any(line.startswith("Xdlx1_") for line in lines1)
+    assert any(line.startswith("Xdrx1_") for line in lines1)
+    assert not any(line.startswith(("XdP", "XdE", "XdlP", "XdrP", "XdlE", "XdrE"))
+                   for line in lines1)
 
     # N=1 omits m= multiplier and keeps raw decap_pin_ohms; supply_pin_ohms=0 ties directly.
     r_one = ctx.route(
@@ -1495,10 +1494,9 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     assert "Rvdg1 vdg1 0 50" in lines3
     assert "Xd1 vdp1 vdg1 sg13cmos5l_decap_4" in lines3
     assert not any(" m=1" in line for line in lines3 if line.startswith("Xd1 "))
-    hdr = " ".join(line.lstrip("*").strip() for line in _supply_header(r_nbr, ctx.pvt, decap=cells[1]))
+    hdr = " ".join(line.lstrip("*").strip() for line in _supply_header(r_ser, ctx.pvt, decap=cells[1]))
     assert "3x sg13cmos5l_decap_4 decap per stage driver" in hdr
     assert "60 ohm per rail/instance" in hdr
-    assert "(victim and neighbors)" in hdr
 
 
 @pytest.mark.usefixtures("fake_tool_identities")
@@ -1513,9 +1511,9 @@ def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
     real_tech.wire_rc_backend = FakeWireRCBackend()
     real_tech.drive_ohms = lambda cell, cancel=None, executor=None, progress=None: 1000.0
     r_zero_a = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_4",
-                     decap_pin_ohms=0.0, decap_neighbors=False)
+                     decap_pin_ohms=0.0)
     r_zero_b = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_8",
-                     decap_pin_ohms=250.0, decap_neighbors=True)
+                     decap_pin_ohms=250.0)
     wire = real_tech.wire(r_zero_a)
     end = end_spec(real_tech.cfg, real_tech.catalog, r_zero_a)
     assert probe_key_parts(real_tech, r_zero_a, 2, wire, end, None) == probe_key_parts(

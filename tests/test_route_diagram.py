@@ -581,7 +581,6 @@ def test_zoom_driver_supply_rails_with_and_without_series_resistance(pdk):
         make_data(3, mode="opposite"),
         vdd_v=1.134, supply_pin_ohms=5.0,
         decap_cell="sg13cmos5l_decap_8", decap_count=4, decap_pin_ohms=100.0,
-        decap_neighbors=True,
     )
     scene = scene_for(data)
     assert items(scene, "driver_supply") == ()
@@ -597,15 +596,14 @@ def test_zoom_driver_supply_rails_with_and_without_series_resistance(pdk):
     assert dz.meta_dict()["decap_count"] == 4
     assert dz.meta_dict()["decap_pin_ohms"] == 100.0
     assert dz.meta_dict()["decap_ohms_label"] == "100 \u03a9/ea"
-    assert dz.meta_dict()["decap_neighbors"] is True
-    assert dz.meta_dict()["decap_scope_label"] == "Victim and neighbors"
+    assert dz.meta_dict()["decap_scope_label"] == "All stage drivers"
 
     # Even at nominal VDD, R=0 ohm, and N=0 decaps, Driver Supply zoom stays visible with
     # VDD voltage, "0 ohm" series resistors, and connected decap cell labeled N=0.
     ideal_data = dataclasses.replace(
         data, supply_pin_ohms=0.0, vdd_v=1.08,
         decap_cell="sg13cmos5l_decap_4", decap_count=0,
-        decap_pin_ohms=0.0, decap_neighbors=False,
+        decap_pin_ohms=0.0,
     )
     ideal_scene = scene_for(ideal_data)
     ideal_dz = next(i for i in items(ideal_scene, "driver_zoom_circuit"))
@@ -614,8 +612,7 @@ def test_zoom_driver_supply_rails_with_and_without_series_resistance(pdk):
     assert ideal_dz.meta_dict()["supply_pin_ohms"] == 0.0
     assert ideal_dz.meta_dict()["decap_cell"] == "sg13cmos5l_decap_4"
     assert ideal_dz.meta_dict()["decap_count"] == 0
-    assert ideal_dz.meta_dict()["decap_neighbors"] is False
-    assert ideal_dz.meta_dict()["decap_scope_label"] == "Victim route only"
+    assert ideal_dz.meta_dict()["decap_scope_label"] == "All stage drivers"
 
     # Result extraction propagates selected decap cell/count (resolving default when N=0,
     # and resolving "auto" in both from_result and _best_attempt).
@@ -640,7 +637,6 @@ def test_driver_zoom_svg_annotations_and_layout_bounds(qapp, pdk):
         make_data(3, mode="opposite"),
         vdd_v=1.134, supply_pin_ohms=5.0,
         decap_cell="sg13cmos5l_decap_8", decap_count=4, decap_pin_ohms=100.0,
-        decap_neighbors=True,
     )
     import re
 
@@ -650,17 +646,17 @@ def test_driver_zoom_svg_annotations_and_layout_bounds(qapp, pdk):
     svg_flat = "".join(re.findall(r"<text[^>]*>(.*?)</text>", svg))
     for expected in (
         "DRIVER SUPPLY", "VDD 1.134 V", "5.00 \u03a9", "100 \u03a9/ea",
-        "N=4", "sg13cm", "Victim and neighbors", "VSS",
+        "N=4", "sg13cm", "All stage drivers", "VSS",
     ):
         assert expected in svg_text or expected in svg_flat
 
     empty_decap = dataclasses.replace(
         rich, vdd_v=None, supply_pin_ohms=0.0,
-        decap_cell="", decap_count=0, decap_pin_ohms=0.0, decap_neighbors=False,
+        decap_cell="", decap_count=0, decap_pin_ohms=0.0,
     )
     svg_empty = render_schematic_svg(empty_decap, width=840, height=380)[0]
     svg_empty_flat = "".join(re.findall(r"<text[^>]*>(.*?)</text>", svg_empty))
-    for expected in ("VDD", "0 \u03a9", "N=0", "Victim route only"):
+    for expected in ("VDD", "0 \u03a9", "N=0", "All stage drivers"):
         assert expected in svg_empty_flat
 
     # Narrow/short canvas near minimumSizeHint stays in-bounds without crashing or clipping Stage Zoom.

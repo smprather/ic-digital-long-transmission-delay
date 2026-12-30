@@ -292,8 +292,6 @@ def _supply_header(
             )
             if route.decap_pin_ohms > 0:
                 decap_line += f" ({_fmt_g(route.decap_pin_ohms)} ohm per rail/instance)"
-            if route.decap_neighbors:
-                decap_line += " (victim and neighbors)"
             lines.append(decap_line)
     return _header_block("Supply", lines)
 

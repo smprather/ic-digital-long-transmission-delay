@@ -256,7 +256,7 @@ class FastStageSeed:
                          for directory in getattr(tech, "cache_from", ()))
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            reduced = replace(route, decap_count=0, decap_neighbors=False)
+            reduced = replace(route, decap_count=0)
             end = end_spec(tech.cfg, tech.catalog, reduced)
             with tech.client().slot(PREPARATION, self.cancel):
                 try:

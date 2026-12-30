@@ -53,7 +53,7 @@ from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 #   above_density    lower metal density above only lowers capacitance
 FIXED_FIELDS = ("length_um", "via_cuts", "supply_pin_ohms",
                 "vdd_boost_pct", "decap_cell", "decap_count", "decap_pin_ohms",
-                "decap_neighbors", "below_scale", "above_scale", "predriver",
+                "below_scale", "above_scale", "predriver",
                 "below_layer", "above_layer", "below_density", "above_density")
 KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
@@ -65,7 +65,7 @@ METRICS = ("delay", "window", "energy", "area", "um_per_bit")
 SEARCH_MODES = ("pattern", "batch")
 _SEARCH_KEYS = ("seed_max",)
 _LEGACY_SEARCH_KEYS = ("tol", "restarts")
-_LEGACY_LOCK_KEYS = ("end_load",)
+_LEGACY_LOCK_KEYS = ("end_load", "decap_neighbors")
 # Range grids are materialized and sorted repeatedly during search.
 _MAX_RANGE_POINTS = 1_000_000
 
@@ -937,8 +937,7 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
         raise PlanError(
             "free.vdd_boost_pct: supply voltage is always locked; it is part "
             "of the problem statement, not a search knob")
-    for decap_knob in ("decap_cell", "decap_count", "decap_pin_ohms",
-                       "decap_neighbors"):
+    for decap_knob in ("decap_cell", "decap_count", "decap_pin_ohms"):
         if decap_knob in free:
             raise PlanError(
                 f"free.{decap_knob}: decap selection is always locked; it is part "

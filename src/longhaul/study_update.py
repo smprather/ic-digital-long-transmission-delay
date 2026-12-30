@@ -36,6 +36,15 @@ OBSOLETE_STUDY_KEYS: tuple[StudyObsoleteKey, ...] = (
     StudyObsoleteKey("optimize", "lock.end_load", "the end load is always enabled"),
     StudyObsoleteKey("solve", "solve.end_load", "the end load is always enabled"),
     StudyObsoleteKey("sweep", "sweep.fixed.end_load", "the end load is always enabled"),
+    StudyObsoleteKey(
+        "optimize", "lock.decap_neighbors",
+        "decaps are always placed on all stage drivers"),
+    StudyObsoleteKey(
+        "solve", "solve.decap_neighbors",
+        "decaps are always placed on all stage drivers"),
+    StudyObsoleteKey(
+        "sweep", "sweep.fixed.decap_neighbors",
+        "decaps are always placed on all stage drivers"),
 )
 
 

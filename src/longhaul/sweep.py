@@ -220,7 +220,7 @@ def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
         return catalog.decap_names() or ("",)
     if param == "decap_count":
         return tuple(range(getattr(cfg, "decap_count_max", 0) + 1))
-    return (False, True)  # decap_neighbors, shielded
+    return (False, True)  # shielded
 
 
 def _dedupe(values) -> list:

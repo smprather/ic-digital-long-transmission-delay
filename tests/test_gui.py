@@ -3237,22 +3237,19 @@ def test_decap_controls_round_trip_through_solve_file(qtbot, gui_tech):
     w.decap_combo.setCurrentText("sg13cmos5l_decap_8")
     w.decap_count_slider.setValue(4.0)
     w.decap_pin_slider.setValue(150.0)
-    w.decap_neighbors_check.setChecked(True)
     saved = w.solve_file()
     assert saved.values["decap_cell"] == "sg13cmos5l_decap_8"
     assert saved.values["decap_count"] == 4
     assert saved.values["decap_pin_ohms"] == 150.0
-    assert saved.values["decap_neighbors"] is True
 
     fresh = window(qtbot, gui_tech)
     fresh.set_solve_file(saved)
     assert fresh.decap_combo.currentText() == "sg13cmos5l_decap_8"
     assert fresh.decap_count_slider.value() == 4.0
     assert fresh.decap_pin_slider.value() == 150.0
-    assert fresh.decap_neighbors_check.isChecked() is True
     r = fresh.route()
-    assert (r.decap_cell, r.decap_count, r.decap_pin_ohms, r.decap_neighbors) == (
-        "sg13cmos5l_decap_8", 4, 150.0, True)
+    assert (r.decap_cell, r.decap_count, r.decap_pin_ohms) == (
+        "sg13cmos5l_decap_8", 4, 150.0)
 
 
 def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
@@ -3647,14 +3644,12 @@ def test_optimize_tab_and_spec_decap_support(qtbot, gui_tech, tmp_path):
     w.decap_combo.setCurrentText("sg13cmos5l_decap_8")
     w.decap_count_slider.setValue(3.0)
     w.decap_pin_slider.setValue(100.0)
-    w.decap_neighbors_check.setChecked(True)
     w.optimize_tab.copy_from_main()
 
     problem = w.optimize_tab.problem()
     assert problem.locked["decap_cell"] == "sg13cmos5l_decap_8"
     assert problem.locked["decap_count"] == 3
     assert problem.locked["decap_pin_ohms"] == 100.0
-    assert problem.locked["decap_neighbors"] is True
 
     opt_path = tmp_path / "opt.toml"
     opt_path.write_text(dump_problem(problem))

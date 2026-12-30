@@ -24,8 +24,7 @@ _ANY: Any = None
 
 def _route(tech, **changes):
     route = default_route(tech.cfg, tech.catalog, tech.stack)
-    return dataclasses.replace(route, length_um=2000.0, decap_count=0,
-                               decap_neighbors=False, **changes)
+    return dataclasses.replace(route, length_um=2000.0, decap_count=0, **changes)
 
 
 @pytest.mark.slow
@@ -189,7 +188,7 @@ def test_a_coarse_spectre_job_round_trips_through_the_farm_as_its_coarse_backend
     backend = SpectreTransientBackend("sp-1", simulator_args=configured)
     tech.transient_backend = backend
     route = make_route(pdk, length_um=2000.0)
-    reduced = dataclasses.replace(route, decap_count=0, decap_neighbors=False)
+    reduced = dataclasses.replace(route, decap_count=0)
     end = end_spec(tech.cfg, tech.catalog, reduced)
     netlists = {cell.name: pdk.cfg.netlists[0]
                 for cell in tech.cells_for(reduced, end)}

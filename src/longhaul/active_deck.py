@@ -322,8 +322,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         ramp_fall = max_tran_ramp_seconds(th, "fall", max_tran_ns)
     decap = (catalog.resolve_decap(route.decap_cell)
              if route.decap_count > 0 and catalog.decaps else None)
-    neighbor_decap = decap if route.decap_neighbors else None
-    neighbor_decap_count = route.decap_count if route.decap_neighbors else 0
+    neighbor_decap = decap
+    neighbor_decap_count = route.decap_count if decap is not None else 0
     cells: list = [cell]
     if predriver_cell.name not in {c.name for c in cells}:
         cells.append(predriver_cell)

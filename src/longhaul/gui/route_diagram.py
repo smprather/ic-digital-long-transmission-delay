@@ -372,7 +372,6 @@ class RouteDiagramData:
     decap_cell: str = ""
     decap_count: int = 0
     decap_pin_ohms: float | None = None
-    decap_neighbors: bool = False
     cg_stage_f: float | None = None
     cg_split: tuple[tuple[str, float], ...] = ()
     cc_side_stage_f: float | None = None
@@ -532,7 +531,6 @@ class RouteDiagramData:
             decap_count=(rf.decap_count if (rf is not None and rf.decap_count > 0)
                          else route.decap_count),
             decap_pin_ohms=route.decap_pin_ohms,
-            decap_neighbors=route.decap_neighbors,
             cg_stage_f=cg_stage, cg_split=cg_split,
             cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
             stage_delays_s=delays, stage_ir_v=irs,
@@ -603,7 +601,6 @@ class RouteDiagramData:
             decap_count=(rf.decap_count if (rf is not None and rf.decap_count > 0)
                          else route.decap_count),
             decap_pin_ohms=route.decap_pin_ohms,
-            decap_neighbors=route.decap_neighbors,
             cg_stage_f=cg_stage, cg_split=cg_split,
             cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
             default_stage=min(2, n),
@@ -1212,9 +1209,7 @@ def build_schematic_scene(
               ("cell_name", data.cell_name), ("inverting", data.cell_inverting),
               ("decap_cell", data.decap_cell), ("decap_count", data.decap_count),
               ("decap_pin_ohms", r_decap), ("decap_ohms_label", decap_ohms_lbl),
-              ("decap_neighbors", data.decap_neighbors),
-              ("decap_scope_label",
-               "Victim and neighbors" if data.decap_neighbors else "Victim route only"),
+              ("decap_scope_label", "All stage drivers"),
               ("zoom", True)),
     ))
 
@@ -1802,16 +1797,12 @@ def _draw_driver_zoom_circuit(
     cell_name = str(meta.get("cell_name") or "")
     decap_cell = str(meta.get("decap_cell") or "")
     decap_count = int(meta.get("decap_count") or 0)
-    decap_neighbors = bool(meta.get("decap_neighbors"))
 
     pad_x = max(10.0, min(14.0, item.width * 0.05))
     in_left = item.x + pad_x
     in_right = item.x + item.width - pad_x
 
-    scope_lbl = str(
-        meta.get("decap_scope_label")
-        or ("Victim and neighbors" if decap_neighbors else "Victim route only")
-    )
+    scope_lbl = str(meta.get("decap_scope_label") or "All stage drivers")
     heading_lbl = str(meta.get("heading") or f"DRIVER SUPPLY \u00b7 stage {item.stage or 1}")
     head_w = QFontMetrics(f_zoom_head).horizontalAdvance(heading_lbl)
     fm_annot = QFontMetrics(f_annot)

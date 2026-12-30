@@ -40,7 +40,6 @@ class RouteInputs:
     decap_cell: str = ""
     decap_count: int = 0
     decap_pin_ohms: float = 0.0
-    decap_neighbors: bool = False
     shielded: bool = False
     predriver: str = ""
     sides: SideRoutes = field(default_factory=SideRoutes)
@@ -135,7 +134,6 @@ class RouteFacts:
     decap_cell: str = ""
     decap_count: int = 0
     decap_pin_ohms: float = 0.0
-    decap_neighbors: bool = False
     decap_area_um2: float = 0.0
 
 
@@ -219,7 +217,6 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         decap_cell=decap.name if decap is not None else "",
         decap_count=route.decap_count if decap is not None else 0,
         decap_pin_ohms=route.decap_pin_ohms if decap is not None else 0.0,
-        decap_neighbors=route.decap_neighbors if decap is not None else False,
         decap_area_um2=decap_area,
     )
 
@@ -435,7 +432,6 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         decap_cell=default_decap.name if default_decap is not None else "",
         decap_count=getattr(cfg, "decap_count_default", 0),
         decap_pin_ohms=getattr(getattr(cfg, "decap_pin_ohms", None), "default", 0.0),
-        decap_neighbors=getattr(cfg, "decap_neighbors_default", False),
         predriver=default_predriver.name,
     )
     # The config's default width is an automatic choice, so its LEF floor is

@@ -34,7 +34,6 @@ COVERAGE: dict[str, str] = {
     "decap_count_default": "run",
     "decap_count_max": "run",
     "decap_pin_ohms": "run",
-    "decap_neighbors_default": "run",
     "default_family": "run",
     "default_drive": "run",
     "default_length_um": "run",
@@ -214,7 +213,6 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "decap_count_default": 2,
     "decap_count_max": 16,
     "decap_pin_ohms": Range(50.0, 0.0, 600.0, 50.0),
-    "decap_neighbors_default": True,
     "default_max_tran_ns": 0.9,
     "max_tran_step_ns": 0.1,
     "max_tran_range_ns": (0.02, 1.5),
@@ -353,8 +351,6 @@ def test_a_route_decap_changes_the_key(pdk, tmp_path):
     assert "sg13cmos5l_decap_4" in parts["post"]["cells"]
     with_decap_r = replace(with_decap, decap_pin_ohms=50.0)
     assert probe_key(tech, with_decap_r, 3) != probe_key(tech, with_decap, 3)
-    with_decap_nbr = replace(with_decap, decap_neighbors=True)
-    assert probe_key(tech, with_decap_nbr, 3) != probe_key(tech, with_decap, 3)
 
 
 @pytest.mark.parametrize("field,value", sorted(RUN_PERTURBATIONS.items()))

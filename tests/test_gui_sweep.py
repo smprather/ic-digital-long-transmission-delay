@@ -2081,20 +2081,18 @@ def test_vdd_boost_copies_from_solve_and_round_trips_a_sweep_file(win, tmp_path)
 
 def test_decap_params_copy_and_sweep_across_axis_and_fixed(win):
     tab = win.sweep_tab
-    for param in ("decap_cell", "decap_count", "decap_pin_ohms", "decap_neighbors"):
+    for param in ("decap_cell", "decap_count", "decap_pin_ohms"):
         assert tab.x_combo.findData(param) >= 0
         assert tab.group_rows[0].param.findData(param) >= 0
 
     win.decap_combo.setCurrentText("sg13cmos5l_decap_8")
     win.decap_count_slider.setValue(3.0)
     win.decap_pin_slider.setValue(100.0)
-    win.decap_neighbors_check.setChecked(True)
     tab.copy_from_main()
     fixed = tab.fixed_values()
     assert fixed["decap_cell"] == "sg13cmos5l_decap_8"
     assert fixed["decap_count"] == 3
     assert fixed["decap_pin_ohms"] == 100.0
-    assert fixed["decap_neighbors"] is True
 
     choose(tab.x_combo, "decap_cell")
     for i in range(tab._x.choices.count()):
