@@ -1534,9 +1534,9 @@ def build_schematic_scene(
         x_top = zoom_anchors[top_row]
         x_bot = zoom_anchors[bot_row]
         slanted = abs(x_top - x_bot) > 0.5
-        # When the upper slanted coupling shifts right toward the victim's
-        # receiver via label, place the Cc text on the left side of the plates.
-        cc_label_left = slanted and top_row == "left" and (x_top + x_bot) / 2.0 > z_xb - 58.0
+        # When a slanted coupling shifts right toward the victim's receiver
+        # via labels, place the Cc text on the left side of the plates.
+        cc_label_left = slanted and (x_top + x_bot) / 2.0 > z_xb - 58.0
         items.append(SceneItem(
             kind="coupling_cap",
             x=x_top, y=y_top + 6.0, x2=x_bot, y2=y_bot - 6.0,
@@ -2188,25 +2188,29 @@ def draw_schematic(
                 bcx = (bx0 + bx1) / 2.0
                 fm_sub = QFontMetrics(f_tiny)
                 fm_lbl = QFontMetrics(f_small)
-                sub_h = fm_sub.height() + 2.0 if item.sublabel else 0.0
+                sub_line_h = fm_sub.height() + 1.0
                 lbl_h = fm_lbl.height() + 2.0 if item.label else 0.0
-                avail_w = max(24.0, abs(item.x2 - item.x) - 4.0)
-                sub_text = (
-                    _fitting(fm_sub, (item.sublabel,
-                                      item.sublabel.replace(" pillar", ""),
-                                      f"{meta.get('from_layer')}\u2192{meta.get('to_layer')}"),
-                             avail_w)
-                    if item.sublabel else ""
-                )
-                sub_w = fm_sub.horizontalAdvance(sub_text) + 4.0 if sub_text else 0.0
+                avail_w = max(24.0, abs(item.x2 - item.x) - 14.0)
+                sub_lines: list[str] = []
+                if item.sublabel:
+                    from_l = meta.get("from_layer")
+                    to_l = meta.get("to_layer")
+                    if from_l and to_l:
+                        cuts = meta.get("cuts")
+                        prefix = f"{cuts}-via pillar" if cuts is not None else "via pillar"
+                        short_prefix = f"{cuts}-via" if cuts is not None else "via"
+                        sub_lines = [
+                            _fitting(fm_sub, (prefix, short_prefix), avail_w),
+                            f"{from_l}\u2192{to_l}",
+                        ]
+                    else:
+                        sub_lines = [item.sublabel]
+                sub_w = max((fm_sub.horizontalAdvance(ln) + 4.0 for ln in sub_lines), default=0.0)
                 lbl_w = fm_lbl.horizontalAdvance(item.label) + 6.0 if item.label else 0.0
-                tw = min(avail_w + 4.0, max(bx1 - bx0, sub_w, lbl_w))
-                side = meta.get("side")
+                tw = min(abs(item.x2 - item.x) - 6.0, max(bx1 - bx0, sub_w, lbl_w))
+                tw = max(tw, 24.0)
                 tx = bcx - tw / 2.0
-                if side == "up":
-                    tx = min(max(item.x + 2.0, tx), item.x2 - tw - 2.0)
-                elif side == "down":
-                    tx = max(item.x + 2.0, min(item.x2 - tw - 2.0, tx))
+                tx = max(item.x + 3.0, min(item.x2 - tw - 3.0, tx))
                 if item.label:
                     painter.setFont(f_small)
                     painter.setPen(colors.ink)
@@ -2215,14 +2219,15 @@ def draw_schematic(
                         Qt.AlignmentFlag.AlignCenter,
                         item.label,
                     )
-                if sub_text:
+                if sub_lines:
                     painter.setFont(f_tiny)
                     painter.setPen(colors.muted)
-                    painter.drawText(
-                        QRectF(tx, item.y + 7.0, tw, sub_h),
-                        Qt.AlignmentFlag.AlignCenter,
-                        sub_text,
-                    )
+                    for idx, line in enumerate(sub_lines):
+                        painter.drawText(
+                            QRectF(tx, item.y + 7.0 + idx * sub_line_h, tw, sub_line_h),
+                            Qt.AlignmentFlag.AlignCenter,
+                            line,
+                        )
 
         elif item.kind == "resistor" and item.x2 is not None and item.y2 is not None:
             body_frac = float(meta.get("body_frac", 0.5))
