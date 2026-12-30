@@ -1004,6 +1004,7 @@ def _gui(args) -> int:
 
     import longhaul.gui as gui
     from longhaul.gui.desktop import isolate_from_desktop
+    from longhaul.gui.icon import install_app_icon
     from longhaul.gui.session import GuiSession
     from longhaul.gui.theme import install_theme
 
@@ -1012,6 +1013,7 @@ def _gui(args) -> int:
         isolate_from_desktop()
         app = QApplication([sys.argv[0]])
     assert isinstance(app, QApplication)
+    install_app_icon(app)
     theme_override = getattr(args, "theme", None)
     startup_theme = theme_override
     if startup_theme is None:

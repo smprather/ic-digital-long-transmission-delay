@@ -73,8 +73,8 @@ from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
 from longhaul.gui.accurate_window import AccurateWindow
 from longhaul.gui.config_dialog import ConfigDialog
-from longhaul.gui.log_viewer import LogViewerWindow, bind_log_links
 from longhaul.gui.desktop import open_in_desktop_browser, open_with_desktop_handler
+from longhaul.gui.icon import app_icon
 from longhaul.gui.jobs import (
     ACCURATE,
     OPTIMIZE,
@@ -87,6 +87,7 @@ from longhaul.gui.jobs import (
 from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tooltip
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
+from longhaul.gui.log_viewer import LogViewerWindow, bind_log_links
 from longhaul.gui.netlist_window import NetlistView, NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import (
@@ -409,6 +410,7 @@ class MainWindow(QMainWindow):
         self._cut_error: str | None = None
         self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
+        self.setWindowIcon(app_icon())
         self._build_menu_bar()
         # The default launch size: room for the inputs and both results columns.
         self.resize(1700, 1300)

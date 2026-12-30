@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.gui.icon import app_icon
 from longhaul.gui.widgets import set_running_indicator
 from longhaul.load_progress import LibertyFile, LoadProgress, human_size
 
@@ -176,6 +177,7 @@ class LoadingWindow(QMainWindow):
     def __init__(self, title: str, panel: LoadProgressPanel | None = None) -> None:
         super().__init__()
         self.setWindowTitle(title)
+        self.setWindowIcon(app_icon())
         self.resize(1700, 1300)
         self.panel = panel if panel is not None else LoadProgressPanel()
         self.cancel_button = QPushButton("Cancel", self)

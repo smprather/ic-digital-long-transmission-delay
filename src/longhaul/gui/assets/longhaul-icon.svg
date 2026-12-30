@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Longhaul">
+  <defs
+     id="defs2">
+    <g
+       id="wheel">
+      <ellipse
+         rx="23"
+         ry="24"
+         fill="#172342"
+         id="ellipse1" />
+      <circle
+         r="10"
+         fill="#eef3ff"
+         id="circle1" />
+      <circle
+         r="3.5"
+         fill="#172342"
+         id="circle2" />
+    </g>
+  </defs>
+  <defs>
+    <clipPath id="badge-clip">
+      <rect x="10" y="10" width="236" height="236" rx="48"/>
+    </clipPath>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="52" fill="#eef3ff" stroke="#172342" stroke-width="10"/>
+  <g clip-path="url(#badge-clip)">
+    <g style="fill:#ffa41b;stroke:#e02b20;stroke-width:6.2;stroke-linejoin:round;paint-order:stroke fill">
+      <g transform="translate(-200 -32) scale(1.32) skewX(-6)">
+        <path
+           style="font-size:84.86px"
+           d="m 200.33722,115 11.54096,-54.64984 h 18.2449 l -8.65572,40.7328 h 23.42136 L 242.00348,115 Z"
+           id="path24" />
+      </g>
+      <g transform="translate(-368 -32) scale(1.32) skewX(-6)">
+        <path
+           style="font-size:84.86px"
+           d="m 384.08586,115 11.54096,-54.64984 h 18.2449 l -3.98842,19.0935 h 16.20826 l 3.98842,-19.0935 h 18.2449 L 436.78392,115 h -18.2449 l 3.98842,-19.0935 H 406.31918 L 402.33076,115 Z"
+           id="path26" />
+      </g>
+    </g>
+    <g transform="translate(-30 92) scale(0.352)">
+      <g
+     id="truck-layer"
+     transform="translate(0 120)">
+    <g
+       id="artwork"
+       transform="translate(86 0) skewX(-18)">
+      
+      <g
+         id="trailer">
+        <path
+           fill="#172342"
+           d="M131 129H272L261 174H253C249 161 238 152 224 152S199 161 195 174H193C189 161 178 152 164 152S139 161 135 174H120Z"
+           id="path8" />
+        <path
+           fill="#172342"
+           d="M414 133H448L443 153H402Z"
+           id="path9" />
+        <path
+           fill="#244de8"
+           d="M133 25H479Q488.6 25 488 34L482 131Q481.4 140 472 140H133Q119 140 119 126V39Q119 25 133 25Z"
+           id="path10" />
+        <path
+           fill="#a8bdff"
+           d="M128 121H182L179 126H126ZM388 121H439L437 126H386Z"
+           id="path11" />
+        <g
+           id="inverter"
+           fill="none"
+           stroke="#fff"
+           stroke-width="7"
+           stroke-linecap="round"
+           stroke-linejoin="round">
+          <path
+             d="M216 82H255M255 54V110L322 82Z M340 82H379"
+             id="path12" />
+          <circle
+             cx="331"
+             cy="82"
+             r="9"
+             id="circle12" />
+        </g>
+      </g>
+      <g
+         id="tractor">
+        <path
+           fill="#172342"
+           d="M370 150H487L493 53C494 40 502 31 515 31H552C573 31 586 40 597 56L619 94L681 104C690 106 695 112 696 121L699 158C700 168 695 174 685 174H671C667 161 656 152 642 152S617 161 613 174H488C484 161 473 152 459 152S434 161 430 174H428C424 161 413 152 399 152S374 161 370 174H362Z"
+           id="path13" />
+        <path
+           fill="#3e5278"
+           d="M509 61H524L521 99H506Z"
+           id="path14" />
+        <path
+           fill="#eef3ff"
+           d="M551 59H574C581 59 586 63 590 70L606 97L552 106C548 107 545 104 545 100L547 64C547 61 548 59 551 59Z"
+           id="path15" />
+        <path
+           fill="#244de8"
+           d="M504 120H573L561 131H503Z"
+           id="path16" />
+        <path
+           fill="#a8bdff"
+           d="M511 151H581L574 158H550L544 165H505Z"
+           id="path17" />
+        <path
+           fill="none"
+           stroke="#3e5278"
+           stroke-width="4"
+           stroke-linecap="round"
+           d="M611 150C618 141 629 136 642 136C655 136 665 141 672 149"
+           id="path18" />
+        <path
+           fill="#eef3ff"
+           d="M671 120L687 123L688 132H677Z"
+           id="path19" />
+        <path
+           fill="#a8bdff"
+           d="M678 157H699V158C699 160 699 163 698 165H675Z"
+           id="path20" />
+      </g>
+      <g
+         id="wheels">
+        <use
+           href="#wheel"
+           x="164"
+           y="181"
+           id="use20" />
+        <use
+           href="#wheel"
+           x="224"
+           y="181"
+           id="use21" />
+        <use
+           href="#wheel"
+           x="399"
+           y="181"
+           id="use22" />
+        <use
+           href="#wheel"
+           x="459"
+           y="181"
+           id="use23" />
+        <use
+           href="#wheel"
+           x="642"
+           y="181"
+           id="use24" />
+      </g>
+    </g>
+  </g>
+
+    </g>
+  </g>
+</svg>
