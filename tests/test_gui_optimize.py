@@ -848,7 +848,8 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     out = tab.problem()
     # The study keeps the geometry it was saved with, not the Solve tab's 3 mm.
     assert out.locked["length_um"] == 5000.0
-    assert out.fixed == problem.fixed
+    expected_fixed = {**problem.fixed, "predriver": "sg13cmos5l_buf_4"}
+    assert out.fixed == expected_fixed
     assert (out.fixed["below_scale"], out.fixed["above_scale"]) == (1.0, 1.0)
     assert out.fixed["vdd_boost_pct"] == 0.0
     assert out.locked["max_tran_ns"] == problem.max_tran_ns == 0.4
@@ -914,8 +915,8 @@ def test_side_routes_sit_in_the_same_layer_section(win):
                 for i in range(layout.count())
                 if isinstance(layout.itemAt(i).widget(), SectionHeading)]
     assert [text for _i, text in headings] == [
-        "Inputs", "Geometry", "Same Layer", "Below", "Above", "Load", "Supply",
-        "Decoupling Cap Cells"]
+        "Inputs", "Geometry", "Same Layer", "Below", "Above", "Pre-driver & Load",
+        "Supply", "Decoupling Cap Cells"]
     index = next(i for i, text in headings if text == "Same Layer")
     assert layout.itemAt(index + 1).widget() is tab.side_routes
 
@@ -1915,7 +1916,7 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     tab.below_scale_slider.setValue(1.5)
     tab.above_scale_slider.setValue(1.5)
     tab.sigma_slider.setValue(1.5)
-    tab.end_load_check.setChecked(True)
+    tab.predriver_combo.setCurrentText("sg13cmos5l_inv_2")
     problem = tab.problem()
     assert problem.locked["spacing_factor"] == 2.0
     assert problem.locked["via_cuts"] == 2
@@ -1923,7 +1924,7 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     assert problem.locked["below_scale"] == 1.5
     assert problem.locked["above_scale"] == 1.5
     assert problem.sigma == 1.5
-    assert problem.locked["end_load"] is True
+    assert problem.locked["predriver"] == "sg13cmos5l_inv_2"
     # Import remains the explicit way to replace the whole snapshot.
     tab.knobs["spacing_factor"].set_locked(1.0)
     tab.copy_from_main()

@@ -608,11 +608,19 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
     tech.cell_netlists = lambda cells, cancel=None: {c.name: pdk.cfg.netlists[0] for c in cells}
     def _cells_for(route, end):
         cells = [tech.catalog.get(route.vth, route.family, route.drive)]
-        if end.cell is not None:
+        predriver_cell = tech.catalog.resolve_predriver(
+            getattr(route, "predriver", "") or tech.cfg.predriver,
+            route.vth,
+            tech.cfg.end_load_family,
+            tech.cfg.end_load_drive,
+        )
+        if predriver_cell.name not in {c.name for c in cells}:
+            cells.append(predriver_cell)
+        if end.cell is not None and end.cell.name not in {c.name for c in cells}:
             cells.append(end.cell)
         if getattr(route, "decap_count", 0) > 0 and getattr(tech.catalog, "decaps", None):
             decap = tech.catalog.resolve_decap(getattr(route, "decap_cell", ""))
-            if decap is not None:
+            if decap is not None and decap.name not in {c.name for c in cells}:
                 cells.append(decap)
         return tuple(dict.fromkeys(cells))
 

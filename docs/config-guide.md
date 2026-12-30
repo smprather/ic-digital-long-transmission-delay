@@ -67,7 +67,7 @@ Two different regexes inspect two different strings:
   - Power and ground pins are read from LEF `USE POWER` and `USE GROUND` pins (IHP `.lib` files lack `pg_pin` groups, so LEF is authoritative):
     - If a cell has **1 `USE POWER` pin** and **1 `USE GROUND` pin**, leave `[cells.rail_pins]` empty or absent.
     - If a multi-rail / well-tap / back-gate cell has **more than one** `USE POWER` or `USE GROUND` pin in LEF (e.g. `VDD`, `VPW`, `VSS`, `VNW`), you **must** map every auxiliary pin in `[cells.rail_pins]` (`VPW = "ground"`, `VNW = "power"`), leaving **exactly one** unmapped primary power pin and **one** unmapped primary ground pin. Mapping a `USE POWER` pin as `"ground"` (or vice versa) is refused.
-- **`[end_load]` and `[polarity]` cross-Vth checks:** at load time, `longhaul` checks that `end_load` (`family`, `drive`) and `polarity` (`restore_family`, `restore_drive`) exist for **every** `vth` in the catalog, and that `restore_family` is an **inverting** cell.
+- **`[cells] boundary_regex`, `[end_load]`, and `[polarity]` checks:** `boundary_regex` selects the shared pool of cells allowed as both pre-drivers and end loads (empty falls back to `cells.regex`). At load time, `longhaul` checks that `end_load` (`family`, `drive`) exists in the boundary pool for **every** `vth`, that `solve.predriver` (when non-empty) matches a boundary cell, that `polarity` (`restore_family`, `restore_drive`) exists in the catalog for **every** `vth`, and that `restore_family` is an **inverting** cell. Pre-drivers and end loads are always enabled (there is no `end_load.enabled` key; `check --update` removes it if present).
 - **SPICE `.subckt` requirement:** every matched cell must have a matching `.subckt <cell>` in `[spice] netlists` (case-insensitive) to establish schematic port count and order (`lpe_library` and Magic LPE reorder extracted views to match it).
 
 ### 2.4 `[lef]`: Layer Ordering & `ignore_layers`
@@ -123,6 +123,7 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
 | `cells.regex` | Yes | `str` | `fullmatch` regex | Optional named groups: `family`, `drive`, `vth` | — |
+| `cells.boundary_regex` | No | `str` | `fullmatch` regex (default `""` falls back to `cells.regex`) | Shared pool for pre-driver and end-load cells; optional named groups: `family`, `drive`, `vth` | Yes |
 | `cells.default_family` | Yes | `str` | non-empty | Default buffer/inverter family in CLI & GUI | — |
 | `cells.default_drive` | Yes | `int` | `>= 1` | Default drive integer (falls back to nearest drive in Vth) | — |
 | `cells.rail_pins` | No | `table[str -> str]` | `{}` (`"power"` or `"ground"`) | Maps auxiliary LEF supply pins so 1 primary power + 1 primary ground remain | — |
@@ -220,18 +221,18 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `solve.default_max_tran_ns` | Yes | `float` | finite `> 0` | Default max-transition limit (ns) | — |
 | `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider/check snap step (ns) | — |
 | `solve.max_tran_range_ns` | No | `list[float]` | `[0.01, 2.0]` (two finite `> 0`, low `<` high) | Max-transition slider/check range in ns, snapped to `solve.max_tran_step_ns` (low up, high down); GUI/check only, not in the probe key | Yes |
-| `solve.stimulus_ramp_ns` | No | `float` | `0.03` (finite `> 0`) | Full-swing ideal ramp into the pre-driver cell copy on the no-limit deck path and in the drive measurement (ns); enters those decks/probe keys | Yes |
+| `solve.stimulus_ramp_ns` | No | `float` | `0.03` (finite `> 0`) | Full-swing ideal ramp into the pre-driver cell on the no-limit deck path and in the drive measurement (ns); enters those decks/probe keys | Yes |
+| `solve.predriver` | No | `str` | `""` (configured end-load cell) | Pre-driver cell name selected from `cells.boundary_regex`; fixed/non-searchable in Sweep and Optimize | Yes |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
 | `solve.probe_window` | No | `int` | `2` (`>= 1`) | Minimum width of a stage-count search round; the solve's slot budget (`max(probe_window, allocated slots)`) widens it. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
-| `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"`: `min(t_worst, t_in) / tran_step_divisor` ps, where `t_worst` is the coarse measured worst transition at N (or nearest coarse N, ties to the larger N) and `t_in` is the stage-1 input transition between the slew thresholds: for a limit probe `max_tran_ns * slew_derate` (the 20-80% crossing the deck's limit ramp takes), for a no-limit deck the pre-driver stimulus estimate `solve.stimulus_ramp_ns`. Capping at `t_in` keeps the step fine enough to resolve the forced input edge; an uncapped step on a slow deck can exceed the input ramp and abort the transient. There is no floor. Fallback without a coarse measurement: `clamp(estimate / divisor, 1, 10) ps`. A number is a fixed step in ps. | — |
+| `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"`: `min(t_worst, t_in) / tran_step_divisor` ps, where `t_worst` is the coarse measured worst transition at N (or nearest coarse N, ties to the larger N) and `t_in` is the stage-1 input transition between the slew thresholds: for a limit probe `max_tran_ns * slew_derate` (the 20-80% crossing the ideal ramp into the pre-driver takes), for a no-limit deck the pre-driver stimulus estimate `solve.stimulus_ramp_ns`. Capping at `t_in` keeps the step fine enough to resolve the forced input edge; an uncapped step on a slow deck can exceed the input ramp and abort the transient. There is no floor. Fallback without a coarse measurement: `clamp(estimate / divisor, 1, 10) ps`. A number is a fixed step in ps. | — |
 | `solve.tran_step_divisor` | No | `float` or table | `20.0` (finite, `> 1`) | Divisor for both auto step rules (`min(t_worst, t_in) / divisor`, or the fallback estimate / divisor). Scalar applies to all layers; a `[solve.tran_step_divisor]` table has `default` plus optional per-layer overrides by stack layer name, resolved by `route.layer`. Unknown layer names are refused by `check`. | Yes |
 | `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Multiplies the auto transient step (measured and fallback rules); fixed steps ignore it | Yes |
 | `measure.delay_target_swing_pct` | Yes | `float` | `0 < val < 100` (e.g. `50.0`) | Target node crossing % for delay measurement | — |
 | `measure.ir_drop.window_start_pct` | No | `float` | `10.0` (`0 <= start < end <= 100`) | Input crossing % starting IR self-drop window | Yes |
 | `measure.ir_drop.window_end_pct` | No | `float` | `75.0` (`0 <= start < end <= 100`) | Output crossing % ending IR self-drop window | Yes |
-| `end_load.enabled` | Yes | `bool` | `true` / `false` | Terminate route in loading cell vs open wire end | — |
-| `end_load.family` | Yes | `str` | must exist for every Vth | Loading cell family | — |
-| `end_load.drive` | Yes | `int` | must exist for every Vth | Loading cell drive | — |
+| `end_load.family` | Yes | `str` | must exist in boundary pool for every Vth | Loading cell family (end load is always enabled) | — |
+| `end_load.drive` | Yes | `int` | must exist in boundary pool for every Vth | Loading cell drive | — |
 | `polarity.policy` | Yes | `str` | `"auto"`, `"even"`, `"restorer"` | How odd-stage inverter inversion is resolved | — |
 | `polarity.restore_family` | Yes | `str` | must exist & be **inverting** for every Vth | Restorer cell family | — |
 | `polarity.restore_drive` | Yes | `int` | `>= 1`, must exist for every Vth | Restorer cell drive | — |
@@ -629,7 +630,6 @@ sigma_max = 6.0
 delay_target_swing_pct = 50.0
 
 [end_load]
-enabled = true
 family = "BUFF"
 drive = 4
 

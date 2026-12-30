@@ -23,7 +23,7 @@ NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "supply_pin_ohms", "vdd_boost_pct", "decap_pin_ohms",
            "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
-               "via_cuts", "end_load", "decap_cell", "decap_count",
+               "via_cuts", "decap_cell", "decap_count",
                "decap_neighbors", "shielded")
 PARAMS = NUMERIC + CATEGORICAL
 
@@ -32,7 +32,7 @@ DEFAULT_MAX_POINTS = 200
 DEFAULT_COUNT = 5
 
 _INT_PARAMS = ("drive", "via_cuts", "decap_count")
-_BOOL_PARAMS = ("end_load", "decap_neighbors", "shielded")
+_BOOL_PARAMS = ("decap_neighbors", "shielded")
 
 
 @dataclass(frozen=True)
@@ -286,6 +286,8 @@ def parse_sweep(doc: dict, path: Path | None = None) -> SweepSpec:
             raise PlanError("sweep.fixed.ground_plane was renamed sweep.fixed.below_layer")
         if k == "over_layer":
             raise PlanError("sweep.fixed.over_layer was renamed sweep.fixed.above_layer")
+        if k == "end_load":
+            continue
         if k not in PARAMS:
             raise PlanError(f"sweep.fixed.{k}: not one of {', '.join(PARAMS)}")
         fixed[k] = _coerce(k, v, f"sweep.fixed.{k}")

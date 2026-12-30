@@ -143,9 +143,9 @@ def test_variant_matches_baseline(conv_tech, route, baseline, changes):
 
 # The short point: `inv_4` over 50 um, where a stage is only a few time
 # constants and the plan's 0.5 ns limit would pass at N=1 (so N*-1 would
-# not exist); 0.0525 ns instead puts N*=8 over N*-1=7, measured with the
-# solve's own ramp at ~51.0 ps and ~54.0 ps, both clear of the limit.
-SHORT_MAX_TRAN_NS = 0.0525
+# not exist); 0.0552 ns instead puts N*=8 over N*-1=7 with the always-on
+# pre-driver (`buf_4`), measured at ~54.9 ps and ~55.5 ps, clear of the limit.
+SHORT_MAX_TRAN_NS = 0.0552
 
 
 @pytest.fixture(scope="module")

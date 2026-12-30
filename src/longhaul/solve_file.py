@@ -24,6 +24,16 @@ from longhaul.sides import (
 from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 from longhaul.sweep_spec import PARAMS, _coerce, _scalar, _table
 
+SOLVE_PARAMS = (*PARAMS, "predriver")
+
+
+def _coerce_solve(key: str, value: Any, where: str) -> Any:
+    if key == "predriver":
+        if not isinstance(value, str):
+            raise PlanError(f"{where}: must be text")
+        return value
+    return _coerce(key, value, where)
+
 
 @dataclass(frozen=True)
 class SolveFile:
@@ -60,8 +70,9 @@ def parse_solve(doc: dict, path: Path | None = None) -> SolveFile:
             raise PlanError("solve.ground_plane was renamed solve.below_layer")
         if "over_layer" in raw_solve:
             raise PlanError("solve.over_layer was renamed solve.above_layer")
-    raw = _table(raw_solve, "solve", PARAMS)
-    values = {k: _coerce(k, v, f"solve.{k}") for k, v in raw.items()}
+        raw_solve = {k: v for k, v in raw_solve.items() if k != "end_load"}
+    raw = _table(raw_solve, "solve", SOLVE_PARAMS)
+    values = {k: _coerce_solve(k, v, f"solve.{k}") for k, v in raw.items()}
     if "max_tran_ns" in values and values["max_tran_ns"] <= 0:
         raise PlanError("solve.max_tran_ns must be positive")
     parsed = parse_sides(doc.get("sides"))
@@ -93,8 +104,8 @@ def load_solve(path: Path) -> SolveFile:
 
 
 def dump_solve(f: SolveFile) -> str:
-    """The file text: `[solve]` (the keys it holds, in PARAMS order), then `[sides]`."""
+    """The file text: `[solve]` (the keys it holds, in SOLVE_PARAMS order), then `[sides]`."""
     lines = ["[solve]"]
-    lines += [f"{k} = {_scalar(f.values[k])}" for k in PARAMS if k in f.values]
+    lines += [f"{k} = {_scalar(f.values[k])}" for k in SOLVE_PARAMS if k in f.values]
     lines += ["", *dump_sides_table(f.sides).splitlines()]
     return "\n".join(lines) + "\n"

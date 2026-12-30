@@ -33,6 +33,9 @@ OBSOLETE_STUDY_KEYS: tuple[StudyObsoleteKey, ...] = (
     StudyObsoleteKey("optimize", "optimize.restarts", _LEGACY_SEARCH_REASON),
     StudyObsoleteKey("optimize", "search.tol", _LEGACY_SEARCH_REASON),
     StudyObsoleteKey("optimize", "search.restarts", _LEGACY_SEARCH_REASON),
+    StudyObsoleteKey("optimize", "lock.end_load", "the end load is always enabled"),
+    StudyObsoleteKey("solve", "solve.end_load", "the end load is always enabled"),
+    StudyObsoleteKey("sweep", "sweep.fixed.end_load", "the end load is always enabled"),
 )
 
 

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from longhaul.catalog import Catalog, Cell
+from longhaul.catalog import Catalog
 from longhaul.config import Config, resolve_models
 from longhaul.deck import (
     QUIET_S,
@@ -307,9 +307,15 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     # pvt.voltage (they are not re-characterized); only the stimulus, rails,
     # nodesets and thresholds (percentages of the swing) use the applied vdd.
     vdd = applied_vdd(pvt.voltage, route.vdd_boost_pct)
-    predriver = max_tran_ns is None
+    predriver = True
+    predriver_cell = catalog.resolve_predriver(
+        route.predriver or cfg.predriver,
+        route.vth,
+        cfg.end_load_family,
+        cfg.end_load_drive,
+    )
     stimulus_ramp_s = cfg.stimulus_ramp_ns * 1e-9
-    if predriver:
+    if max_tran_ns is None:
         ramp_rise = ramp_fall = stimulus_ramp_s
     else:
         ramp_rise = max_tran_ramp_seconds(th, "rise", max_tran_ns)
@@ -319,7 +325,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     neighbor_decap = decap if route.decap_neighbors else None
     neighbor_decap_count = route.decap_count if route.decap_neighbors else 0
     cells: list = [cell]
-    if resolved_end.cell is not None and resolved_end.cell.name != cell.name:
+    if predriver_cell.name not in {c.name for c in cells}:
+        cells.append(predriver_cell)
+    if resolved_end.cell is not None and resolved_end.cell.name not in {c.name for c in cells}:
         cells.append(resolved_end.cell)
     if decap is not None and decap.name not in {c.name for c in cells}:
         cells.append(decap)
@@ -382,17 +390,21 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     elements.append("VSENSEL vddl vddl_r 0")
     elements.append(f"VDDN vddn 0 {vdd:.6g}")
     if predriver:
+        if max_tran_ns is None:
+            ramp_note = f"an ideal full-swing ramp of {_fmt_time(ramp_rise)}"
+        else:
+            ramp_note = (f"rise ramp {_fmt_time(ramp_rise)}, "
+                         f"fall ramp {_fmt_time(ramp_fall)}")
         stimulus = (f"Stimulus: pre holds its initial level for the {_fmt_time(QUIET_S)} "
-                    f"quiet window (i_init), then an ideal full-swing ramp of "
-                    f"{_fmt_time(stimulus_ramp_s)} feeds a 50% duty square wave between 0 V "
-                    f"and {_fmt_g(vdd)} V, period {_fmt_g(sides.period_ns)} ns; the "
-                    f"pre-driver XP ({cell.name}) drives stage 1 input in directly.")
+                    f"quiet window (i_init), then {ramp_note} feeds a 50% duty square "
+                    f"wave between 0 V and {_fmt_g(vdd)} V, period {_fmt_g(sides.period_ns)} ns; "
+                    f"the pre-driver XP ({predriver_cell.name}) drives stage 1 input in directly.")
         elements += _wrap_comment(stimulus)
         elements.append("VIN pre 0 " + _pwl_text(_square_wave_points(
-            timing.t0_s, timing.period_s, 0.0, cell.inverting,
-            stimulus_ramp_s, stimulus_ramp_s, vdd)))
-        elements.append(f"* Pre-driver: a copy of {cell.name}, outside the route supply sense.")
-        elements += _cell_lines(cell, "P", "pre", "in", 0.0, "vdd")
+            timing.t0_s, timing.period_s, 0.0, predriver_cell.inverting,
+            ramp_rise, ramp_fall, vdd)))
+        elements.append(f"* Pre-driver: {predriver_cell.name}, outside the route supply sense.")
+        elements += _cell_lines(predriver_cell, "P", "pre", "in", 0.0, "vdd")
     else:
         stimulus = (f"Stimulus: in holds 0 V for the {_fmt_time(QUIET_S)} quiet window "
                     f"(i_init), then a 50% duty square wave between 0 V and {_fmt_g(vdd)} V, "
@@ -424,17 +436,18 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             elements.append(f"* {side_name} side source (static0): held at 0 V.")
             elements.append(f"V{side}src {source_node} 0 0")
         elif predriver:
-            elements.append(
-                f"* {side_name} side source ({aggressor.mode}, phase "
+            elements += _wrap_comment(
+                f"{side_name} side source ({aggressor.mode}, phase "
                 f"{_fmt_g(aggressor.phase_deg)} deg, stagger "
-                f"{_fmt_g(aggressor.stagger)}): ideal ramp into a pre-driver copy.")
+                f"{_fmt_g(aggressor.stagger)}): ideal ramp into pre-driver "
+                f"{predriver_cell.name}.")
             delay = aggressor.phase_deg / 360 * timing.period_s
-            source_inverted = cell.inverting != (aggressor.mode == "opposite")
+            source_inverted = predriver_cell.inverting != (aggressor.mode == "opposite")
             elements.append(f"V{side}src {side}pre 0 " + _pwl_text(
                 _square_wave_points(timing.t0_s, timing.period_s, delay,
-                                    source_inverted, stimulus_ramp_s,
-                                    stimulus_ramp_s, vdd)))
-            elements += _cell_lines(cell, f"{side}P", f"{side}pre", source_node,
+                                    source_inverted, ramp_rise,
+                                    ramp_fall, vdd)))
+            elements += _cell_lines(predriver_cell, f"{side}P", f"{side}pre", source_node,
                                     0.0, "vddn")
         else:
             elements.append(
@@ -644,6 +657,32 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             if wire.via_up_ohm > 0:
                 elements.append(f"Rup{side}{k + 1} {out} {start_node(prefix, j)} "
                                 f"{wire.via_up_ohm:.6g}")
+        # Terminate active/static0 neighbor far ends with the same end structure.
+        if load is not None or restorer is not None:
+            far_arrive = end_node(prefix, len(positions) - 1)
+            if wire.via_down_end_ohm > 0:
+                far_pin = f"{side}ep"
+                elements.append(f"Rdn{side}L {far_arrive} {far_pin} "
+                                f"{wire.via_down_end_ohm:.6g}")
+            else:
+                far_pin = far_arrive
+            if load is not None:
+                elements += _cell_lines(load, f"{side}L", far_pin, f"{side}eo",
+                                        route.supply_pin_ohms, "vddn")
+                nodeset_nodes.append((f"{side}eo", _flip(arrivals[-1])
+                                      if load.inverting else arrivals[-1]))
+            elif restorer is not None:
+                elements += _cell_lines(restorer, f"{side}R", far_pin, f"{side}ro",
+                                        route.supply_pin_ohms, "vddn",
+                                        decap=neighbor_decap,
+                                        decap_count=neighbor_decap_count,
+                                        decap_ohms=route.decap_pin_ohms)
+                elements += _cell_lines(restorer, f"{side}F", f"{side}ro",
+                                        f"{side}eo", route.supply_pin_ohms, "vddn",
+                                        m=resolved_end.fanout)
+                nodeset_nodes.append((f"{side}ro", arrivals[-1]))
+                nodeset_nodes.append((f"{side}eo", _flip(arrivals[-1])
+                                      if restorer.inverting else arrivals[-1]))
 
     # Outer routes: a copy of the victim chain on the neighbor rail, driven
     # from `in` and coupled only to its neighbor.

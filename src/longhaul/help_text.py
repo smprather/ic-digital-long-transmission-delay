@@ -385,10 +385,15 @@ Traps that cost agents the most time:
   * [liberty] skip_kinds always skips cell_delay and transition; ocv_sigma
     is read whenever the library has it unless listed in skip_kinds, and
     listing it with positive [variation] sigma is an error (check reports
-    it). With a max_tran_ns the stage-1 input is the direct limit ramp and
-    probes are limit-specific; without one a pre-driver copy driven by
-    [solve] stimulus_ramp_ns feeds stage 1. [solve] max_tran_range_ns is
-    only the slider/check range.
+    is an error (check reports it). Active decks always include a pre-driver
+    (`XP`, selected from [cells] boundary_regex via [solve] predriver or
+    --set predriver=CELL; default = configured [end_load] cell) and an end
+    load (there is no end_load.enabled toggle). With a max_tran_ns, the ideal
+    ramp feeding the pre-driver uses the limit ramp and probes are
+    limit-specific; delay starts at the pre-driver output `in`, and
+    max_tran_ns constrains repeater stages only. Without a limit, the ideal
+    ramp into the pre-driver uses [solve] stimulus_ramp_ns.
+    [solve] max_tran_range_ns is only the slider/check range.
   * spice.osdi must be [] under Spectre; removed keys (cap_multiplier,
     netlist_source, ...) are hard errors naming their replacement. A key
     that still loads is reported by check as no longer used, and
@@ -398,8 +403,9 @@ Traps that cost agents the most time:
     at N, L <= sqrt(fraction * t_worst / (r * c)), fallback 8 pieces per
     stage) or a max piece length in um. solve.tran_step = "auto" uses
     min(t_worst, t_in) / solve.tran_step_divisor ps, where t_in is the
-    stage-1 input transition (limit ramp max_tran_ns * slew_derate, or
-    solve.stimulus_ramp_ns on the no-limit pre-driver deck); capping at t_in
+    stage-1 input transition (limit ramp max_tran_ns * slew_derate into the
+    pre-driver, or solve.stimulus_ramp_ns on the no-limit deck); capping at
+    t_in
     keeps the step able to resolve the input edge and avoids transient
     aborts. Fallback without a coarse measurement: clamp(estimate /
     divisor, 1-10 ps). Both keys accept scalar or per-layer tables

@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from longhaul import spectre as spectre_module
 from longhaul.cache import (
@@ -387,8 +388,17 @@ class Tech:
         return end_spec(self.cfg, self.catalog, route, kind)
 
     def cells_for(self, route: RouteInputs, end: EndSpec) -> tuple[Any, ...]:
-        """The route cell, end structure's cell, and selected decap (when N > 0), without duplicates."""
+        """The route cell, pre-driver cell, end structure's cell, and selected
+        decap (when N > 0), without duplicates."""
         cells: list[Any] = [self.catalog.get(route.vth, route.family, route.drive)]
+        predriver_cell = self.catalog.resolve_predriver(
+            route.predriver or self.cfg.predriver,
+            route.vth,
+            self.cfg.end_load_family,
+            self.cfg.end_load_drive,
+        )
+        if predriver_cell.name not in {c.name for c in cells}:
+            cells.append(predriver_cell)
         if end.cell is not None and end.cell.name not in {c.name for c in cells}:
             cells.append(end.cell)
         if getattr(route, "decap_count", 0) > 0:
@@ -602,10 +612,18 @@ def _check_defaults(cfg: Config, catalog: Catalog, stack: LayerStack,
 def _check_end_load(cfg: Config, catalog: Catalog) -> None:
     for vth in catalog.vths():
         try:
-            catalog.get(vth, cfg.end_load_family, cfg.end_load_drive)
+            catalog.boundary_cell(vth, cfg.end_load_family, cfg.end_load_drive)
         except ConfigError:
             raise ConfigError(f"end_load cell {cfg.end_load_family}_{cfg.end_load_drive} "
                               f"missing for vth {vth}") from None
+        if cfg.predriver:
+            try:
+                catalog.resolve_predriver(
+                    cfg.predriver, vth, cfg.end_load_family, cfg.end_load_drive)
+            except RouteError:
+                raise ConfigError(
+                    f"solve.predriver cell {cfg.predriver!r} missing for vth {vth}"
+                ) from None
 
 
 def _check_restorer(cfg: Config, catalog: Catalog) -> None:
@@ -625,7 +643,14 @@ def _check_restorer(cfg: Config, catalog: Catalog) -> None:
 
 
 def _lpe_cells(catalog: Catalog) -> list[Any]:
-    return [*catalog.cells.values(), *catalog.decaps.values()]
+    seen: set[str] = set()
+    out: list[Any] = []
+    for cell in (*catalog.cells.values(), *catalog.boundary_cells.values(),
+                 *catalog.decaps.values()):
+        if cell.name not in seen:
+            seen.add(cell.name)
+            out.append(cell)
+    return out
 
 
 def needs_gds_extraction(cfg: Config, catalog: Catalog) -> bool:

@@ -1883,8 +1883,8 @@ def test_every_input_is_shown_without_an_advanced_drawer(qtbot, gui_tech):
                    w.tran_slider, w.below_combo, w.above_combo,
                    w.below_density_slider, w.above_density_slider, w.width_slider,
                    w.spacing_slider, w.below_scale_slider, w.above_scale_slider,
-                   w.supply_slider, w.end_load_check, w.run_button,
-                   w.auto_update_check):
+                   w.supply_slider, w.predriver_combo, w.end_load_label,
+                   w.run_button, w.auto_update_check):
         # A slider's own widget is never laid out: its track is what the pane holds.
         assert getattr(widget, "track", widget).isVisibleTo(w), widget
     assert not hasattr(w, "advanced_group")
@@ -2167,7 +2167,6 @@ spacing_factor = 1.0
 below_layer = "one_below"
 above_layer = "one_above"
 family = "buf"
-end_load = true
 supply_pin_ohms = 50.0
 below_scale = 1.0
 above_scale = 1.0

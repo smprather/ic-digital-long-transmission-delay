@@ -574,9 +574,18 @@ def _parse_files(
     return result
 
 
+def _strip_named_groups(pattern: str) -> str:
+    """Turn `(?P<name>...)` into `(?:...)` so combined patterns never duplicate group names."""
+    return re.sub(r"\(\?P<[^>]+>", "(?:", pattern)
+
+
 def liberty_cell_pattern(cfg: Config, cells: Sequence[str] | None = None) -> str:
     """The parser's cell regex: catalog matches full names, the parser searches."""
     if cells is None:
+        if cfg.boundary_regex:
+            a = _strip_named_groups(cfg.cell_regex)
+            b = _strip_named_groups(cfg.boundary_regex)
+            return f"^(?:(?:{a})|(?:{b}))$"
         return f"^(?:{cfg.cell_regex})$"
     if not cells:
         return r"^$"

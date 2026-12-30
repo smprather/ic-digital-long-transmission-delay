@@ -284,9 +284,9 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                                  pdk.catalog, r, wire, 2, "rise", end=end,
                                  netlists=netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     expected = {
-        "cycle": (504, "51391b6b9509e5942a70b411414e9cbb8617a6d0213822d1e92bff458b059a50"),
-        "active": (499, "d09f791c189107175b8b4f956dc7d6c84c1e649101ce8c141732480bae9665bf"),
-        "spectre": (456, "39f2c031f70e1d54ad237c896beed7a592ff8819423784eb779f09e58cb8eb4a"),
+        "cycle": (514, "fa7d6f7156ed34955b20e6295fff8bcb23b5d4c8566d8c38180a6d37a2df2899"),
+        "active": (516, "d208722842fde6a183492f8f847c3a83e73f480bc1cac6ac0f349cf603a199ac"),
+        "spectre": (469, "2bf21c3ebd482bd8cd71ee1ad36c5f505b748f9c0556fa75a20171dec794f254"),
     }
     for name, built in (("cycle", lumped), ("active", active), ("spectre", spectre)):
         text = uncommented(portable(built.text))
@@ -878,7 +878,28 @@ def test_includes_never_cache_an_unstatable_file(tmp_path, monkeypatch):
 
 
 def _tech_copy(tech, **changes):
-    return types.SimpleNamespace(**{**vars(tech), **changes})
+    copy = types.SimpleNamespace(**{**vars(tech), **changes})
+    if "catalog" in changes or "cfg" in changes:
+        def _cells_for(route, end):
+            cells = [copy.catalog.get(route.vth, route.family, route.drive)]
+            predriver_cell = copy.catalog.resolve_predriver(
+                getattr(route, "predriver", "") or copy.cfg.predriver,
+                route.vth,
+                copy.cfg.end_load_family,
+                copy.cfg.end_load_drive,
+            )
+            if predriver_cell.name not in {c.name for c in cells}:
+                cells.append(predriver_cell)
+            if end.cell is not None and end.cell.name not in {c.name for c in cells}:
+                cells.append(end.cell)
+            if getattr(route, "decap_count", 0) > 0 and getattr(copy.catalog, "decaps", None):
+                decap = copy.catalog.resolve_decap(getattr(route, "decap_cell", ""))
+                if decap is not None and decap.name not in {c.name for c in cells}:
+                    cells.append(decap)
+            return tuple(dict.fromkeys(cells))
+
+        copy.cells_for = _cells_for
+    return copy
 
 
 def test_the_key_is_the_digest_of_its_parts(pdk, fake_tech):

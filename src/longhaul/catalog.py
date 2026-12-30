@@ -58,6 +58,65 @@ class Catalog:
     cells: dict[tuple[str, str, int], Cell]
     warnings: list[str] = field(default_factory=list)
     decaps: dict[str, DecapCell] = field(default_factory=dict)
+    boundary_cells: dict[tuple[str, str, int], Cell] = field(default_factory=dict)
+
+    def _boundary_pool(self) -> dict[tuple[str, str, int], Cell]:
+        return self.boundary_cells if self.boundary_cells else self.cells
+
+    def boundary_cell(self, vth: str, family: str, drive: int) -> Cell:
+        pool = self._boundary_pool()
+        try:
+            return pool[(vth, family, drive)]
+        except KeyError:
+            if (vth, family, drive) in self.cells:
+                return self.cells[(vth, family, drive)]
+            raise ConfigError(
+                f"no boundary cell for vth={vth!r}, family={family!r}, drive={drive}"
+            ) from None
+
+    def boundary_names(self, vth: str | None = None) -> tuple[str, ...]:
+        pool = self._boundary_pool()
+        names = {
+            cell.name
+            for (c_vth, _fam, _drv), cell in pool.items()
+            if vth is None or c_vth == vth
+        }
+        if not names and vth is not None:
+            names = {cell.name for cell in pool.values()}
+        return tuple(sorted(names, key=_natural_sort_key))
+
+    def resolve_predriver(
+        self,
+        name: str | None,
+        vth: str,
+        default_family: str,
+        default_drive: int,
+    ) -> Cell:
+        pool = self._boundary_pool()
+        if name:
+            for (c_vth, _fam, _drv), cell in pool.items():
+                if cell.name == name and c_vth == vth:
+                    return cell
+            for cell in pool.values():
+                if cell.name == name:
+                    return cell
+            for (c_vth, _fam, _drv), cell in self.cells.items():
+                if cell.name == name and c_vth == vth:
+                    return cell
+            for cell in self.cells.values():
+                if cell.name == name:
+                    return cell
+            raise RouteError(f"predriver: unknown cell {name!r}")
+        if (vth, default_family, default_drive) in pool:
+            return pool[(vth, default_family, default_drive)]
+        if (vth, default_family, default_drive) in self.cells:
+            return self.cells[(vth, default_family, default_drive)]
+        matching = [
+            cell for (c_vth, _fam, _drv), cell in pool.items() if c_vth == vth
+        ]
+        if matching:
+            return sorted(matching, key=lambda c: _natural_sort_key(c.name))[0]
+        return self.get(vth, default_family, default_drive)
 
     def vths(self) -> list[str]:
         return sorted({v for v, _, _ in self.cells})
@@ -244,11 +303,14 @@ def _lef_rejection(macro, rail_pins: Mapping[str, str]) -> str | None:
 
 
 def lef_cell_candidates(cfg: Config, lef: lef_tools.LefLibrary) -> tuple[str, ...]:
-    """Macro names in `lef` matching `cells.regex` with 1 signal input and 1 signal output."""
+    """Macro names in `lef` matching `cells.regex` or `cells.boundary_regex`
+    with 1 signal input and 1 signal output."""
     rx = re.compile(cfg.cell_regex)
+    bx = re.compile(cfg.boundary_regex) if cfg.boundary_regex else None
     return tuple(sorted(
         name for name in lef.macro_names()
-        if rx.fullmatch(name) is not None
+        if (rx.fullmatch(name) is not None
+            or (bx is not None and bx.fullmatch(name) is not None))
         and _lef_rejection(lef.macro(name), cfg.rail_pins) is None
     ))
 
@@ -278,18 +340,21 @@ def _prefilter_warnings(cfg: Config, lef: lef_tools.LefLibrary,
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                   lef: lef_tools.LefLibrary | None = None) -> Catalog:
     rx = re.compile(cfg.cell_regex)
+    bx = re.compile(cfg.boundary_regex) if cfg.boundary_regex else None
     if lef is None:
         lef = lef_tools.parse_lef(list(cfg.lef_files))
     subckts, dup_subckts = _scan_subckts(cfg.netlists)
     dup_macros = set(lef.duplicate_macro_names())
     cells: dict[tuple[str, str, int], Cell] = {}
+    boundary_cells: dict[tuple[str, str, int], Cell] = {}
     warnings: list[str] = []
 
     for lib in libraries:
         time_s, cap_f = library_units(lib)
         for name in lib.doc.cells():
             m = rx.fullmatch(name)
-            if m is None:
+            mb = bx.fullmatch(name) if bx is not None else None
+            if m is None and mb is None:
                 continue
             cell = lib.doc.cell(name)
             pins = [cell.pin(p) for p in cell.pins()]
@@ -311,9 +376,11 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                     f"neither a buffer nor an inverter of {inp.name}")
                 continue
 
-            vth, family, drive = _attributes(cfg, lib, name, cell, m)
+            primary_match = m if m is not None else mb
+            assert primary_match is not None
+            vth, family, drive = _attributes(cfg, lib, name, cell, primary_match)
             key = (vth, family, drive)
-            if key in cells:
+            if m is not None and key in cells:
                 raise ConfigError(
                     f"{name}: duplicate catalog key {key}, already used by "
                     f"{cells[key].name}")
@@ -350,7 +417,7 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
             aux_rails = tuple((port, cfg.rail_pins[port]) for port in ports
                               if port in cfg.rail_pins)
 
-            cells[key] = Cell(
+            built = Cell(
                 name=name, vth=vth, family=family, drive=drive,
                 inverting=inverting, input_pin=inp.name, output_pin=out.name,
                 power_pin=power, ground_pin=ground, subckt_ports=ports,
@@ -359,9 +426,19 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                 input_cap_f=_input_cap_f(name, inp),
                 variation=_cell_variation(name, out, inp.name, time_s, cap_f),
                 aux_rails=aux_rails)
+            if m is not None:
+                cells[key] = built
+            if mb is not None:
+                b_vth, b_family, b_drive = _attributes(cfg, lib, name, cell, mb)
+                b_key = (b_vth, b_family, b_drive)
+                if b_key in boundary_cells and boundary_cells[b_key].name != name:
+                    raise ConfigError(
+                        f"{name}: duplicate boundary cell key {b_key}, already used by "
+                        f"{boundary_cells[b_key].name}")
+                boundary_cells[b_key] = built
     decaps = _build_decaps(cfg, lef, dup_macros, subckts, dup_subckts)
     warnings += _prefilter_warnings(cfg, lef, libraries, cells)
-    return Catalog(cells, warnings, decaps)
+    return Catalog(cells, warnings, decaps, boundary_cells)
 
 
 def _build_decaps(

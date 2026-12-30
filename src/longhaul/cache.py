@@ -283,6 +283,7 @@ def _config_settings(tech: "Tech") -> dict:
         # the revision must move for begin_run() to reload them.
         "liberty_skip_kinds": sorted(set(cfg.liberty_skip_kinds)),
         "cell_regex": cfg.cell_regex,
+        "boundary_regex": cfg.boundary_regex,
         "rail_pins": dict(sorted(cfg.rail_pins.items())),
         "lef_ignore_layers": sorted(set(cfg.lef_ignore_layers)),
         "ir_window_pct": [cfg.ir_window_start_pct, cfg.ir_window_end_pct],

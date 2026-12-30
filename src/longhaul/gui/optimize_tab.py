@@ -1366,11 +1366,22 @@ class OptimizeTab(QWidget):
             NAME_WIDTH,
             *(s.label_width_hint() for s in fixed_sliders),
             fm.horizontalAdvance(setting_label("length_um")),
+            fm.horizontalAdvance(setting_label("predriver")),
             fm.horizontalAdvance(setting_label("decap_cell")),
         )
         for s in fixed_sliders:
             s.set_label_width(fixed_label_w)
-        self.end_load_check = QCheckBox("End load")
+        self.predriver_combo = QComboBox()
+        boundary_names = tech.catalog.boundary_names()
+        self.predriver_combo.addItems(boundary_names)
+        default_pd = tech.catalog.resolve_predriver(
+            tech.cfg.predriver, tech.catalog.vths()[0],
+            tech.cfg.end_load_family, tech.cfg.end_load_drive)
+        if default_pd.name in boundary_names:
+            self.predriver_combo.setCurrentText(default_pd.name)
+        self.predriver_combo.setToolTip(
+            "Fixed pre-driver buffer or inverter (non-searchable). "
+            "Configured by [cells] boundary_regex.")
         self.side_routes = SideRoutesEditor(self, plan=False)
         fixed_box = QWidget()
         fixed_layout = QVBoxLayout(fixed_box)
@@ -1396,8 +1407,10 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.above_plane)
         content_layout.addWidget(self.above_density_slider)
         content_layout.addWidget(self.above_scale_slider)
-        content_layout.addWidget(SectionHeading("Load"))
-        content_layout.addWidget(self.end_load_check)
+        content_layout.addWidget(SectionHeading("Pre-driver & Load"))
+        content_layout.addLayout(labelled_row(
+            setting_label("predriver"), self.predriver_combo,
+            label_width=fixed_label_w))
         content_layout.addWidget(SectionHeading("Supply"))
         content_layout.addWidget(self.supply_slider)
         content_layout.addWidget(self.vdd_boost_slider)
@@ -1445,8 +1458,8 @@ class OptimizeTab(QWidget):
             lambda value: self._set_fixed("below_scale", value))
         self.above_scale_slider.valueChanged.connect(
             lambda value: self._set_fixed("above_scale", value))
-        self.end_load_check.toggled.connect(
-            lambda checked: self._set_fixed("end_load", bool(checked)))
+        self.predriver_combo.currentTextChanged.connect(
+            lambda text: self._set_fixed("predriver", text))
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
@@ -2256,7 +2269,7 @@ class OptimizeTab(QWidget):
                    self.vdd_boost_slider, self.decap_combo, self.decap_count_slider,
                    self.decap_pin_slider, self.decap_neighbors_check,
                    self.below_scale_slider, self.above_scale_slider,
-                   self.end_load_check)
+                   self.predriver_combo)
         for widget in widgets:
             widget.blockSignals(True)
         self.length_edit.setText(format_length(fixed["length_um"]))
@@ -2282,7 +2295,13 @@ class OptimizeTab(QWidget):
         self.decap_neighbors_check.setChecked(fixed["decap_neighbors"])
         self.below_scale_slider.setValue(fixed["below_scale"], preserve_exact=True)
         self.above_scale_slider.setValue(fixed["above_scale"], preserve_exact=True)
-        self.end_load_check.setChecked(fixed["end_load"])
+        if fixed["predriver"]:
+            self.predriver_combo.setCurrentText(fixed["predriver"])
+        else:
+            default_pd = self.tech.catalog.resolve_predriver(
+                self.tech.cfg.predriver, self.tech.catalog.vths()[0],
+                self.tech.cfg.end_load_family, self.tech.cfg.end_load_drive)
+            self.predriver_combo.setCurrentText(default_pd.name)
         for widget in widgets:
             widget.blockSignals(False)
         self._update_vdd_boost_voltage()
@@ -2357,7 +2376,8 @@ class OptimizeTab(QWidget):
                  gui_format.count_noun(fixed["via_cuts"], "cut"),
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
                  f"side routes {side_desc}",
-                 f"end load {'on' if fixed['end_load'] else 'off'}"]
+                 f"pre-driver {fixed['predriver'] or 'default'}",
+                 "end load on"]
         if fixed["vdd_boost_pct"] != 0:
             parts.append(f"VDD boost {format_value(fixed['vdd_boost_pct'])}%")
         if fixed["decap_count"] > 0:
@@ -4171,7 +4191,8 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
                   else f"{r.above_layer} ({r.above_density:g}, ×{format_value(r.above_scale)})")
     fixed = [
         ("Below / above", f"{below_desc} / {above_desc}"),
-        ("End load", "on" if r.end_load else "off"),
+        (setting_label("predriver"), r.predriver or "default"),
+        ("End load", "on"),
         (setting_label("via_cuts"), f"{r.via_cuts}"),
         (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
         (setting_label("length_um"), gui_format.format_si(r.length_um, "um")),

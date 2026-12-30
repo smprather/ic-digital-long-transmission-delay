@@ -136,10 +136,10 @@ def test_save_and_load_round_trip(win, tmp_path):
 def test_big_floats_keep_every_digit_in_the_fixed_table(win):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
-    tab.set_fixed({"supply_pin_ohms": 1234567.0, "end_load": True})
+    tab.set_fixed({"supply_pin_ohms": 1234567.0, "shielded": True})
     row = tab._fixed_row["supply_pin_ohms"]
     assert tab.fixed_table.item(row, 1).text() == "1234567.0"
-    assert tab.fixed_values()["end_load"] is True
+    assert tab.fixed_values()["shielded"] is True
 
 
 def test_values_and_a_range_together_are_refused(win):

@@ -35,7 +35,6 @@ spacing_factor = 1.0
 below_layer = "one_below"
 above_layer = "one_above"
 family = "buf"
-end_load = true
 supply_pin_ohms = 50.0
 below_scale = 1.0
 above_scale = 1.0
@@ -271,10 +270,10 @@ def test_the_shared_parser_agrees_with_the_cli():
 
     for key, text in (("length_um", "3000"), ("length_um", "1e3"),
                       ("width_factor", "1.5"), ("spacing_factor", "2"),
-                      ("drive", "4"), ("via_cuts", "2"), ("end_load", "true"),
-                      ("end_load", "0"), ("layer", "Metal4"), ("vth", "std")):
+                      ("drive", "4"), ("via_cuts", "2"), ("shielded", "true"),
+                      ("shielded", "0"), ("layer", "Metal4"), ("vth", "std")):
         assert parse_value(key, text) == cli._parse_sets([f"{key}={text}"])[key], key
-    for key, text in (("drive", "x"), ("end_load", "maybe"), ("length_um", "abc")):
+    for key, text in (("drive", "x"), ("shielded", "maybe"), ("length_um", "abc")):
         with pytest.raises(PlanError):
             parse_value(key, text)
         with pytest.raises(RouteError):

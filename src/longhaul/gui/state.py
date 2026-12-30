@@ -172,7 +172,7 @@ def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
         spacing_factor=float(data["spacing_factor"]),
         via_cuts=int(data["via_cuts"]),
         supply_pin_ohms=float(data["supply_pin_ohms"]),
-        end_load=bool(data["end_load"]),
+        end_load=True,
         below_density=float(data.get("below_density", 0.3)),
         above_density=float(data.get("above_density", 0.3)),
         below_scale=float(data.get("below_scale", 1.0)),
@@ -183,6 +183,7 @@ def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
         decap_pin_ohms=float(data.get("decap_pin_ohms", 0.0)),
         decap_neighbors=bool(data.get("decap_neighbors", False)),
         shielded=shielded,
+        predriver=str(data.get("predriver", "")),
         sides=parsed.sides,
     )
 

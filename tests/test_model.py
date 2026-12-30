@@ -40,8 +40,11 @@ def test_end_spec_variants(pdk):
     r = route(pdk)
     assert end_spec(cfg, catalog, r).kind == "end_load"
     assert end_spec(cfg, catalog, r).cell.name == "sg13cmos5l_buf_4"
-    assert end_spec(cfg, catalog, replace(r, end_load=False)).kind == "open"
-    assert end_spec(cfg, catalog, replace(r, end_load=False)).cell is None
+    # Even if a caller passes end_load=False, RouteInputs forces it always on.
+    assert end_spec(cfg, catalog, replace(r, end_load=False)).kind == "end_load"
+    assert end_spec(cfg, catalog, replace(r, end_load=False)).cell.name == "sg13cmos5l_buf_4"
+    assert end_spec(cfg, catalog, r, "open").kind == "open"
+    assert end_spec(cfg, catalog, r, "open").cell is None
     rest = end_spec(cfg, catalog, r, "restorer")
     assert (rest.kind, rest.cell.name, rest.fanout) == ("restorer", "sg13cmos5l_inv_2", 3)
     with pytest.raises(ValueError):
@@ -118,18 +121,18 @@ def test_route_facts_restorer_end_counts_the_fanout(pdk):
 
 def test_route_facts_open_end_charges_no_input(pdk):
     cfg, catalog = pdk.cfg, pdk.catalog
-    r = replace(route(pdk), end_load=False)
+    r = route(pdk)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
-    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 2, 1000.0)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r, "open"), 2, 1000.0)
     assert f.end_input_cap_f == 0.0
 
 
 def test_open_route_facts_have_no_final_down_via(pdk):
     cfg, catalog = pdk.cfg, pdk.catalog
-    r = replace(route(pdk), end_load=False, length_um=50.0)
+    r = route(pdk, length_um=50.0)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
     assert wire.via_down_end_ohm > 0  # the default receiver's pin layer is wired
-    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 1, 1000.0)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r, "open"), 1, 1000.0)
     assert f.via_down_end_ohm == 0.0
 
 
@@ -468,7 +471,6 @@ def test_validate_route_checks_end_load_cell(pdk):
     bad = replace(cfg, end_load_drive=999)
     with pytest.raises(RouteError, match="end_load"):
         validate_route(bad, catalog, stack, route(pdk))
-    validate_route(bad, catalog, stack, route(pdk, end_load=False))
 
 
 @pytest.mark.parametrize("field", ["length_um", "width_factor", "spacing_factor",

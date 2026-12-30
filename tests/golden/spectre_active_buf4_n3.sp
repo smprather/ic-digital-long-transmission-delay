@@ -25,7 +25,8 @@
 *          coupling 0.5 fF/um as extracted (never scaled: the neighbors are explicit), split between
 *          the two neighbors as lateral caps
 *
-* Nodes    in           drive cell input (the stimulus)
+* Nodes    pre          ideal stimulus ramp into the pre-driver
+*          in           stage 1 input (the pre-driver output)
 *          o<k>         stage k cell output, before its up-via
 *          vw<j>        victim wire mesh node
 *          p<k>         stage k far end after its down-via: the next cell's input
@@ -34,6 +35,7 @@
 *          rxw<j>       right outer route mesh node
 *          l<k>o r<k>o  neighbor repeater outputs
 *          vp<k> vg<k>  stage k cell power and ground pins, behind the supply resistors
+*          lpre rpre    launched side pre-driver inputs (ideal ramps)
 *          eo           end load output, unloaded
 *          vddn         the neighbors' own rail
 *          vdd_r vddl_r route and load rails, behind their 0 V sense sources
@@ -44,23 +46,31 @@
 * Cell netlist for sg13cmos5l_buf_4
 .include "<ROOT>/src/longhaul/demo/ihp-sg13cmos5l/lpe/sg13cmos5l_buf_4.spice"
 * Supplies. VDD feeds the route cells (drive cell, repeaters, restorer) through
-* VSENSE, a 0 V source whose current is the route's supply current (energy, i_init).
+* VSENSE, a 0 V source whose current is the route's supply current (energy, i_init);
+* the pre-driver draws outside VSENSE, so its charge is not route energy.
 * VDDL feeds the receiver's cells (end load, restorer fanout) through VSENSEL,
 * so their charge stays out of the route's energy.
-* VDDN feeds the neighbor repeaters and outer routes through vddn, the
-* neighbors' rail, kept out of the route's energy.
+* VDDN feeds the neighbor repeaters, outer routes and side pre-drivers through
+* vddn, the neighbors' rail, kept out of the route's energy.
 VDD vdd 0 1.08
 VSENSE vdd vdd_r 0
 VDDL vddl 0 1.08
 VSENSEL vddl vddl_r 0
 VDDN vddn 0 1.08
-* Stimulus: in holds 0 V for the 100 ps quiet window (i_init), then a 50% duty square wave between 0
-* V and 1.08 V, period 20 ns; rise ramp 833.3 ps, fall ramp 833.3 ps.
-VIN in 0 PWL(0 0 1e-10 0 9.33333333333e-10 1.08 1.01e-08 1.08 1.09333333333e-08 0 2.01e-08 0 2.09333333333e-08 1.08 3.01e-08 1.08 3.09333333333e-08 0)
-* Left side source (opposite, phase 0 deg, stagger 0.25): square wave.
-Vlsrc lw0 0 PWL(0 1.08 1e-10 1.08 9.33333333333e-10 0 1.01e-08 0 1.09333333333e-08 1.08 2.01e-08 1.08 2.09333333333e-08 0 3.01e-08 0 3.09333333333e-08 1.08)
-* Right side source (opposite, phase 0 deg, stagger 0.25): square wave.
-Vrsrc rw0 0 PWL(0 1.08 1e-10 1.08 9.33333333333e-10 0 1.01e-08 0 1.09333333333e-08 1.08 2.01e-08 1.08 2.09333333333e-08 0 3.01e-08 0 3.09333333333e-08 1.08)
+* Stimulus: pre holds its initial level for the 100 ps quiet window (i_init), then rise ramp 833.3
+* ps, fall ramp 833.3 ps feeds a 50% duty square wave between 0 V and 1.08 V, period 20 ns; the
+* pre-driver XP (sg13cmos5l_buf_4) drives stage 1 input in directly.
+VIN pre 0 PWL(0 0 1e-10 0 9.33333333333e-10 1.08 1.01e-08 1.08 1.09333333333e-08 0 2.01e-08 0 2.09333333333e-08 1.08 3.01e-08 1.08 3.09333333333e-08 0)
+* Pre-driver: sg13cmos5l_buf_4, outside the route supply sense.
+XP in pre vdd 0 sg13cmos5l_buf_4
+* Left side source (opposite, phase 0 deg, stagger 0.25): ideal ramp into pre-driver
+* sg13cmos5l_buf_4.
+Vlsrc lpre 0 PWL(0 1.08 1e-10 1.08 9.33333333333e-10 0 1.01e-08 0 1.09333333333e-08 1.08 2.01e-08 1.08 2.09333333333e-08 0 3.01e-08 0 3.09333333333e-08 1.08)
+XlP lw0 lpre vddn 0 sg13cmos5l_buf_4
+* Right side source (opposite, phase 0 deg, stagger 0.25): ideal ramp into pre-driver
+* sg13cmos5l_buf_4.
+Vrsrc rpre 0 PWL(0 1.08 1e-10 1.08 9.33333333333e-10 0 1.01e-08 0 1.09333333333e-08 1.08 2.01e-08 1.08 2.09333333333e-08 0 3.01e-08 0 3.09333333333e-08 1.08)
+XrP rw0 rpre vddn 0 sg13cmos5l_buf_4
 * Stage 1 of 3: X1 (sg13cmos5l_buf_4) drives 1666.67 um of Metal4 from in.
 *   mesh span vw0..vw9 (9 pieces); up-via Rup1 60 ohm; span total R 1.153 kohm, C 900 fF; down-via
 *   Rdn1 60 ohm to p1
@@ -709,6 +719,10 @@ Rvpl3 vddn vpl3 50
 Rvgl3 vgl3 0 50
 Xl3 l3o l3i vpl3 vgl3 sg13cmos5l_buf_4
 Rupl3 l3o lw20b 60
+RdnlL lw26 lep 60
+RvplL vddn vplL 50
+RvglL vglL 0 50
+XlL leo lep vplL vglL sg13cmos5l_buf_4
 * Neighbor repeaters Right (opposite, launched): Xr1..Xr3 on vddn, driven by the right side source.
 Rdnr1 rw3 r1i 60
 Rvpr1 vddn vpr1 50
@@ -725,6 +739,10 @@ Rvpr3 vddn vpr3 50
 Rvgr3 vgr3 0 50
 Xr3 r3o r3i vpr3 vgr3 sg13cmos5l_buf_4
 Rupr3 r3o rw20b 60
+RdnrL rw26 rep 60
+RvprL vddn vprL 50
+RvgrL vgrL 0 50
+XrL reo rep vprL vgrL sg13cmos5l_buf_4
 * Outer route Left (opposite): a copy of the victim chain on vddn from in, coupled laterally to lw
 * through lxw mesh.
 Rvplx1 vddn vplx1 50
@@ -774,9 +792,11 @@ XrxL rxeo rxp3 vprxL vgrxL sg13cmos5l_buf_4
 .nodeset v(l1o)=1.08
 .nodeset v(l2o)=1.08
 .nodeset v(l3o)=1.08
+.nodeset v(leo)=1.08
 .nodeset v(r1o)=1.08
 .nodeset v(r2o)=1.08
 .nodeset v(r3o)=1.08
+.nodeset v(reo)=1.08
 .nodeset v(lx1o)=0
 .nodeset v(lx2o)=0
 .nodeset v(lx3o)=0
@@ -797,6 +817,8 @@ XrxL rxeo rxp3 vprxL vgrxL sg13cmos5l_buf_4
 * delay level. Every crossing is optional: a missing one means the stage did not switch in the
 * window.
 *   meas tran a_rise when v(in)=0.54 rise=1 td=20100p
+*   meas tran inlo_rise when v(in)=0.216 rise=1 td=20100p
+*   meas tran inhi_rise when v(in)=0.864 rise=1 td=20100p
 *   meas tran lo1_rise when v(p1)=0.216 rise=1 td=20100p
 *   meas tran hi1_rise when v(p1)=0.864 rise=1 td=20100p
 *   meas tran at1_rise when v(p1)=0.54 rise=1 td=20100p
@@ -810,6 +832,8 @@ XrxL rxeo rxp3 vprxL vgrxL sg13cmos5l_buf_4
 *   meas tran at3_rise when v(p3)=0.54 rise=1 td=20100p
 *   meas tran pre3 when v(p3)=0.54 fall=1 td=10100p
 *   meas tran a_fall when v(in)=0.54 fall=1 td=30100p
+*   meas tran inlo_fall when v(in)=0.216 fall=1 td=30100p
+*   meas tran inhi_fall when v(in)=0.864 fall=1 td=30100p
 *   meas tran lo1_fall when v(p1)=0.216 fall=1 td=30100p
 *   meas tran hi1_fall when v(p1)=0.864 fall=1 td=30100p
 *   meas tran at1_fall when v(p1)=0.54 fall=1 td=30100p

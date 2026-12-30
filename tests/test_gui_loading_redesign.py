@@ -54,7 +54,7 @@ def _combo_texts(combo):
 def test_solve_sections_and_plane_rows(qtbot, pdk, tmp_path):
     w = _window(qtbot, pdk, tmp_path)
     headings = _headings(w.settings_scroll.widget())
-    wanted = ["Inputs", "Geometry", "Same Layer", "Below", "Above", "Load", "Supply",
+    wanted = ["Inputs", "Geometry", "Same Layer", "Below", "Above", "Pre-driver & Load", "Supply",
               "Decoupling Cap Cells"]
     assert [headings.index(name) for name in wanted] == sorted(
         headings.index(name) for name in wanted)
@@ -187,8 +187,8 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     headings = _headings(tab.fixed_content)
     # The Solve tab's section order, Inputs to Supply.
-    assert headings[:8] == ["Inputs", "Geometry", "Same Layer", "Below", "Above", "Load", "Supply",
-                            "Decoupling Cap Cells"]
+    assert headings[:8] == ["Inputs", "Geometry", "Same Layer", "Below", "Above",
+                            "Pre-driver & Load", "Supply", "Decoupling Cap Cells"]
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
     assert tab.side_routes.toolTip() == SIDE_HELP
@@ -199,11 +199,23 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     assert _combo_texts(tab.above_combo)[:2] == ["One above", "Metal1"]
     assert "None" not in _combo_texts(tab.above_combo)
     layout = tab.fixed_content.layout()
+
+    def _item_index(target):
+        direct = layout.indexOf(target)
+        if direct >= 0:
+            return direct
+        for i in range(layout.count()):
+            child = layout.itemAt(i).layout()
+            if child is not None and child.indexOf(target) >= 0:
+                return i
+        return -1
+
     order = [tab.sigma_slider, tab.via_slider, tab.below_plane,
              tab.below_density_slider, tab.below_scale_slider, tab.above_plane,
              tab.above_density_slider, tab.above_scale_slider,
-             tab.end_load_check, tab.supply_slider]
-    positions = [layout.indexOf(widget) for widget in order]
+             tab.predriver_combo, tab.supply_slider]
+    positions = [_item_index(widget) for widget in order]
+    assert all(pos >= 0 for pos in positions)
     assert positions == sorted(positions)
 
 

@@ -42,7 +42,6 @@ above_density = 0.3
 below_scale = 1.0
 above_scale = 1.0
 family = "buf"
-end_load = true
 supply_pin_ohms = 50.0
 vdd_boost_pct = 0.0
 decap_cell = "sg13cmos5l_decap_4"

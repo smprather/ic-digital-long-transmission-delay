@@ -25,6 +25,7 @@ SETTING_LABELS = {
     "decap_pin_ohms": "Decap R",
     "decap_neighbors": "Neighbor decaps",
     "sigma": "N sigma",
+    "predriver": "Pre-driver",
     "end_load": "End load",
     "shielded": "Shielded",
 }

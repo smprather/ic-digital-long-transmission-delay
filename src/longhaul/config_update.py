@@ -102,6 +102,14 @@ OPTIONS: tuple[Option, ...] = (
         "Max-transition slider and check range [low, high] in ns, snapped to\n"
         "solve.max_tran_step_ns."),
     Option(
+        "cells.boundary_regex", "",
+        "Regex matching buffers and inverters allowed as the pre-driver and\n"
+        "end-load cells. Empty falls back to cells.regex."),
+    Option(
+        "solve.predriver", "",
+        "Selected pre-driver cell name from cells.boundary_regex (empty uses\n"
+        "the configured end-load cell)."),
+    Option(
         "solve.probe_window", 2,
         "Minimum width of a stage-count search round; the solve's slots widen\n"
         "the window."),
@@ -144,6 +152,7 @@ OPTIONS: tuple[Option, ...] = (
 OBSOLETE_KEYS: tuple[tuple[str, str], ...] = (
     ("solve.scan_start", "the stage search has one algorithm"),
     ("path.pi_per_span", "the wire mesh is set by path.mesh"),
+    ("end_load.enabled", "the end load is always enabled"),
 )
 
 

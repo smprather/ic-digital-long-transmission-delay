@@ -263,6 +263,8 @@ class Config:
     probe_window: int = 2
     local_max_jobs: int = 0  # execution.local_max_jobs: 0 uses automatic scheduling
     lef_ignore_layers: tuple[str, ...] = ()  # lef.ignore_layers: tech-LEF layers to drop
+    boundary_regex: str = ""  # cells.boundary_regex: pre-driver & end-load cells
+    predriver: str = ""  # solve.predriver: selected pre-driver cell name (empty = default)
     # rc.options: backend-owned settings, read-only; {} when the table is absent.
     rc_options: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({}))
@@ -1449,6 +1451,8 @@ def _check_values(cfg: Config) -> None:
         if bounds.min < 0:
             raise ConfigError(f"config key wire.{key}.min must be at least 0")
     patterns = [("cells.regex", cfg.cell_regex), ("liberty.pvt_regex", cfg.pvt_regex)]
+    if cfg.boundary_regex:
+        patterns.append(("cells.boundary_regex", cfg.boundary_regex))
     patterns += [(f"liberty.sources[{i}].regex", entry.regex)
                  for i, entry in enumerate(cfg.liberty_sources)]
     for key, pattern in patterns:
@@ -1610,6 +1614,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         pvt_regex=_scalar(root, "liberty.pvt_regex", "str"),
         corner_names=_str_map(root, "liberty.corner_names", "str"),
         cell_regex=_scalar(root, "cells.regex", "str"),
+        boundary_regex=_optional_scalar(root, "cells.boundary_regex", "str") or "",
         default_family=_scalar(root, "cells.default_family", "str"),
         default_drive=_scalar(root, "cells.default_drive", "int"),
         default_length_um=_scalar(root, "path.default_length_um", "float"),
@@ -1649,6 +1654,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         default_max_tran_ns=_positive(root, "solve.default_max_tran_ns"),
         max_tran_step_ns=_positive(root, "solve.max_tran_step_ns"),
         stimulus_ramp_ns=_stimulus_ramp_ns(root),
+        predriver=_optional_scalar(root, "solve.predriver", "str") or "",
         max_tran_range_ns=_max_tran_range_ns(root),
         max_stages=_scalar(root, "solve.max_stages", "int"),
         tran_step_ps=tran_step_ps,
@@ -1661,7 +1667,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
             root, "measure.ir_drop.window_start_pct", 10.0),
         ir_window_end_pct=_optional_number(
             root, "measure.ir_drop.window_end_pct", 75.0),
-        end_load_enabled=_scalar(root, "end_load.enabled", "bool"),
+        end_load_enabled=True,
         end_load_family=_scalar(root, "end_load.family", "str"),
         end_load_drive=_scalar(root, "end_load.drive", "int"),
         polarity_policy=_enum(root, "polarity.policy", ("auto", "even", "restorer")),

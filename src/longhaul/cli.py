@@ -2,7 +2,6 @@
 
 import argparse
 import contextlib
-import dataclasses
 import json
 import math
 import os
@@ -292,7 +291,9 @@ def _replay_guard(recorded: dict | None, tech, strict: bool, *, sigma: float | N
 def _parse_sets(pairs: list[str]) -> dict:
     """Convert key=value pairs with the shared typed parsers, so the command line and
     the GUI read the same text the same way; raise RouteError on any problem."""
-    fields = tuple(f.name for f in dataclasses.fields(RouteInputs))
+    from longhaul.model import ROUTE_SCALAR_FIELDS
+
+    fields = ROUTE_SCALAR_FIELDS
     out: dict = {}
     for pair in pairs:
         key, sep, value = pair.partition("=")

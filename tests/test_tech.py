@@ -277,7 +277,7 @@ def test_cells_for_includes_the_end_cell_once(tech):
     assert [c.name for c in cells] == ["sg13cmos5l_buf_4"]
     rest = tech.end_spec(route, "restorer")
     names = [c.name for c in tech.cells_for(replace(route, family="inv"), rest)]
-    assert names == ["sg13cmos5l_inv_4", "sg13cmos5l_inv_2"]
+    assert names == ["sg13cmos5l_inv_4", "sg13cmos5l_buf_4", "sg13cmos5l_inv_2"]
 
 
 @pytest.mark.slow

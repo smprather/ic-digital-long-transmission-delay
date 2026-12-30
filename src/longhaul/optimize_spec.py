@@ -45,14 +45,15 @@ from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 #   vdd_boost_pct    supply voltage is part of the problem statement, not a knob
 #   below_scale      a larger scale is always more capacitance
 #   above_scale      a larger scale is always more capacitance
-#   end_load         the endpoint is part of the problem statement; a load is worse
+#   end_load         always enabled (removed)
+#   predriver        user-selected fixed pre-driver cell (non-searchable)
 #   below_layer      removing the adjacent metal below only lowers capacitance
 #   above_layer      removing the adjacent metal above only lowers capacitance
 #   below_density    lower metal density below only lowers capacitance
 #   above_density    lower metal density above only lowers capacitance
 FIXED_FIELDS = ("length_um", "via_cuts", "supply_pin_ohms",
                 "vdd_boost_pct", "decap_cell", "decap_count", "decap_pin_ohms",
-                "decap_neighbors", "below_scale", "above_scale", "end_load",
+                "decap_neighbors", "below_scale", "above_scale", "predriver",
                 "below_layer", "above_layer", "below_density", "above_density")
 KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
@@ -64,6 +65,7 @@ METRICS = ("delay", "window", "energy", "area", "um_per_bit")
 SEARCH_MODES = ("pattern", "batch")
 _SEARCH_KEYS = ("seed_max",)
 _LEGACY_SEARCH_KEYS = ("tol", "restarts")
+_LEGACY_LOCK_KEYS = ("end_load",)
 # Range grids are materialized and sorted repeatedly during search.
 _MAX_RANGE_POINTS = 1_000_000
 
@@ -502,9 +504,6 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
         if knob == "via_cuts":
             return Grid(tuple(cfg.via_cut_choices)) if spec == "all" \
                 else Grid(_explicit(tech, knob, spec, where))
-        if knob == "end_load":
-            return Grid((False, True)) if spec == "all" \
-                else Grid(_explicit(tech, knob, spec, where))
         raise PlanError(f"{where}: {knob} is not a knob")
     # numeric
     if spec == "all":
@@ -854,8 +853,9 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
         raise PlanError("lock.ground_plane was renamed lock.below_layer")
     if "over_layer" in lock:
         raise PlanError("lock.over_layer was renamed lock.above_layer")
-    _only(lock, LOCKABLE, "lock")
-    locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
+    _only(lock, (*LOCKABLE, *_LEGACY_LOCK_KEYS), "lock")
+    locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()
+              if k not in _LEGACY_LOCK_KEYS}
 
     free = _table(doc, "free")
     if "cap_multiplier" in free:
@@ -983,7 +983,7 @@ def _parse_weight_changes(raw) -> tuple[WeightChange, ...]:
 # names. A combination a free knob could avoid is a candidate-level skip.
 _ROUTE_FIELD_KNOBS = {"family": ("vth",), "drive": ("vth", "family"),
                       "below_layer": ("layer",), "above_layer": ("layer",),
-                      "end_load": ("vth",)}
+                      "predriver": ("vth",)}
 
 
 def check_problem(problem: Problem, tech) -> None:

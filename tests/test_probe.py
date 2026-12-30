@@ -446,9 +446,7 @@ def test_a_well_formed_record_still_loads(pdk, tmp_path, monkeypatch, kind):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, good_runner())
     r = route(pdk, family="inv" if kind == "restorer" else "buf")
-    if kind == "open":
-        r = replace(r, end_load=False)
-    end = end_spec(pdk.cfg, pdk.catalog, r, "restorer") if kind == "restorer" else None
+    end = end_spec(pdk.cfg, pdk.catalog, r, kind) if kind in ("open", "restorer") else None
     first = simulate(tech, r, 2, end=end)
     assert first.end_kind == kind
     patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))

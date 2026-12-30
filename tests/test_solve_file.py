@@ -5,8 +5,7 @@ import pytest
 from longhaul.errors import PlanError
 from longhaul.model import default_route
 from longhaul.sides import SideRoutes
-from longhaul.solve_file import SolveFile, dump_solve, load_solve
-from longhaul.sweep_spec import PARAMS
+from longhaul.solve_file import SOLVE_PARAMS, SolveFile, dump_solve, load_solve
 
 FULL_VALUES = {
     "length_um": 5000.0, "width_factor": 1.0, "spacing_factor": 1.0,
@@ -15,8 +14,9 @@ FULL_VALUES = {
     "supply_pin_ohms": 50.0, "vdd_boost_pct": 6.0, "max_tran_ns": 0.5,
     "sigma": 3.0, "vth": "std", "family": "buf", "drive": 4, "layer": "Metal4",
     "below_layer": "Metal3", "above_layer": "TopMetal1", "via_cuts": 1,
-    "end_load": True, "decap_cell": "sg13cmos5l_decap_4", "decap_count": 2,
+    "decap_cell": "sg13cmos5l_decap_4", "decap_count": 2,
     "decap_pin_ohms": 50.0, "decap_neighbors": True, "shielded": False,
+    "predriver": "sg13cmos5l_inv_2",
 }
 
 
@@ -27,7 +27,7 @@ def _write(tmp_path, text):
 
 
 def test_solve_file_round_trip(tmp_path):
-    assert set(FULL_VALUES) == set(PARAMS)  # the example really holds every key
+    assert set(FULL_VALUES) == set(SOLVE_PARAMS)  # the example really holds every key
     original = SolveFile(dict(FULL_VALUES),
                          SideRoutes(period_ns=5.0, mode="same",
                                     phase_deg=30.0, stagger=0.1))

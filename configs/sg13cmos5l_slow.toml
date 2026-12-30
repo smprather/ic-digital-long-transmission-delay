@@ -48,6 +48,10 @@ vth = "std"
 # one-input, one-output buffer or inverter is dropped with a warning.
 regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>\d+)$'
 
+# Buffers and inverters allowed as the pre-driver and end-load cells
+# (drive strength <= 8).
+boundary_regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[1-8])$'
+
 # Cell selected at startup. Vth starts at the first catalog Vth; when this
 # family and drive do not exist there, the nearest drive is used.
 default_family = "buf"
@@ -316,7 +320,6 @@ window_end_pct = 75.0
 # this buffer's input pin (after the down-vias); when disabled, to the open
 # wire end at B.
 [end_load]
-enabled = true
 family = "buf"
 drive = 4
 

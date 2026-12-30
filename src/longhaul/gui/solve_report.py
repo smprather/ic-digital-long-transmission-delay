@@ -248,9 +248,16 @@ def _input_groups(
         f"{sigma:g} σ" if sigma > 0 else "0 (disabled)",
         "LVF OCV sigma multiplier applied to delay bounds",
     ))
-    end_cfg_str = (f"Enabled ({cfg.end_load_family}_{cfg.end_load_drive})"
-                   if route.end_load else "Disabled (open end)")
-    route_rows.append(("End load setting", end_cfg_str, None))
+    predriver_name = route.predriver or cfg.predriver
+    try:
+        pd_cell = tech.catalog.resolve_predriver(
+            predriver_name, route.vth, cfg.end_load_family, cfg.end_load_drive)
+        pd_desc = pd_cell.name + (" (inverting)" if pd_cell.inverting else " (buffer)")
+    except Exception:  # noqa: BLE001
+        pd_desc = predriver_name or f"{cfg.end_load_family}_{cfg.end_load_drive}"
+    route_rows.append(("Pre-driver", pd_desc, "Drives stage 1 input and active neighbor sources"))
+    end_cfg_str = f"{cfg.end_load_family}_{cfg.end_load_drive}"
+    route_rows.append(("End load setting", end_cfg_str, "Always enabled"))
     end_kind = probe.end_kind if probe is not None else (
         facts.end_kind if facts is not None and facts.end_kind else None
     )

@@ -412,18 +412,26 @@ Every cell output is biased with a `.nodeset` at its settled pre-edge level
 operating point converge without biasing the transient; the decks do not use
 `.ic` or `uic`.
 
-With a transition limit (`max_tran_ns`), the stage 1 input is driven directly
-by an ideal square-wave ramp whose full-swing rise and fall ramps are sized so
-that the derated threshold crossing is the limit; the limit is therefore part
-of the deck text and the probe key, and each limit has its own probes. Without
-a limit (the optional no-limit deck/probe API path), stage 1 input is driven by
-a pre-driver, a copy of the repeater cell (same Vth, family and drive), from an
-ideal square-wave ramp whose full-swing edge is `[solve] stimulus_ramp_ns`
-(default 0.03 ns). That pre-driver itself is inverting when the cell inverts,
-so stage 1 input (`in`, the pre-driver output) still rises in the rise window;
-launched side routes get the same pre-driver copies on the no-limit path. The
-pre-driver is not a stage: it is not counted in N, cell area or route supply
-energy, and delay starts at its output as the old ramp midpoint did.
+Every active deck drives stage 1 input (`in`) through a pre-driver cell (`XP`),
+selected from `[cells] boundary_regex` (default: the configured `[end_load]`
+cell) via `[solve] predriver`, the GUI pre-driver dropdown, or
+`--set predriver=CELL`. With a transition limit (`max_tran_ns`), the ideal
+square-wave ramp feeding the pre-driver is sized so that its derated threshold
+crossing equals the limit; the limit is therefore part of the deck text and the
+probe key, and each limit has its own probes. Without a limit (the optional
+no-limit deck/probe API path), the ideal ramp into the pre-driver uses
+`[solve] stimulus_ramp_ns` (default 0.03 ns). When an inverting pre-driver is
+selected, the PWL stimulus feeding it is inverted so stage 1 input (`in`) still
+rises in the rise window; launched side routes use the same pre-driver cell
+(`lP`/`rP`) with their PWL polarity adjusted for both the pre-driver and
+neighbor mode (`same`/`opposite`). All delay measurements start at `in` (the
+pre-driver output), and `max_tran_ns` constrains repeater stage outputs only,
+not the pre-driver output slew at `in`. The pre-driver is not a stage: it is
+not counted in N, cell area or route supply energy, and draws on the ideal rail
+outside `VSENSE` (`vdd` for `XP`, `vddn` for `lP`/`rP`). Far-end loads are
+always enabled, terminating the victim route and active/static0 neighbor far
+ends (`XlL`/`XrL`) with the same end-load cell (or polarity restorer on
+odd-inverter chains).
 
 ### Simulators, wire RC and vias
 
@@ -1057,10 +1065,8 @@ the nearest coarse N, ties to the larger N), capped by the stage-1 input's
 transition between the slew thresholds `t_in`:
 `step = min(t_worst, t_in) / solve.tran_step_divisor` ps. There is no floor.
 With a transition limit, `t_in = max_tran_ns * slew_derate` ns — the time the
-direct ideal input ramp takes across the slew thresholds. Without a limit the
-deck has no limit ramp: its stage-1 input is the pre-driver output, and the
-deck's transition estimate for it is the configured pre-driver stimulus ramp
-`solve.stimulus_ramp_ns`. The cap keeps the maximum step fine enough to
+ideal ramp feeding the pre-driver takes across the slew thresholds. Without a
+limit, the deck's transition estimate for `t_in` is `solve.stimulus_ramp_ns`. The cap keeps the maximum step fine enough to
 resolve the forced input edge; a slow deck whose `t_worst` exceeds `t_in`
 would otherwise step coarser than the input ramp and can abort the transient
 (`Timestep too small`) instead of reporting infeasible.
@@ -1350,7 +1356,7 @@ uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tra
 settings come from a solve file or config defaults): `vth`, `family`, `drive`,
 `length_um`, `layer`, `below_layer`, `above_layer`, `below_density`,
 `above_density`, `below_scale`, `above_scale`, `width_factor`,
-`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `vdd_boost_pct`, `end_load`,
+`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `vdd_boost_pct`, `predriver`,
 `shielded`.
 Values are read with the same typed parsers the GUI uses, so a non-finite number
 is refused here too. When you omit `via_cuts`, Solve can raise the configured
@@ -1408,7 +1414,7 @@ above_scale = 1.0
 via_cuts = 1
 supply_pin_ohms = 50.0
 vdd_boost_pct = 0.0
-end_load = true
+predriver = "sg13cmos5l_buf_4"
 max_tran_ns = 0.5
 sigma = 3.0
 
@@ -2233,7 +2239,6 @@ above_density = 0.3
 below_scale = 1.0
 above_scale = 1.0
 family = "buf"
-end_load = true
 supply_pin_ohms = 50.0
 vdd_boost_pct = 0.0
 via_cuts = 1
@@ -3035,8 +3040,9 @@ string; each deck's text and measurement/waveform metadata; the content of
 every file those decks read (the `.include`, `.lib` and `pre_osdi` closure,
 including files reached through a model library); and the post-processing
 inputs longhaul reads outside the simulator (route, N, max transition limit,
-PVT, thresholds, wire model, end structure and the cells used). The stimulus
-ramp reaches the key through the no-limit pre-driver deck text; the resolved
+PVT, thresholds, wire model, end structure and the cells used). The stimulus ramp reaches the key through the pre-driver deck text on the
+no-limit path; `max_tran_ns` reaches it through the limit ramp into the
+pre-driver; the resolved
 automatic transient step and mesh piece count reach it through the deck text
 too (including the layer-resolved values and coarse-measurement lookup);
 `solve.max_tran_range_ns` is a GUI/check range only and never enters it. See

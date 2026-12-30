@@ -224,7 +224,8 @@ def _end_cell(tech, result):
     if probe.end_kind == "restorer":
         return tech.catalog.get(route.vth, tech.cfg.restore_family, tech.cfg.restore_drive)
     if probe.end_kind == "end_load":
-        return tech.catalog.get(route.vth, tech.cfg.end_load_family, tech.cfg.end_load_drive)
+        return tech.catalog.boundary_cell(
+            route.vth, tech.cfg.end_load_family, tech.cfg.end_load_drive)
     return None
 
 

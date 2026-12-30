@@ -31,7 +31,7 @@ class RouteInputs:
     spacing_factor: float
     via_cuts: int
     supply_pin_ohms: float
-    end_load: bool
+    end_load: bool = True
     below_density: float = 0.3
     above_density: float = 0.3
     below_scale: float = 1.0
@@ -42,9 +42,12 @@ class RouteInputs:
     decap_pin_ohms: float = 0.0
     decap_neighbors: bool = False
     shielded: bool = False
+    predriver: str = ""
     sides: SideRoutes = field(default_factory=SideRoutes)
 
     def __post_init__(self) -> None:
+        # The end load is always enabled; keep the field only for older callers.
+        object.__setattr__(self, "end_load", True)
         if self.below_layer in ("FOX", "fox"):
             object.__setattr__(self, "below_scale", 1.0)
         if self.above_layer == "none":
@@ -61,7 +64,7 @@ class RouteInputs:
 # Every scalar route field, for the derived field lists (knobs, columns, --set
 # keys) that must not treat the nested side-routes value as a scalar.
 ROUTE_SCALAR_FIELDS: tuple[str, ...] = tuple(
-    f.name for f in fields(RouteInputs) if f.name != "sides")
+    f.name for f in fields(RouteInputs) if f.name not in ("sides", "end_load"))
 
 
 @dataclass(frozen=True)
@@ -143,14 +146,15 @@ def applied_vdd(liberty_voltage: float, vdd_boost_pct: float) -> float:
 
 def end_spec(cfg: Config, catalog: Catalog, route: RouteInputs,
              kind: str | None = None) -> EndSpec:
-    """The end structure for `route`. `kind=None` follows the route's end-load flag."""
+    """The end structure for `route`. `kind=None` always uses the end load."""
     if kind is None:
-        kind = "end_load" if route.end_load else "open"
+        kind = "end_load"
     if kind == "open":
         return EndSpec("open")
     if kind == "end_load":
-        return EndSpec("end_load",
-                       catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive))
+        return EndSpec(
+            "end_load",
+            catalog.boundary_cell(route.vth, cfg.end_load_family, cfg.end_load_drive))
     if kind == "restorer":
         return EndSpec("restorer",
                        catalog.get(route.vth, cfg.restore_family, cfg.restore_drive),
@@ -408,6 +412,8 @@ PLANE_SCALES = ("below_scale", "above_scale")
 def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInputs:
     vth = catalog.vths()[0]
     default_decap = catalog.resolve_decap(getattr(cfg, "decap_default_cell", "auto"))
+    default_predriver = catalog.resolve_predriver(
+        getattr(cfg, "predriver", ""), vth, cfg.end_load_family, cfg.end_load_drive)
     route = RouteInputs(
         vth=vth,
         family=cfg.default_family,
@@ -420,7 +426,7 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         spacing_factor=cfg.spacing_factor.default,
         via_cuts=cfg.via_cuts_default,
         supply_pin_ohms=cfg.supply_pin_ohms.default,
-        end_load=cfg.end_load_enabled,
+        end_load=True,
         below_density=cfg.below_density.default,
         above_density=cfg.above_density.default,
         below_scale=cfg.below_scale.default,
@@ -430,6 +436,7 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         decap_count=getattr(cfg, "decap_count_default", 0),
         decap_pin_ohms=getattr(getattr(cfg, "decap_pin_ohms", None), "default", 0.0),
         decap_neighbors=getattr(cfg, "decap_neighbors_default", False),
+        predriver=default_predriver.name,
     )
     # The config's default width is an automatic choice, so its LEF floor is
     # promoted here; an explicit route value is still validated, not promoted.
@@ -580,7 +587,7 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         raise RouteError(f"{field}: {e}") from None
     if route.end_load:
         try:
-            catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+            catalog.boundary_cell(route.vth, cfg.end_load_family, cfg.end_load_drive)
         except ConfigError as e:
             raise RouteError(f"end_load: {e}") from None
     for f in fields(RouteInputs):
@@ -718,7 +725,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     if cfg.tc_reference_c is None:
         raise ConfigError("rc.tc_reference_c is required for the Magic wire model")
     cell = catalog.get(route.vth, route.family, route.drive)
-    end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+    end_cell = end_cell or catalog.boundary_cell(route.vth, cfg.end_load_family, cfg.end_load_drive)
     width, spacing, cuts = wire_geometry(stack, route)
     neighbor_width = neighbor_width_um(stack, route)
     sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[route.layer]) / 1000.0
@@ -1000,7 +1007,7 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
 
     raise_if_cancelled(cancel)
     cell = catalog.get(route.vth, route.family, route.drive)
-    end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+    end_cell = end_cell or catalog.boundary_cell(route.vth, cfg.end_load_family, cfg.end_load_drive)
     width, spacing, cuts = wire_geometry(stack, route)
     # The backend sees no multiplier; this function scales ground and coupling
     # itself, so an active side route can scale only the ground-referenced part.

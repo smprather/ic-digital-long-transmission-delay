@@ -110,6 +110,9 @@ def _deck(pdk, route, n, edge, kind=None):
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(cfg, pdk.catalog, route, kind)
     cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
+    cells.append(pdk.catalog.resolve_predriver(
+        route.predriver or cfg.predriver, route.vth,
+        cfg.end_load_family, cfg.end_load_drive))
     if end.cell is not None:
         cells.append(end.cell)
     return build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n, edge, end=end,

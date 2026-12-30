@@ -285,6 +285,8 @@ def _add_extra_cell(path):
 
 
 def test_every_parse_gets_the_anchored_cell_regex(monkeypatch):
+    from longhaul.liberty import liberty_cell_pattern
+
     cfg = load_config(CONFIG)
     seen = []
     real = liberty_tools.parse_file
@@ -295,14 +297,19 @@ def test_every_parse_gets_the_anchored_cell_regex(monkeypatch):
 
     monkeypatch.setattr(liberty_tools, "parse_file", spy)
     load_libraries(cfg)
-    assert seen == [f"^(?:{cfg.cell_regex})$"]
+    assert seen == [liberty_cell_pattern(cfg)]
 
 
 def test_liberty_cell_pattern_anchors_the_cell_regex():
+    from dataclasses import replace
+
     from longhaul.liberty import liberty_cell_pattern
 
-    cfg = load_config(CONFIG)
+    cfg = replace(load_config(CONFIG), boundary_regex="")
     assert liberty_cell_pattern(cfg) == f"^(?:{cfg.cell_regex})$"
+    union = liberty_cell_pattern(load_config(CONFIG))
+    assert union.startswith("^(?:(?:") and ")(?:|" not in union and "|" in union
+    assert "(?P<" not in union
     assert liberty_cell_pattern(cfg, cells=["a.1", "b"]) == r"^(?:a\.1|b)$"
     assert liberty_cell_pattern(cfg, cells=[]) == r"^$"
 
@@ -393,7 +400,8 @@ def test_lookaround_pattern_is_forwarded_and_never_parsed_unfiltered(
     from dataclasses import replace
 
     cfg = replace(_two_libs_config(tmp_path),
-                  cell_regex=r"(?!.*_other)synthetic_cell")
+                  cell_regex=r"(?!.*_other)synthetic_cell",
+                  boundary_regex="")
     seen = []
     real = liberty_tools.parse_file
 

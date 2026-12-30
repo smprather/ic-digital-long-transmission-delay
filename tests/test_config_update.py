@@ -49,13 +49,20 @@ def _is_subsequence(old_lines, new_lines):
 
 @pytest.mark.parametrize("option", OPTIONS, ids=lambda option: option.key)
 def test_every_option_is_a_parser_default(option, tmp_path):
-    demo = load_config(DEMO_CONFIG)
-    path = _copy_demo(tmp_path, _remove(DEMO_CONFIG.read_text(), option.key))
+    without_text = _remove(DEMO_CONFIG.read_text(), option.key)
+    without_dir = tmp_path / "without"
+    without_dir.mkdir()
+    without = _copy_demo(without_dir, without_text)
+    path = _copy_demo(tmp_path, without_text)
+    before = replace(load_config(without), path=path.resolve())
     missing = missing_options(path)
     assert [o.key for o in missing.options] == [option.key]
     assert missing.writable is True
     apply_update(path, missing.options)
-    assert load_config(path) == replace(demo, path=path.resolve())
+    assert load_config(path) == before
+    if option.key != "cells.boundary_regex":
+        demo = load_config(DEMO_CONFIG)
+        assert load_config(path) == replace(demo, path=path.resolve())
 
 
 def test_the_demo_config_lacks_no_option():

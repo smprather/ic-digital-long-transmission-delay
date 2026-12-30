@@ -95,8 +95,8 @@ def test_a_numeric_group_by_range_takes_five_values_by_default():
 
 def test_fixed_values_take_their_field_types():
     spec = parse_sweep({"sweep": {"x": {"param": "drive"},
-                                  "fixed": {"length_um": 5000, "drive": 4, "end_load": False}}})
-    assert spec.fixed == {"length_um": 5000.0, "drive": 4, "end_load": False}
+                                  "fixed": {"length_um": 5000, "drive": 4, "shielded": True}}})
+    assert spec.fixed == {"length_um": 5000.0, "drive": 4, "shielded": True}
     assert type(spec.fixed["length_um"]) is float
 
 
@@ -111,7 +111,7 @@ def test_dump_round_trips():
 
 
 @pytest.mark.parametrize("param, text, expected", [
-    ("drive", "4", 4), ("end_load", "false", False), ("length_um", "5e3", 5000.0),
+    ("drive", "4", 4), ("shielded", "false", False), ("length_um", "5e3", 5000.0),
     ("layer", " Metal3 ", "Metal3"),
 ])
 def test_value_from_text(param, text, expected):

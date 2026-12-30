@@ -53,6 +53,10 @@ vth = "std"
 # one-input, one-output buffer or inverter is dropped with a warning.
 regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>\d+)$'
 
+# Buffers and inverters allowed as the pre-driver and end-load cells
+# (drive strength <= 8).
+boundary_regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[1-8])$'
+
 # Cell selected at startup. Vth starts at the first catalog Vth; when this
 # family and drive do not exist there, the nearest drive is used.
 default_family = "buf"
@@ -298,6 +302,10 @@ tran_step_scale = 1.0
 # no-limit decks and in the drive measurement (ns). Positive float.
 stimulus_ramp_ns = 0.03
 
+# Selected pre-driver cell name from cells.boundary_regex (empty uses
+# the configured end-load cell).
+predriver = ""
+
 # Not in the GUI. Delay ends when the target (the final loading buffer's
 # input pin, or the open wire end) has completed this much of its swing:
 # X% of VDD on a rising edge, (100 - X)% of VDD on a falling edge. The start
@@ -317,7 +325,6 @@ window_end_pct = 75.0
 # this buffer's input pin (after the down-vias); when disabled, to the open
 # wire end at B.
 [end_load]
-enabled = true
 family = "buf"
 drive = 4
 

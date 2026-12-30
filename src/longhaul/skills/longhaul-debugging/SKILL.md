@@ -214,14 +214,16 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
   calibrate` measures the coarse deck explicitly at each case's N and uses
   the measured rule, never the estimate fallback; the doctor sample and
   accurate's same-N rerun still use the estimate-step/8-piece fallbacks.
-  Check reports `path.pi_per_span` as obsolete and `check --update` migrates
-  it to `mesh = "auto"`. Old study-file `[sides] left/right` tables load
+  Check reports `path.pi_per_span` and `end_load.enabled` as obsolete and
+  `check --update` migrates `pi_per_span` to `mesh = "auto"` and drops
+  `end_load.enabled`. Old study-file `[sides] left/right` tables load
   with one warning when symmetric (identical sides, or both `shield` ->
   `shielded = true`); different or one-sided shields are refused with the
   new symmetric form named. `check --solve/--sweep/--opt FILE` reports the
   old form and `check --update` rewrites it and drops no-longer-used study
   keys (`optimize.budget_sims`, `optimize.tol`/`restarts`,
-  `search.tol`/`restarts`) with their comments; every rewrite keeps a new
+  `search.tol`/`restarts`, `lock.end_load`, `solve.end_load`,
+  `sweep.fixed.end_load`) with their comments; every rewrite keeps a new
   backup (`.bak`, then `.bak.1`, `.bak.2`, ... first free), never
   overwriting an existing one. `check --opt/--sweep` also validates and
   plans the study, so freeing/sweeping a routing layer with a concrete
@@ -233,9 +235,14 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
   Loosen the limit, or try a stronger drive.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
-  period. The limit is part of the probe key (the stage-1 input is the
-  limit ramp, so each limit has its own probes); on the no-limit deck path
-  `solve.stimulus_ramp_ns` drives the pre-driver and changes the decks/keys.
+  period. Active decks always place a pre-driver (`XP`, selected from
+  `cells.boundary_regex` via `solve.predriver` / `--set predriver=CELL`)
+  before stage 1 input `in` and an end load on the victim and active/static0
+  neighbor far ends. The limit is part of the probe key (it sizes the ideal
+  ramp into the pre-driver, so each limit has its own probes; delay triggers
+  from `in` and `max_tran_ns` checks repeater stages only); on the no-limit
+  deck path `solve.stimulus_ramp_ns` drives the pre-driver and changes the
+  decks/keys.
 - Default solves run a coarse `very_low` W-ary search first and reuse
   cached results (`cache/seed-probes/`), including those attached with
   `--cache-from`. Search width follows the solve's slots; configured rounds

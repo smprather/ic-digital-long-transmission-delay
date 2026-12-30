@@ -46,7 +46,7 @@ def test_points_csv_schema_and_rows(pdk, tmp_path):
     assert [r["status"] for r in rows] == ["met", "cannot_meet", "failed"]
     assert rows[0]["delay_worst_s"] != "" and rows[1]["delay_worst_s"] == ""
     assert rows[1]["best_n"] == "8" and rows[2]["error"] == "boom"
-    assert rows[0]["end_load"] in ("true", "false") and rows[0]["sweep_id"] == "s1"
+    assert rows[0]["shielded"] in ("true", "false") and rows[0]["sweep_id"] == "s1"
 
 
 def test_points_csv_lists_the_probe_keys_of_a_real_solve(pdk, tmp_path):

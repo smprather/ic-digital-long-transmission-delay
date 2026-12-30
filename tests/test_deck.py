@@ -68,10 +68,17 @@ class Ctx:
 
     def deck(self, route, n_stages, edge="cycle", cfg=None, th=None, **kw):
         if "netlists" not in kw:
-            # The route cell and its end cell, both mapped to the first PDK netlist.
+            # The route cell, pre-driver cell, and end cell, all mapped to the first PDK netlist.
             cfg_ = cfg or self.cfg
             end = kw.get("end") or end_spec(cfg_, self.catalog, route)
             cells = [self.catalog.get(route.vth, route.family, route.drive)]
+            predriver_cell = self.catalog.resolve_predriver(
+                route.predriver or cfg_.predriver,
+                route.vth,
+                cfg_.end_load_family,
+                cfg_.end_load_drive,
+            )
+            cells.append(predriver_cell)
             if end.cell is not None:
                 cells.append(end.cell)
             kw["netlists"] = {c.name: cfg_.netlists[0] for c in cells}
@@ -142,8 +149,8 @@ def test_the_stimulus_is_a_predriver_with_a_config_ramp(ctx):
 
 
 def test_the_input_ramp_follows_the_max_transition(ctx):
-    # With a limit the first stage gets a direct ideal ramp whose derated
-    # crossing is the limit; only the no-limit path uses a pre-driver.
+    # With a limit the pre-driver receives an ideal ramp whose derated
+    # crossing is the limit, and drives stage 1 input `in`.
     th = ctx.th
     ramp = max_tran_ramp_seconds(th, "rise", 0.1)
     assert ramp == pytest.approx(
@@ -153,9 +160,9 @@ def test_the_input_ramp_follows_the_max_transition(ctx):
     d = ctx.deck(r, 2, max_tran_ns=0.1)
     lines = d.text.splitlines()
     source = next(line for line in lines if line.startswith("VIN "))
-    assert source.startswith("VIN in 0 PWL(")
+    assert source.startswith("VIN pre 0 PWL(")
     assert f"{1e-10 + ramp:.12g}" in d.text
-    assert not any(line.startswith(("VIN pre", "XP ")) for line in lines)
+    assert any(line.startswith("XP ") for line in lines)
     assert d.tstop_s == pytest.approx(100e-12 + 2 * r.sides.period_ns * 1e-9)
 
 
@@ -170,15 +177,22 @@ def test_a_derated_library_puts_the_limit_in_table_units(ctx):
 
 
 def test_the_predriver_inverts_its_source_for_an_inverting_cell(ctx):
-    r = ctx.route(family="inv", drive=4)
+    r = ctx.route(family="inv", drive=4, predriver="sg13cmos5l_inv_4")
     source = next(line for line in ctx.deck(r, 2).text.splitlines()
                   if line.startswith("VIN "))
     points = _pwl_points(source)
-    # Inverting cell: pre-driver input starts high and falls first so stage 1's
+    # Inverting pre-driver: input starts high and falls first so stage 1's
     # input `in` rises in the rise window.
     assert points[0][1] == pytest.approx(ctx.pvt.voltage)
     assert points[1][1] == pytest.approx(ctx.pvt.voltage)
     assert points[3][1] == pytest.approx(0.0)
+
+    r_buf_pre = ctx.route(family="inv", drive=4, predriver="sg13cmos5l_buf_4")
+    source_buf = next(line for line in ctx.deck(r_buf_pre, 2).text.splitlines()
+                      if line.startswith("VIN "))
+    points_buf = _pwl_points(source_buf)
+    assert points_buf[0][1] == pytest.approx(0.0)
+    assert points_buf[3][1] == pytest.approx(ctx.pvt.voltage)
 
 
 def _pwl_points(line):
@@ -259,8 +273,8 @@ def test_delay_target_swing(ctx):
 
 
 def test_no_end_load_ends_open(ctx):
-    r = ctx.route(length_um=5000, end_load=False)
-    d = ctx.deck(r, 1)
+    r = ctx.route(length_um=5000)
+    d = ctx.deck(r, 1, end=end_spec(ctx.cfg, ctx.catalog, r, "open"))
     assert "Rdn1" not in d.text and "v(vw" in d.text and "XL" not in d.text
 
 
@@ -894,6 +908,9 @@ def _six_deck(pdk, tmp_path, route, n, kind=None, edge="cycle", mesh=None):
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(cfg6, cat6, route, kind)
     cells = [cat6.get(route.vth, route.family, route.drive)]
+    cells.append(cat6.resolve_predriver(
+        route.predriver or cfg6.predriver, route.vth,
+        cfg6.end_load_family, cfg6.end_load_drive))
     if end.cell is not None:
         cells.append(end.cell)
     netlists = {c.name: cfg6.netlists[0] for c in cells}
@@ -1149,6 +1166,9 @@ def _comment_deck(ctx, route_, n, *, wire=None, cfg=None, th=None, end=None,
     wire = wire or ctx.wire(route_)
     resolved = end if end is not None else end_spec(cfg, ctx.catalog, route_)
     cells = [ctx.catalog.get(route_.vth, route_.family, route_.drive)]
+    cells.append(ctx.catalog.resolve_predriver(
+        route_.predriver or cfg.predriver, route_.vth,
+        cfg.end_load_family, cfg.end_load_drive))
     if resolved.cell is not None:
         cells.append(resolved.cell)
     return build_deck(cfg, ctx.pvt, th or ctx.th, ctx.catalog, route_, wire, n, edge,
@@ -1229,7 +1249,7 @@ def test_a_cycle_deck_explains_itself(ctx):
            f"{ramp_fall_ps:.4g} ps full swing:" in lines
     assert "*          rise 20-80% and fall 20-80% each take 0.5 ns, the max-transition " \
            "limit (derate 1)" in lines
-    assert not any(line.startswith(("* VIN pre", "XP ")) for line in lines)
+    assert any(line.startswith("XP ") for line in lines)
     assert "* Measure  delay from in at 50% to the target ro at 50% in each window; " \
            "transitions 20-80%" in lines
     flat_early = " ".join(" ".join(line.lstrip("*").strip() for line in lines
@@ -1242,9 +1262,9 @@ def test_a_cycle_deck_explains_itself(ctx):
     assert "victim and neighbor wires share" in flat_early and "mesh points" in flat_early
     rows = _nodes_rows(d.text)
     assert [field for field, _desc in rows] == [
-        "in", "o<k>", "vw<j>", "p<k>", "lw<j> rw<j>", "lxw<j>", "rxw<j>",
-        "l<k>o r<k>o", "vp<k> vg<k>", "ro eo", "vddn", "vdd_r vddl_r"]
-    assert "victim wire mesh node" in rows[2][1]
+        "pre", "in", "o<k>", "vw<j>", "p<k>", "lw<j> rw<j>", "lxw<j>", "rxw<j>",
+        "l<k>o r<k>o", "vp<k> vg<k>", "lpre rpre", "ro eo", "vddn", "vdd_r vddl_r"]
+    assert "victim wire mesh node" in rows[3][1]
 
     flat = " ".join(" ".join(line.lstrip("*").strip() for line in lines
                              if line.startswith("*")).split())
@@ -1264,7 +1284,7 @@ def test_a_cycle_deck_explains_itself(ctx):
                   "PDK library", ".option TEMP")
     assert before("* Cell netlist for sg13cmos5l_buf_4, sg13cmos5l_inv_2", ".include ")
     assert before("* Supplies. VDD feeds the route cells", "VDD vdd 0 ")
-    assert before("* Stimulus: in holds 0 V", "VIN in 0 ")
+    assert before("* Stimulus: pre holds its initial level", "VIN pre 0 ")
     assert before("* Stage 1 of 2: X1 (sg13cmos5l_buf_4) drives 1000 um of Metal4 "
                   "from in.", "Rvp1 ")
     assert before("* Restorer XR (sg13cmos5l_inv_2) on the route rail restores the "
@@ -1338,7 +1358,7 @@ def test_node_rows_list_only_nodes_in_the_deck(ctx):
     restorer = ctx.deck(r, 2, end=end_spec(ctx.cfg, ctx.catalog, r, "restorer"))
     check(restorer, expect=("o<k>", "vw<j>", "p<k>", "vp<k>", "ro", "eo"),
           forbid=("g<k>",))
-    open_deck = ctx.deck(ctx.route(end_load=False), 1)
+    open_deck = ctx.deck(ctx.route(), 1, end=end_spec(ctx.cfg, ctx.catalog, ctx.route(), "open"))
     check(open_deck, expect=("in", "vw<j>"),
           forbid=("p<k>", "ro", "eo", "g<k>"))
     wire = replace(ctx.wire(r), via_up_ohm=0.0)
@@ -1363,8 +1383,9 @@ def test_stage_comments_scale_with_stages_not_sections(ctx):
 
 
 def test_variant_comment_wording(ctx):
-    r_open = ctx.route(end_load=False)
-    open_text = _comment_deck(ctx, r_open, 2).text
+    r_open = ctx.route()
+    open_text = _comment_deck(ctx, r_open, 2,
+                              end=end_spec(ctx.cfg, ctx.catalog, r_open, "open")).text
     assert "* End      open: nothing at the far end" in open_text.splitlines()
     assert "* Open end: the last span ends in nothing." in open_text.splitlines()
     assert ("* VDDL is the receiver's rail; the route ends open, so no cell sits on it."

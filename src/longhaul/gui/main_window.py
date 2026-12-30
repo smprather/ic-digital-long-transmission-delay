@@ -521,13 +521,21 @@ class MainWindow(QMainWindow):
                                               cfg.above_scale, grid, primary.take())
         self.above_scale_slider.setToolTip(ABOVE_SCALE_HELP)
 
-        self._section(primary, "Load")
-        self.end_load_check = QCheckBox(
-            f"End load ({cfg.end_load_family}_{cfg.end_load_drive})")
-        self.end_load_check.setChecked(start.end_load)
-        end_load = QHBoxLayout()
-        end_load.addWidget(self.end_load_check)
-        self._labelled_row(primary, "", end_load)
+        self._section(primary, "Pre-driver & Load")
+        self.predriver_combo = QComboBox()
+        boundary_names = catalog.boundary_names(start.vth)
+        self.predriver_combo.addItems(boundary_names)
+        if start.predriver and start.predriver in boundary_names:
+            self.predriver_combo.setCurrentText(start.predriver)
+        self.predriver_combo.setToolTip(
+            "Buffer or inverter driving stage 1 input and active neighbor sources. "
+            "Inverters automatically invert the PWL stimulus. "
+            "Configured by [cells] boundary_regex.")
+        self._labelled_row(primary, setting_label("predriver"), self.predriver_combo)
+        self.end_load_label = QLabel(
+            f"{cfg.end_load_family}_{cfg.end_load_drive} (always on)")
+        self.end_load_label.setProperty("role", "muted")
+        self._labelled_row(primary, "End load", self.end_load_label)
 
         self._section(primary, "Supply")
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
@@ -839,7 +847,7 @@ class MainWindow(QMainWindow):
         self.decap_pin_slider.valueChanged.connect(self._schedule)
         self.decap_neighbors_check.toggled.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
-        self.end_load_check.toggled.connect(self._schedule)
+        self.predriver_combo.currentTextChanged.connect(self._schedule)
         self.side_routes.changed.connect(self._on_side_settings_changed)
         self.layer_slider.changed.connect(self._refresh_side_plan)
         self.width_slider.valueChanged.connect(self._refresh_side_plan)
@@ -1173,7 +1181,8 @@ class MainWindow(QMainWindow):
                             if self.decap_pin_slider.isEnabled() else 0.0),
             decap_neighbors=(self.decap_neighbors_check.isChecked()
                              if self.decap_neighbors_check.isEnabled() else False),
-            end_load=self.end_load_check.isChecked(),
+            end_load=True,
+            predriver=self.predriver_combo.currentText(),
             below_density=self.below_density_slider.value(),
             above_density=self.above_density_slider.value(),
             below_scale=self.below_scale_slider.value(),
@@ -1515,7 +1524,7 @@ class MainWindow(QMainWindow):
             self.decap_pin_slider.setValue(
                 float(route.decap_pin_ohms), preserve_exact=True)
             self.decap_neighbors_check.setChecked(route.decap_neighbors)
-            self.end_load_check.setChecked(route.end_load)
+            self._refresh_predrivers(route.vth, route.predriver)
             self.side_routes.set_settings(route.sides, shielded=route.shielded)
             self._refresh_tran_bounds()
             self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
@@ -1807,9 +1816,29 @@ class MainWindow(QMainWindow):
             f"{setting_label('via_cuts')}: {width:g} µm on {name} needs "
             f"{gui_format.count_noun(needed, 'cut')}; choices are {choices}")
 
+    def _refresh_predrivers(self, vth: str, preferred: str | None = None) -> None:
+        names = self.tech.catalog.boundary_names(vth)
+        keep = preferred if preferred is not None else self.predriver_combo.currentText()
+        self.predriver_combo.blockSignals(True)
+        self.predriver_combo.clear()
+        self.predriver_combo.addItems(names)
+        if keep and keep in names:
+            self.predriver_combo.setCurrentText(keep)
+        else:
+            try:
+                default_pd = self.tech.catalog.resolve_predriver(
+                    self.tech.cfg.predriver, vth,
+                    self.tech.cfg.end_load_family, self.tech.cfg.end_load_drive)
+                if default_pd.name in names:
+                    self.predriver_combo.setCurrentText(default_pd.name)
+            except (RouteError, ConfigError):
+                pass
+        self.predriver_combo.blockSignals(False)
+
     def _on_cell_changed(self, *_) -> None:
         if self._building:
             return
+        self._refresh_predrivers(self.vth_combo.currentText())
         self._refresh_family_buttons()
         self._refresh_drives(int(self.drive_slider.value()))
         self._refresh_tran_bounds()
