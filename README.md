@@ -286,8 +286,8 @@ uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
 log: /path/to/longhaul/runs/<run-id>/logs/solve.log
 status: met
 geometry:
-  Requested min-space: 0.18 um
-  Actual min-space: 0.26 um
+  Requested space: 0.18 um
+  Actual space: 0.26 um
   Track pitch: 0.4 um
 timing:
   Worst nominal delay: 4.86 ns
@@ -621,7 +621,7 @@ checks any geometry its plan did not before it simulates. Magic is not
 checked ahead, since each check would be an extraction; a single Solve
 refuses an unusable RC when it meets it.
 
-The `spacing_factor` input sets the requested minimum edge-to-edge space to
+The `spacing_factor` input sets the requested edge-to-edge space to
 each same-layer neighbor (`S = spacing_factor * min_spacing(W_victim)`, using
 the wider wire's width-dependent LEF rule when the shield is the wider wire):
 signal neighbors keep the victim's width, and a grounded shield is always 1x
@@ -630,7 +630,7 @@ The victim sits centered on a routing track, and each neighbor sits on the
 nearest tech-LEF track on its side (pitch `P` across the layer's preferred
 direction) whose space meets the rule with unequal widths:
 `k * P - (W_victim + W_neighbor) / 2 >= S`; equal widths reduce to today's
-`k * P - W >= S`. The actual min-space is the snapped track space, which may be
+`k * P - W >= S`. The actual space is the snapped track space, which may be
 larger; an exact fit counts as meeting it. Extraction uses the actual snapped
 space and draws each neighbor at its own width (`neighbor_width_um`);
 a custom wire-RC backend receives `neighbor_width_um` and a backend that
@@ -1989,7 +1989,7 @@ itself decides and the period always applies.
 The Solve tab's **Neighbor Routes** section also draws the track plan to scale: the
 victim on its track between the two neighbor centerlines (shield rects drawn at
 1x minimum width), with the wire width, the space between the victim and a
-neighbor wire, and that space against the requested minimum space
+neighbor wire, and that space against the requested space
 (`S = spacing_factor * min_spacing(W_victim)`) — `0.26 µm ≥ 0.18 µm`, or `=`
 on an exact fit. A centerline distance of two pitches or more (the tracks
 between drawn dashed) means the nearer tracks were left empty to meet the
