@@ -236,7 +236,6 @@ step = 1.0
 [decap]
 regex = '^sg13cmos5l_decap_\d+$'
 default_cell = "auto"
-neighbors = false
 
 [decap.count]
 default = 0
@@ -414,7 +413,7 @@ sigma_max = 6.0
 
 [gui]
 # Desktop color theme: "longhaul" (default) or "racing".
-theme = "racing"
+theme = "longhaul"
 
 # Optimize results table column ids, first to last.
 # Ids left out keep their default order.

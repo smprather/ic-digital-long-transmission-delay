@@ -27,9 +27,7 @@ layer = "Metal4"
 below_layer = "Metal3"
 above_layer = "TopMetal1"
 via_cuts = 2
-end_load = true
 decap_cell = "sg13cmos5l_decap_4"
-decap_neighbors = false
 
 [sides]
 period_ns = 20.0
