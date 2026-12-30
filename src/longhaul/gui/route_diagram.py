@@ -1240,7 +1240,7 @@ def build_schematic_scene(
     z_pad_x = max(10.0, min(16.0, stage_zoom_w * 0.018))
     heading_x = stage_zoom_x0 + z_pad_x
     footnote_lines = data.cg_footnote_lines()
-    compact_zoom = zoom_h < 230.0 or stage_zoom_w < 740.0
+    compact_zoom = zoom_h < 320.0 or stage_zoom_w < 740.0
     if footnote_lines:
         if compact_zoom and len(footnote_lines) > 2:
             # Collapse plane split onto two compact lines so it clears the top row.
@@ -1542,10 +1542,10 @@ def build_schematic_scene(
         # Below the victim wire, the right-hand Cg/2 label sits left of z_xb,
         # while the area left of Cc (under R) is open.
         if top_row == "left":
-            cc_label_left = slanted and cx_cc > z_xb - 72.0
+            cc_label_left = slanted and cx_cc > z_xb - 62.0
         else:
             cc_label_left = (data.cg_stage_f is not None and cx_cc > z_xb - 145.0) or (
-                slanted and cx_cc > z_xb - 72.0)
+                slanted and cx_cc > z_xb - 62.0)
         items.append(SceneItem(
             kind="coupling_cap",
             x=x_top, y=y_top + 6.0, x2=x_bot, y2=y_bot - 6.0,
@@ -2372,7 +2372,7 @@ def draw_schematic(
         elif item.kind == "node_b":
             dash = QPen(col, 1.0, Qt.PenStyle.DashLine)
             painter.setPen(dash)
-            h_dash = 14.0 if in_zoom else 10.0
+            h_dash = 11.0 if in_zoom else 10.0
             y_top_dash = cast(float, meta.get("stack_top", item.y - h_dash))
             y_bot_dash = cast(float, meta.get("stack_bottom", item.y + h_dash))
             painter.drawLine(QPointF(item.x, y_top_dash),

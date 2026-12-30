@@ -1131,3 +1131,131 @@ def test_main_window_schematic_zoom_expand_and_esc(qtbot, gui_tech, pdk):
     assert not dlg.diagram.is_zoomed and dlg.isVisible()
     QTest.keyClick(dlg, Qt.Key.Key_Escape)
     qtbot.waitUntil(lambda: w._schematic_dialog is None, timeout=5000)
+
+
+class _RecordingPainter:
+    """Thin QPainter proxy that records exact Qt boundingRects of painted text."""
+
+    def __init__(self, real):
+        self._real = real
+        self.texts: list = []
+
+    def drawText(self, *args):
+        from PyQt6.QtCore import QRectF
+
+        if len(args) == 3 and isinstance(args[0], QRectF):
+            rect, flags, text = args
+            if text and text.strip():
+                self.texts.append((text, self._real.boundingRect(rect, flags, text)))
+        return self._real.drawText(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _schematic_collisions(data: RouteDiagramData, width: int, height: int) -> list[tuple]:
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QImage, QPainter
+
+    from longhaul.gui.route_diagram import draw_schematic
+
+    img = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    painter = QPainter(img)
+    rec = _RecordingPainter(painter)
+    scene = draw_schematic(
+        rec, data, QRectF(0.0, 0.0, float(width), float(height)),
+        SchematicColors.dark(), show_header=True,
+    )
+    painter.end()
+
+    hits: list[tuple] = []
+    # Pairwise text-vs-text (vertical inset allows tight multi-line leading).
+    texts = rec.texts
+    for i, (t1, r1) in enumerate(texts):
+        b1 = r1.adjusted(0.5, 2.0, -0.5, -2.0)
+        if b1.width() <= 0 or b1.height() <= 0:
+            continue
+        for t2, r2 in texts[i + 1:]:
+            b2 = r2.adjusted(0.5, 2.0, -0.5, -2.0)
+            if b2.width() <= 0 or b2.height() <= 0:
+                continue
+            inter = b1.intersected(b2)
+            if inter.width() > 1.0 and inter.height() > 1.0:
+                hits.append(("text-text", t1, t2, round(inter.width(), 1), round(inter.height(), 1)))
+
+    # Text-vs-symbol (edge glyphs, repeaters, end cells, ground caps, Cc plates).
+    symbols: list[tuple[str, QRectF]] = []
+    for item in scene.items:
+        meta = item.meta_dict()
+        if item.kind == "edge_glyph":
+            symbols.append(("edge_glyph", QRectF(item.x, item.y - item.height / 2, item.width, item.height)))
+        elif item.kind in ("repeater", "end_cell"):
+            symbols.append((item.kind, QRectF(item.x, item.y - item.height / 2, item.width, item.height)))
+        elif item.kind == "ground_cap" and item.y2 is not None:
+            symbols.append(("ground_cap", QRectF(item.x - 5.2, item.y + 1.0, 10.4, (item.y2 - item.y) + 5.0)))
+        elif item.kind == "coupling_cap" and item.x2 is not None and item.y2 is not None:
+            is_stub = bool(meta.get("outer_stub"))
+            cx = (item.x + item.x2) / 2.0
+            cy = (item.y + item.y2) / 2.0
+            ph = 7.0 if not is_stub else 4.5
+            symbols.append(("coupling_cap", QRectF(cx - ph, cy - 3.0, 2.0 * ph, 6.0)))
+
+    for text, rect in texts:
+        bt = rect.adjusted(0.5, 2.0, -0.5, -2.0)
+        if bt.width() <= 0 or bt.height() <= 0:
+            continue
+        for kind, srect in symbols:
+            inter = bt.intersected(srect)
+            if inter.width() > 1.0 and inter.height() > 1.0:
+                hits.append(("text-symbol", text, kind, round(inter.width(), 1), round(inter.height(), 1)))
+    return hits
+
+
+@pytest.mark.parametrize("width,height", [
+    (920, 380),
+    (960, 380),
+    (1280, 380),
+    (1280, 500),
+    (1280, 760),
+])
+@pytest.mark.parametrize("mode,stagger", [
+    ("opposite", 0.0),
+    ("opposite", 0.25),
+    ("opposite", 0.50),
+    ("shield", 0.0),
+    ("static0", 0.0),
+    ("static0", 0.25),
+])
+def test_schematic_has_no_label_or_symbol_collisions(qapp, width, height, mode, stagger):
+    shielded = mode == "shield"
+    for n in (1, 3, 12):
+        for end_kind in ("end_load", "restorer"):
+            data = dataclasses.replace(
+                make_data(
+                    n,
+                    mode="opposite" if shielded else mode,
+                    shielded=shielded,
+                    stagger=0.0 if shielded else stagger,
+                    end_kind=end_kind,
+                    end_cell_name="sg13cmos5l_buf_4",
+                    end_fanout=4 if end_kind == "restorer" else 1,
+                    stage_length_um=1000.0 / n,
+                    default_stage=min(2, n),
+                ),
+                cell_name="sg13cmos5l_buf_8",
+                predriver_cell_name="sg13cmos5l_buf_4",
+                r_stage_ohm=42.0,
+                via_up_ohm=60.0,
+                via_down_ohm=60.0,
+                via_cuts=1,
+                pin_layer="Metal1",
+                cg_stage_f=7.72e-15,
+                cc_side_stage_f=67.3e-15,
+                cc_side_route_f=202e-15,
+                vdd_v=1.08,
+                supply_pin_ohms=70.0,
+                decap_cell="sg13cmos5l_decap_8",
+                decap_count=4,
+            )
+            hits = _schematic_collisions(data, width, height)
+            assert not hits, f"{width}x{height} N={n} {mode} stag={stagger} {end_kind}: {hits}"
