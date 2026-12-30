@@ -200,6 +200,8 @@ Its default solves include the coarse search. See 'longhaul help studies'.""",
 Opens the desktop GUI. --theme NAME (longhaul or racing) chooses the
 session's color theme, overriding [gui] theme without writing the file;
 View > Theme saves [gui] theme and reloads the window like Reload config.
+View > Units saves [gui] time_unit (auto/ps/ns) and length_unit (auto/um/mm)
+and updates open views and HTML reports live without reloading.
 --resume RUN_DIR reopens a previous GUI run
 (reusing its probe cache; exact version match required) and cannot be
 combined with --root/--solve/--sweep/--opt. --resume-last resumes the
@@ -413,8 +415,11 @@ Traps that cost agents the most time:
     layer names; unknown layers error and suggest check).
   * [gui] theme = "longhaul" (default) or "racing" selects the desktop
     palette (--theme overrides one session; View > Theme saves [gui] theme
-    and reloads). Unknown names warn naming the valid themes and use the
-    default. [gui] optimize_column_order / optimize_hidden_columns are stable
+    and reloads). [gui] time_unit = "auto" (default) / "ps" / "ns" and
+    [gui] length_unit = "um" (default) / "mm" / "auto" set GUI & HTML report
+    display/input units (View > Units saves and refreshes live; TOML/JSON/CSV
+    files stay canonical). Unknown names warn naming the valid choices and use
+    the default. [gui] optimize_column_order / optimize_hidden_columns are stable
     Optimize table column ids only (the Optimize tab's Columns button or
     Tools > Configure config.toml > Optimize Table); unknown ids warn once
     and are ignored, check --update removes them, and [gui] never enters

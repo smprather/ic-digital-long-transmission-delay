@@ -178,7 +178,10 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
 - The desktop GUI has two palettes: `longhaul` (default) and the dark navy
   `racing` theme. `gui --theme NAME` overrides `[gui] theme` for one session;
   **View > Theme** saves `[gui] theme` (numbered `.bak`) and applies it via
-  the same reload path as File > Reload config.
+  the same reload path as File > Reload config. **View > Units** saves
+  `[gui] time_unit` (`auto`/`ps`/`ns`) and `[gui] length_unit`
+  (`auto`/`um`/`mm`) and refreshes open views and HTML reports live without
+  reloading (never affecting probe caches or canonical TOML/JSON/CSV files).
 - Separate CLI invocations never share probe caches: `cached: 0` on a
   rerun is normal, not a bug. Reuse happens within one run, a GUI
   session, or `gui --resume <run-dir>`. Optimize resume restores rows in

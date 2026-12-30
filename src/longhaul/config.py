@@ -24,6 +24,10 @@ from longhaul.run_dir import current_run_paths
 
 DEFAULT_GUI_THEME = "longhaul"
 GUI_THEMES = ("longhaul", "racing")
+DEFAULT_GUI_TIME_UNIT = "auto"
+GUI_TIME_UNITS = ("auto", "ps", "ns")
+DEFAULT_GUI_LENGTH_UNIT = "um"
+GUI_LENGTH_UNITS = ("auto", "um", "mm")
 
 
 @dataclass(frozen=True)
@@ -282,9 +286,11 @@ class Config:
     reduce_merge_key_params: tuple[str, ...] = ()
     reduce_merge_bucket: int = 0
     reduce_merge_sort_param: str = ""
-    # [gui]: desktop theme and Optimize results table columns; never part of
-    # the simulation or keys.
+    # [gui]: desktop theme, display units, and Optimize results table columns;
+    # never part of the simulation or keys.
     theme: str = DEFAULT_GUI_THEME
+    time_unit: str = DEFAULT_GUI_TIME_UNIT
+    length_unit: str = DEFAULT_GUI_LENGTH_UNIT
     optimize_column_order: tuple[str, ...] = ()
     optimize_hidden_columns: tuple[str, ...] = ()
     # Internal mesh overrides (never TOML keys): accurate solve's >=10 pieces
@@ -1179,6 +1185,22 @@ def _gui_theme(root: dict) -> str:
     return value
 
 
+def _gui_unit(root: dict, key: str, valid: tuple[str, ...], default: str) -> str:
+    """`[gui]` unit preference; unknown values warn and fall back to default."""
+    table = _optional_table(root, "gui")
+    if table is None or key not in table:
+        return default
+    value = table[key]
+    if not isinstance(value, str):
+        raise ConfigError(f"config key gui.{key} must be a string")
+    if value not in valid:
+        logger("config").warning(
+            "config [gui] ignores unknown %s %r (valid values: %s); using %r",
+            key, value, ", ".join(valid), default)
+        return default
+    return value
+
+
 def read_gui_theme(path: Path) -> str:
     """The config's `[gui]` theme for pre-Qt startup, silently defaulting."""
     try:
@@ -1603,6 +1625,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
     merge_options = parse_reduce_merge_options(_table(root, "spice.lpe.reduce"))
     lsf_table = _optional_table(root, "execution.lsf")
     theme = _gui_theme(root)
+    time_unit = _gui_unit(root, "time_unit", GUI_TIME_UNITS, DEFAULT_GUI_TIME_UNIT)
+    length_unit = _gui_unit(root, "length_unit", GUI_LENGTH_UNITS, DEFAULT_GUI_LENGTH_UNIT)
     optimize_column_order, optimize_hidden_columns = _gui_columns(root)
     cfg = Config(
         path=path,
@@ -1713,6 +1737,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
         decap_pin_ohms=decap_pin_ohms,
         decap_neighbors_default=decap_neighbors_default,
         theme=theme,
+        time_unit=time_unit,
+        length_unit=length_unit,
         optimize_column_order=optimize_column_order,
         optimize_hidden_columns=optimize_hidden_columns,
     )

@@ -237,9 +237,9 @@ class NetlistWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         probe = result.probe
         assert probe is not None  # View netlist is only enabled for a met result
-        self.setWindowTitle(
-            f"Netlist: {route.layer} {route.family}_{route.drive}, "
-            f"{gui_format.format_si(route.length_um, 'um')}, N={probe.n_stages}")
+        self._route = route
+        self._n_stages = probe.n_stages
+        self.refresh_units()
 
         self.view = NetlistView(self, tokenizer=tokenizer)
         self.view.set_probe(result, route, built)
@@ -261,6 +261,12 @@ class NetlistWindow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.view, 1)
         self.resize(900, 640)
+
+    def refresh_units(self) -> None:
+        """Update the window title to reflect the active display length unit."""
+        self.setWindowTitle(
+            f"Netlist: {self._route.layer} {self._route.family}_{self._route.drive}, "
+            f"{gui_format.format_route_length(self._route.length_um)}, N={self._n_stages}")
 
     def text(self, edge: str) -> str:
         """The exact deck text of `edge`'s tab."""

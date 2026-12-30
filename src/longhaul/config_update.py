@@ -27,12 +27,23 @@ from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
 from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
-from longhaul.config import GUI_THEMES, LsfSettings, load_config, load_config_text
+from longhaul.config import (
+    GUI_LENGTH_UNITS,
+    GUI_THEMES,
+    GUI_TIME_UNITS,
+    LsfSettings,
+    load_config,
+    load_config_text,
+)
 from longhaul.errors import ConfigError
 from longhaul.study_update import present_study_obsolete_keys, study_remedy
 
 _GUI_THEME_COMMENT = (
     'Desktop color theme: "longhaul" (default) or "racing".')
+_GUI_UNIT_COMMENTS = {
+    "time_unit": 'Display/input time unit: "auto" (default), "ps", or "ns".',
+    "length_unit": 'Display/input route-length unit: "um" (default), "mm", or "auto".',
+}
 _GUI_COLUMN_COMMENTS = {
     "optimize_column_order": (
         "Optimize results table column ids, first to last.\n"
@@ -631,6 +642,54 @@ def update_gui_theme(path: Path, theme: str) -> None:
     original = path.read_text(encoding="utf-8")
     doc = _parse_toml_doc(path, original)
     _write_gui_theme(doc, theme)
+    _write_validated_config(path, original, tomlkit.dumps(doc))
+
+
+def _write_gui_units(
+    doc: Any, *, time_unit: str | None = None, length_unit: str | None = None
+) -> None:
+    """Set `[gui] time_unit` and/or `length_unit`, adding comments when new."""
+    updates: list[tuple[str, str]] = []
+    if time_unit is not None:
+        if not isinstance(time_unit, str) or time_unit not in GUI_TIME_UNITS:
+            raise ConfigError(
+                f"config key gui.time_unit must be one of {', '.join(GUI_TIME_UNITS)}, "
+                f"got {time_unit!r}")
+        updates.append(("time_unit", time_unit))
+    if length_unit is not None:
+        if not isinstance(length_unit, str) or length_unit not in GUI_LENGTH_UNITS:
+            raise ConfigError(
+                f"config key gui.length_unit must be one of {', '.join(GUI_LENGTH_UNITS)}, "
+                f"got {length_unit!r}")
+        updates.append(("length_unit", length_unit))
+    if not updates:
+        return
+    if "gui" not in doc:
+        _append_table(doc, ("gui",), [
+            Option(f"gui.{key}", value, _GUI_UNIT_COMMENTS[key])
+            for key, value in updates
+        ])
+        return
+    gui = _ensure_toml_table(doc, "gui")
+    for key, value in updates:
+        if key in gui:
+            _set_key_preserving_comments(gui, key, value)
+        else:
+            _add_key(gui, Option(f"gui.{key}", value, _GUI_UNIT_COMMENTS[key]))
+
+
+def update_gui_units(
+    path: Path, *, time_unit: str | None = None, length_unit: str | None = None
+) -> None:
+    """Write `[gui]` display unit preferences, keeping comments and a `.bak`."""
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} does not exist")
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"{path} is not writable")
+    original = path.read_text(encoding="utf-8")
+    doc = _parse_toml_doc(path, original)
+    _write_gui_units(doc, time_unit=time_unit, length_unit=length_unit)
     _write_validated_config(path, original, tomlkit.dumps(doc))
 
 

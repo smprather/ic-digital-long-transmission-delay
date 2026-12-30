@@ -11,9 +11,9 @@ from matplotlib.figure import Figure
 from matplotlib.text import Annotation
 from matplotlib.transforms import blended_transform_factory
 
-from longhaul import outputs
 from longhaul.active_deck import CycleTiming
 from longhaul.deck import QUIET_S, delay_target_level, stage_edges
+from longhaul.gui import format as gui_format
 from longhaul.gui.theme import LIGHT_PLOT_STYLE, current_theme, export_plot_style
 from longhaul.model import applied_vdd
 from longhaul.solve import SolveResult
@@ -90,11 +90,19 @@ def read_cycle_wave(path: Path) -> list[tuple[float, ...]]:
     return rows
 
 
+def _wave_x_unit() -> tuple[str, float]:
+    """Return `(unit, scale_from_s)` for the waveform time axis."""
+    if gui_format.current_units().time == "ps":
+        return "ps", 1e12
+    return "ns", 1e9
+
+
 def blank_wave(ax, style: PlotStyle) -> None:
     """The empty waveform state: no ticks, the one muted sentence."""
+    x_unit, _ = _wave_x_unit()
     ax.set_xticks([])
     ax.set_yticks([])
-    ax.set_xlabel("Time (ns)")
+    ax.set_xlabel(f"Time ({x_unit})")
     ax.set_ylabel("Voltage (V)")
     ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
             transform=ax.transAxes, color=style.muted)
@@ -226,7 +234,7 @@ def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle,
                 [y - cap, y, y, y - cap], color=colour, linewidth=1.0,
                 gid=f"bracket:{trace.edge}", zorder=3)
         delay_labels[trace.edge] = ax.annotate(
-            f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
+            f"{trace.edge} delay {gui_format.format_time(trace.delay_s)}",
             ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
             textcoords="offset points", ha="center", va="bottom",
             color=text_colour, fontsize="small")
@@ -279,15 +287,17 @@ def _side_routes(columns: list[list[float]], result: SolveResult, style: PlotSty
 
 def _mark_leads(ax, times: list[float], columns: list[list[float]],
                 sides: list[_SideRoute], probe, timing: CycleTiming,
-                style: PlotStyle, vdd: float) -> None:
+                style: PlotStyle, vdd: float, *, x_scale: float = 1e9) -> None:
     """How far each switching neighbor's far end runs ahead of the victim's,
     both read at VDD/2 inside each window, named in the panel title beside the
     victim's own end-of-line transition."""
     half = vdd / 2
+    use_ns = gui_format.current_units().time == "ns"
     rows: list[str] = []
     for edge in ("rise", "fall"):
         start_s, end_s = timing.window(edge)
-        inside = [i for i, t in enumerate(times) if start_s * 1e9 <= t <= end_s * 1e9]
+        inside = [i for i, t in enumerate(times)
+                  if start_s * x_scale <= t <= end_s * x_scale]
         window_times = [times[i] for i in inside]
         crossing = {column: first_crossing(window_times,
                                            [columns[column][i] for i in inside], half)
@@ -300,11 +310,13 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
                 continue
             ax.plot([t_far], [half], marker="o", linestyle="none", color=side.colour,
                     gid=f"lead:{side.key}:{edge}", zorder=4)
-            lead_ps = (t_victim - t_far) * 1e3
-            word = "lead" if lead_ps >= 0 else "trail"
+            lead_s = (t_victim - t_far) / x_scale
+            word = "lead" if lead_s >= 0 else "trail"
             if side.key != "both":
                 word += "s"
-            parts.append(f"{side.short} {word} by {abs(lead_ps):.0f} ps")
+            mag = (gui_format.format_time(abs(lead_s)) if use_ns
+                   else f"{abs(lead_s) * 1e12:.0f} ps")
+            parts.append(f"{side.short} {word} by {mag}")
         if not parts:
             continue
         reference = style.reference or style.muted
@@ -312,7 +324,9 @@ def _mark_leads(ax, times: list[float], columns: list[list[float]],
                 gid=f"lead:victim:{edge}", zorder=4)
         trans = probe.tran_rise_s if edge == "rise" else probe.tran_fall_s
         if trans:
-            parts.append(f"victim tran {trans[-1] * 1e12:.0f} ps")
+            tran_txt = (gui_format.format_time(trans[-1]) if use_ns
+                        else f"{trans[-1] * 1e12:.0f} ps")
+            parts.append(f"victim tran {tran_txt}")
         rows.append(f"{edge} window: " + ", ".join(parts))
     if rows:
         ax.set_title("\n".join(rows), loc="left", color=style.ink, fontsize="small")
@@ -383,7 +397,8 @@ def draw_solve_waveform(
         return ax, None, False
 
     apply_style(figure, side_ax, style)
-    times = [row[0] * 1e9 for row in rows]
+    x_unit, x_scale = _wave_x_unit()
+    times = [row[0] * x_scale for row in rows]
     columns = [[row[i] for row in rows] for i in range(len(rows[0]))]
     traces: list[EdgeTrace] = []
     notes: list[str] = []
@@ -392,7 +407,7 @@ def draw_solve_waveform(
         level_in = _input_level(tech, edge, vdd)
         arrival = _arrival_edge(result, edge, tech)
         delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
-        inside = [i for i, t in enumerate(times) if t >= start_s * 1e9]
+        inside = [i for i, t in enumerate(times) if t >= start_s * x_scale]
         t_in = first_crossing([times[i] for i in inside],
                               [columns[1][i] for i in inside], level_in, edge)
         if t_in is None:
@@ -402,7 +417,7 @@ def draw_solve_waveform(
             edge=edge, times=times, v_in=columns[1], v_end=columns[2],
             arrival=arrival, level_in=level_in,
             level_out=delay_target_level(tech.cfg, vdd, arrival),
-            t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9,
+            t_in=t_in, t_out=None if t_in is None else t_in + delay * x_scale,
             delay_s=delay))
 
     victim_colour = style.series[0]
@@ -431,10 +446,10 @@ def draw_solve_waveform(
     for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
         start_s, end_s = timing.window(edge)
         for panel in (ax, side_ax):
-            panel.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08,
+            panel.axvspan(start_s * x_scale, end_s * x_scale, color=colour, alpha=0.08,
                           zorder=0)
         label = _WindowLabel(
-            f"{edge} window", xy=(start_s * 1e9, 1.0), xycoords=top,
+            f"{edge} window", xy=(start_s * x_scale, 1.0), xycoords=top,
             xytext=(WINDOW_LABEL_INSET_PT, WINDOW_LABEL_GAP_PT),
             textcoords="offset points", ha="left", va="bottom",
             color=style.muted, fontsize="small", clip_on=False)
@@ -443,18 +458,19 @@ def draw_solve_waveform(
 
     side_ax.axhline(vdd / 2, color=style.reference or style.muted,
                     linestyle=":", linewidth=0.8, gid="threshold", zorder=1)
-    _mark_leads(side_ax, times, columns, sides, probe, timing, style, vdd)
+    _mark_leads(side_ax, times, columns, sides, probe, timing, style, vdd,
+                x_scale=x_scale)
     for level, roles in _thresholds(tech, result, vdd):
         ax.axhline(level, color=style.reference or style.muted, linestyle=":",
                    linewidth=0.8, gid="threshold", zorder=1,
                    label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
     delay_labels = _mark_crossings(ax, traces, style, bool(notes))
-    ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
+    ax.set_xlim(timing.window("rise")[0] * x_scale, timing.window("fall")[1] * x_scale)
     for edge, label in window_labels.items():
         if edge in delay_labels:
             label._delay_label = delay_labels[edge]
     ax.set_ylabel("Victim (V)")
-    side_ax.set_xlabel("Time (ns)")
+    side_ax.set_xlabel(f"Time ({x_unit})")
     side_ax.set_ylabel("Side routes (V)")
     fit_legend(figure, style)
     if notes:

@@ -329,16 +329,14 @@ class SideRoutesEditor(QWidget):
         shared_grid.addWidget(timing_label, 0, 0)
         shared_grid.addWidget(self.timing_combo, 0, 1)
 
+        self._period_scale = 1.0
         self.period_spin = _Spin(self)
         self.period_spin.setToolTip(
             "Switching period of the victim and its neighbors. Half of it must "
             "exceed the input ramp; a stage count that cannot settle inside a "
             "half-period is reported infeasible.")
         self.period_spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.period_spin.setRange(0.0, 1_000_000.0)
-        self.period_spin.setDecimals(3)
-        self.period_spin.setSingleStep(1.0)
-        self.period_spin.setSuffix(" ns")
+        self._apply_period_unit(preserve_value=False)
         self.period_spin.valueChanged.connect(lambda _v: self.changed.emit())
         period_label = QLabel("Period", self)
         period_label.setBuddy(self.period_spin)
@@ -422,6 +420,35 @@ class SideRoutesEditor(QWidget):
             active and mode in ("same", "opposite", "static0")
             and not aligned_switching)
 
+    def _apply_period_unit(self, *, preserve_value: bool) -> None:
+        units = gui_format.current_units()
+        new_scale = units.input_time_scale
+        new_unit = units.input_time_unit
+        period_ns = (
+            self.period_spin.value() / self._period_scale if preserve_value else 0.0
+        )
+        self.period_spin.blockSignals(True)
+        try:
+            self._period_scale = new_scale
+            if new_unit == "ps":
+                self.period_spin.setRange(0.0, 1_000_000_000.0)
+                self.period_spin.setDecimals(1)
+                self.period_spin.setSingleStep(1000.0)
+                self.period_spin.setSuffix(" ps")
+            else:
+                self.period_spin.setRange(0.0, 1_000_000.0)
+                self.period_spin.setDecimals(3)
+                self.period_spin.setSingleStep(1.0)
+                self.period_spin.setSuffix(" ns")
+            if preserve_value:
+                self.period_spin.setValue(period_ns * self._period_scale)
+        finally:
+            self.period_spin.blockSignals(False)
+
+    def refresh_units(self) -> None:
+        """Update the Period spinbox suffix/scale for the active global time unit."""
+        self._apply_period_unit(preserve_value=True)
+
     def settings(self) -> SideRoutes:
         timing = self.timing_combo.currentData()
         mode = self.mode_combo.currentData()
@@ -429,8 +456,8 @@ class SideRoutesEditor(QWidget):
             phase, stagger = 0.0, 0.0
         else:
             phase, stagger = self.phase_spin.value(), self.stagger_spin.value()
-        return SideRoutes(period_ns=self.period_spin.value(), timing=timing,
-                          mode=mode, phase_deg=phase, stagger=stagger)
+        return SideRoutes(period_ns=self.period_spin.value() / self._period_scale,
+                          timing=timing, mode=mode, phase_deg=phase, stagger=stagger)
 
     def set_settings(self, sides: SideRoutes,
                      shielded: bool | None = None) -> None:
@@ -446,7 +473,7 @@ class SideRoutesEditor(QWidget):
         for widget in widgets:
             widget.blockSignals(True)
         try:
-            self.period_spin.setValue(sides.period_ns)
+            self.period_spin.setValue(sides.period_ns * self._period_scale)
             timing_index = self.timing_combo.findData(sides.timing)
             if timing_index >= 0:
                 self.timing_combo.setCurrentIndex(timing_index)

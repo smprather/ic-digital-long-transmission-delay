@@ -62,7 +62,12 @@ from PyQt6.QtWidgets import (
 from longhaul import config_update, outputs
 from longhaul.accurate import accurate_solve, is_already_accurate
 from longhaul.compute import FARM, LOCAL, window_budget
-from longhaul.config import ACCURATE_MESH_PIECES, Range
+from longhaul.config import (
+    ACCURATE_MESH_PIECES,
+    GUI_LENGTH_UNITS,
+    GUI_TIME_UNITS,
+    Range,
+)
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
@@ -116,7 +121,9 @@ from longhaul.gui.widgets import (
     PlaneRow,
     SectionHeading,
     bottom_bar,
+    format_input_length,
     format_length,
+    read_input_length,
     read_length,
     set_running_indicator,
 )
@@ -243,7 +250,8 @@ class _SummaryMetrics(QWidget):
 def _identity(request: SolveRequest) -> str:
     route = request.route
     return (f"{route.vth} {route.family} drive {route.drive} on {route.layer}, "
-            f"{route.length_um:g} µm, limit {request.max_tran_ns:g} ns")
+            f"{gui_format.format_route_length(route.length_um, exact=True)}, "
+            f"limit {gui_format.format_limit_ns(request.max_tran_ns * 1e-9)}")
 
 
 def _log_links(logs) -> str:
@@ -340,6 +348,7 @@ class MainWindow(QMainWindow):
                  optimize_clock=None) -> None:
         super().__init__()
         self.tech = tech
+        gui_format.set_units(time=tech.cfg.time_unit, length=tech.cfg.length_unit)
         # The launch session, when this window was built by one: File >
         # Reload config re-reads through it. None in tests and embeddings.
         self.session = session
@@ -350,6 +359,10 @@ class MainWindow(QMainWindow):
         self._reload_config_notice: str | None = None
         self._theme_actions: dict[str, QAction] = {}
         self._theme_group: QActionGroup | None = None
+        self._time_unit_actions: dict[str, QAction] = {}
+        self._time_unit_group: QActionGroup | None = None
+        self._length_unit_actions: dict[str, QAction] = {}
+        self._length_unit_group: QActionGroup | None = None
         self.netlist_windows: list[NetlistWindow] = []
         self._netlist_dirty = True
         self._reload_panel: LoadProgressPanel | None = None
@@ -423,12 +436,14 @@ class MainWindow(QMainWindow):
 
         # The primary inputs lead: Length, Vth, Family, Drive, Routing layer.
         self._section(primary, "Inputs")
-        self.length_edit = QLineEdit(format_length(start.length_um))
+        units = gui_format.current_units()
+        self.length_edit = QLineEdit(format_input_length(start.length_um))
         self.length_edit.setMaximumWidth(120)
         self.length_edit.setValidator(LengthValidator(self.length_edit))
+        self.length_unit_label = QLabel(units.input_length_unit)
         length = QHBoxLayout()
         length.addWidget(self.length_edit)
-        length.addWidget(QLabel("µm"))
+        length.addWidget(self.length_unit_label)
         self._labelled_row(primary, setting_label("length_um"), length)
 
         self.vth_combo = QComboBox()
@@ -457,6 +472,7 @@ class MainWindow(QMainWindow):
         self.tran_slider = FloatSlider(setting_label("max_tran_ns"), "ns",
                                        Range(default, low, high, step),
                                        grid, primary.take())
+        self.tran_slider.setDisplayUnit(units.input_time_unit, units.input_time_scale)
         # How many sigmas the variation bounds report; 0 disables variation. It is
         # a run setting, never an optimizer knob.
         sigma_high = max(cfg.variation_sigma_max, cfg.variation_sigma)
@@ -1168,7 +1184,7 @@ class MainWindow(QMainWindow):
 
     def route(self) -> RouteInputs:
         try:
-            length = read_length(self.length_edit.text())
+            length = read_input_length(self.length_edit.text())
         except ValueError as exc:
             raise RouteError(f"{setting_label('length_um')}: {exc}") from None
         cuts = next(c for c, b in self.cut_buttons.items() if b.isChecked())
@@ -1263,6 +1279,37 @@ class MainWindow(QMainWindow):
             theme_menu.addAction(action)
             self._theme_actions[name] = action
         self._theme_group = group
+        units_menu = view_menu.addMenu("Units")
+        assert units_menu is not None
+        active_units = gui_format.current_units()
+        time_menu = units_menu.addMenu("Time")
+        assert time_menu is not None
+        time_group = QActionGroup(self)
+        time_group.setExclusive(True)
+        for value, label in (("auto", "Auto (ps / ns)"), ("ps", "ps"), ("ns", "ns")):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(value == active_units.time)
+            action.triggered.connect(
+                lambda *_a, chosen=value: self._on_unit_action("time", chosen))
+            time_group.addAction(action)
+            time_menu.addAction(action)
+            self._time_unit_actions[value] = action
+        self._time_unit_group = time_group
+        length_menu = units_menu.addMenu("Length")
+        assert length_menu is not None
+        length_group = QActionGroup(self)
+        length_group.setExclusive(True)
+        for value, label in (("auto", "Auto (µm / mm)"), ("um", "µm"), ("mm", "mm")):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(value == active_units.length)
+            action.triggered.connect(
+                lambda *_a, chosen=value: self._on_unit_action("length", chosen))
+            length_group.addAction(action)
+            length_menu.addAction(action)
+            self._length_unit_actions[value] = action
+        self._length_unit_group = length_group
         tools_menu = menu_bar.addMenu("Tools")
         assert tools_menu is not None
         tools_menu.addAction("Configure config.toml…", self.open_config_dialog)
@@ -1275,6 +1322,89 @@ class MainWindow(QMainWindow):
         active = current_theme().name
         for name, action in self._theme_actions.items():
             action.setChecked(name == active)
+
+    def _sync_unit_actions(self) -> None:
+        units = gui_format.current_units()
+        for value, action in self._time_unit_actions.items():
+            action.setChecked(value == units.time)
+        for value, action in self._length_unit_actions.items():
+            action.setChecked(value == units.length)
+
+    def _on_unit_action(self, kind: str, value: str) -> None:
+        """View > Units: save `[gui]` units and refresh all open views live."""
+        if kind == "time" and value not in GUI_TIME_UNITS:
+            return
+        if kind == "length" and value not in GUI_LENGTH_UNITS:
+            return
+        if self._reload_worker is not None or self._closing:
+            self._sync_unit_actions()
+            return
+        old_units = gui_format.current_units()
+        if (kind == "time" and old_units.time == value) or (
+                kind == "length" and old_units.length == value):
+            self._sync_unit_actions()
+            return
+        if self.session is not None:
+            try:
+                if kind == "time":
+                    config_update.update_gui_units(self.session.config_path, time_unit=value)
+                else:
+                    config_update.update_gui_units(self.session.config_path, length_unit=value)
+            except (ConfigError, OSError, ValueError) as error:
+                message = (f"Saving the display units to {self.session.config_path} failed:\n"
+                           f"{error}")
+                if isinstance(error, ConfigError):
+                    hint = config_update.config_hint(self.session.config_path)
+                    message = "\n".join(filter(None, (message, hint)))
+                QMessageBox.warning(self, "Units", message)
+                self._sync_unit_actions()
+                return
+        if kind == "time":
+            gui_format.set_units(time=value)
+            self.tech.cfg = replace(self.tech.cfg, time_unit=value)
+        else:
+            gui_format.set_units(length=value)
+            self.tech.cfg = replace(self.tech.cfg, length_unit=value)
+        self._apply_units(old_units)
+        self._sync_unit_actions()
+
+    def _apply_units(self, old_units: gui_format.DisplayUnits) -> None:
+        """Refresh inputs, results, schematic, waveform, and tabs for active units."""
+        new_units = gui_format.current_units()
+        # Convert the Solve length editor in place without scheduling a re-solve.
+        if old_units.input_length_unit != new_units.input_length_unit:
+            raw_text = self.length_edit.text().strip()
+            converted: str | None = None
+            if raw_text:
+                try:
+                    raw_val = read_length(raw_text)
+                    length_um = (
+                        raw_val * 1000.0 if old_units.input_length_unit == "mm"
+                        else raw_val
+                    )
+                    converted = format_input_length(length_um)
+                except ValueError:
+                    converted = None
+            self.length_edit.blockSignals(True)
+            try:
+                if converted is not None:
+                    self.length_edit.setText(converted)
+            finally:
+                self.length_edit.blockSignals(False)
+        self.length_unit_label.setText(new_units.input_length_unit)
+        self.tran_slider.setDisplayUnit(
+            new_units.input_time_unit, new_units.input_time_scale)
+        self.side_routes.refresh_units()
+        for win in self.netlist_windows:
+            win.refresh_units()
+        if hasattr(self, "sweep_tab") and hasattr(self.sweep_tab, "refresh_units"):
+            self.sweep_tab.refresh_units(old_units)
+        if hasattr(self, "optimize_tab") and hasattr(self.optimize_tab, "refresh_units"):
+            self.optimize_tab.refresh_units(old_units)
+        # Force Solve Results, Waveform, and Schematic to re-render in the new units.
+        self._drawn = None
+        self._drawn_diagram = None
+        self._render()
 
     def _on_theme_action(self, name: str) -> None:
         """View > Theme: save `[gui] theme` and apply it via the reload path."""
@@ -1512,7 +1642,7 @@ class MainWindow(QMainWindow):
             self.family_buttons[route.family].setChecked(True)
             self._refresh_drives(route.drive)
             self.drive_slider.setValue(str(route.drive))
-            self.length_edit.setText(format_length(route.length_um))
+            self.length_edit.setText(format_input_length(route.length_um))
             self.layer_slider.setValue(route.layer)
             self._refresh_layer_choices(route.below_layer, route.above_layer)
             self.below_density_slider.setValue(route.below_density, preserve_exact=True)
@@ -2485,7 +2615,7 @@ class MainWindow(QMainWindow):
         ax.set_xticks([])
         ax.set_yticks([])
         # The axes keep saying what they would show, so an empty pane is still legible.
-        ax.set_xlabel("Time (ns)")
+        ax.set_xlabel(f"Time ({gui_format.current_units().input_time_unit})")
         ax.set_ylabel("Voltage (V)")
         ax.text(0.5, 0.5, note, ha="center", va="center", transform=ax.transAxes,
                 color=style.muted)

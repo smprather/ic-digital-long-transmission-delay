@@ -199,7 +199,7 @@ class SchematicScene:
 
 
 def _um(value: float) -> str:
-    return f"{value:.4g} \u00b5m"
+    return gui_format.format_route_length(value, sig=4)
 
 
 def _fmt_ohm(value: float | None) -> str:
@@ -507,7 +507,7 @@ class RouteDiagramData:
         return cls(
             parts=tuple(parts), n_stages=n, end_kind=probe.end_kind,
             route_length_um=route.length_um,
-            title=f"{gui_format.format_si(route.length_um, 'um')} route",
+            title=f"{gui_format.format_route_length(route.length_um)} route",
             subtitle=subtitle, facts=facts, notes=tuple(notes),
             aria_label=_aria_label(result, cell, end_cell, n, span, route),
             layer=route.layer, stage_length_um=span,
@@ -582,7 +582,7 @@ class RouteDiagramData:
         return cls(
             parts=tuple(parts), n_stages=n, end_kind="best",
             route_length_um=route.length_um,
-            title=f"{gui_format.format_si(route.length_um, 'um')} route",
+            title=f"{gui_format.format_route_length(route.length_um)} route",
             subtitle=gui_format.count_noun(n, "stage"), facts=facts, notes=(),
             aria_label=aria,
             layer=route.layer, stage_length_um=span,

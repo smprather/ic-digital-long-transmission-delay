@@ -1644,13 +1644,18 @@ so `--resume` re-expands them and picks up runs finished since; an explicit
 `--cache-from` on resume replaces the stored patterns.
 
 The menu bar holds **File** (Load…, Save, Save as…, Reload config, Quit),
-**View** (Theme → Longhaul / Racing), **Tools** (Configure config.toml…)
-and **Help** (About longhaul). The Theme radio items apply the chosen
-palette immediately by saving `[gui] theme` to the config (keeping the
-usual numbered `.bak`) and rebuilding the window through the same reload
-path as File > Reload config, including its running-jobs prompt. The
-selected theme covers the loading window, dialogs, schematic, waveform,
-Sweep plots, Optimize scatter and log viewer; SVG/PNG schematic and report
+**View** (Theme → Longhaul / Racing; Units → Time: Auto / ps / ns, Length: Auto / µm / mm),
+**Tools** (Configure config.toml…) and **Help** (About longhaul). The Theme
+radio items apply the chosen palette immediately by saving `[gui] theme` to the
+config (keeping the usual numbered `.bak`) and rebuilding the window through the
+same reload path as File > Reload config, including its running-jobs prompt.
+The Units radio items save `[gui] time_unit` and `[gui] length_unit` to the
+config and update all tabs, inputs (`Length`, `Max transition`, `Period`),
+tables, plots, waveforms, schematic, and HTML Solve Reports live without
+reloading; sub-micron wire geometry (width, spacing, pitch) and cell area stay
+in `µm`/`µm²`, and saved TOML/JSON/CSV files remain canonical. The selected
+theme covers the loading window, dialogs, schematic, waveform, Sweep plots,
+Optimize scatter and log viewer; SVG/PNG schematic and report
 exports keep their fixed dark/light export colors. `--theme` overrides the
 config for one session without saving it.
 

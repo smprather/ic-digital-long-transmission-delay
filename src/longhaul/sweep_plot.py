@@ -99,14 +99,37 @@ def curve_style(index: int, dark: bool = False, *,
     return palette[index % len(palette)], DASHES[index // len(palette)]
 
 
+def _x_scale_and_unit(plan: SweepPlan) -> tuple[float, str | None]:
+    """Scale factor and unit symbol for `plan.x_param`, honouring global display units."""
+    if plan.x_param == "length_um":
+        max_um = max((abs(float(v)) for v in plan.x_values), default=0.0)
+        unit, scale = gui_format.length_column_unit(max_um)
+        return scale, unit
+    if plan.x_param == "max_tran_ns":
+        units = gui_format.current_units()
+        return units.input_time_scale, units.input_time_unit
+    return 1.0, None
+
+
 def x_position(plan: SweepPlan, x) -> float:
-    """Where `x` sits on the axis: its value (lengths in µm), or its index when categorical."""
+    """Where `x` sits on the axis: scaled numeric value, or index when categorical."""
     if plan.x_param not in NUMERIC:
         return float(plan.x_values.index(x))
-    return float(x)
+    scale, _ = _x_scale_and_unit(plan)
+    return float(x) * scale
 
 
-def x_axis_label(param: str) -> str:
+def x_axis_label(param: str, plan: SweepPlan | None = None) -> str:
+    if plan is not None and param == plan.x_param:
+        _scale, unit = _x_scale_and_unit(plan)
+        if unit:
+            return f"{setting_label(param)} ({unit})"
+    if param == "length_um":
+        unit = gui_format.current_units().input_length_unit
+        return f"{setting_label(param)} ({unit})"
+    if param == "max_tran_ns":
+        unit = gui_format.current_units().input_time_unit
+        return f"{setting_label(param)} ({unit})"
     return _X_LABELS.get(param, setting_label(param))
 
 
@@ -129,12 +152,19 @@ def _value(pr: PointResult, name: str) -> float | None:
 
 
 def _y_scale(output: outputs.Output, values: Sequence[float]) -> tuple[float, str]:
+    biggest = max((abs(v) for v in values), default=0.0)
+    if output.name == "delay_per_um_s":
+        unit, scale = gui_format.delay_per_mm_column_unit()
+        return scale, unit
+    if output.name == "stage_length_um":
+        unit, scale = gui_format.length_column_unit(biggest)
+        return scale, unit
     if output.display is not None:
         symbol, scale = output.display
         return scale, gui_format.unit_text(symbol)
-    biggest = max((abs(v) for v in values), default=0.0)
-    if output.unit == "s" and biggest == 0:
-        return 1e12, "ps"
+    if output.unit == "s":
+        unit, scale = gui_format.time_column_unit(biggest if values else None)
+        return scale, unit
     if output.unit == "um":
         return 1.0, "µm"
     if output.unit == "um2":
@@ -192,7 +222,7 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
         scaled = [v * factor for v in _all_values(plan, points, name)]
         if scaled:  # whole-number limits, so a flat or narrow plot still has whole ticks
             ax.set_ylim(math.floor(min(scaled)) - 1, math.ceil(max(scaled)) + 1)
-    ax.set_xlabel(x_axis_label(plan.x_param), color=style.ink)
+    ax.set_xlabel(x_axis_label(plan.x_param, plan), color=style.ink)
     # The metric names the axis; a title would repeat it above the plot.
     ylabel = gui_format.unit_text(output.label)
     ax.set_ylabel(f"{ylabel} ({unit})" if unit else ylabel,
@@ -259,7 +289,7 @@ def write_html(path: Path, plan: SweepPlan, points: Sequence[PointResult],
     outs = [outputs.by_name(n) for n in names]
     fig = make_subplots(rows=math.ceil(len(outs) / 3), cols=min(3, len(outs)))
     categorical = plan.x_param not in NUMERIC
-    xlabel = x_axis_label(plan.x_param)
+    xlabel = x_axis_label(plan.x_param, plan)
     failed_shown = False
     for k, output in enumerate(outs):
         row, col = k // 3 + 1, k % 3 + 1

@@ -71,6 +71,7 @@ from longhaul.gui.labels import (
     layer_choice_label,
     layer_rule_prose,
     setting_label,
+    setting_unit,
     vdd_boost_readout,
     vdd_boost_tooltip,
 )
@@ -126,9 +127,11 @@ from longhaul.gui.widgets import (
     PlaneRow,
     SectionHeading,
     bottom_bar,
+    format_input_length,
     format_length,
     labelled_row,
     locale_number,
+    read_input_length,
     read_length,
     set_running_indicator,
 )
@@ -269,11 +272,20 @@ def _accepts_keyword(fn, name: str) -> bool:
                for p in params)
 
 
-def _delay_per_mm(view: ScoredCandidate) -> float | None:
-    """The late variation delay divided by the route length, in ps per mm, matching outputs.py."""
+def _delay_per_um_s(view: ScoredCandidate) -> float | None:
+    """Late variation delay divided by route length, in canonical `s/µm`."""
     if view.delay_late_s is None or not view.route.length_um:
         return None
-    return view.delay_late_s / view.route.length_um * 1e15
+    return view.delay_late_s / view.route.length_um
+
+
+def _delay_per_mm(view: ScoredCandidate) -> float | None:
+    """Late variation delay per mm in the active delay-per-length unit (`ps/mm` or `ns/mm`)."""
+    raw = _delay_per_um_s(view)
+    if raw is None:
+        return None
+    _unit, scale = gui_format.delay_per_mm_column_unit()
+    return raw * scale
 
 
 @dataclass(frozen=True)
@@ -343,6 +355,22 @@ def _time_column(base: str, key: str, getter, views, *, heat: bool = True,
                    lower_better=lower_better, key=key)
 
 
+def _delay_per_length_column() -> _Column:
+    unit, scale = gui_format.delay_per_mm_column_unit()
+    decimals = 3 if unit == "ns/mm" else 1
+
+    def text(view, s=scale, d=decimals):
+        raw = _delay_per_um_s(view)
+        return "" if raw is None else f"{raw * s:.{d}f}"
+
+    def plot(view, s=scale):
+        raw = _delay_per_um_s(view)
+        return None if raw is None else raw * s
+
+    return _Column(f"Delay / length ({unit})", text, _delay_per_um_s, plot,
+                   heat=True, lower_better=True, key="delay_per_um_s")
+
+
 def _knob_column(knob: str) -> _Column | None:
     if knob == "vth":
         return _Column(setting_label("vth"), lambda v: v.route.vth, key=knob)
@@ -370,9 +398,13 @@ def _knob_column(knob: str) -> _Column | None:
                        lambda v: 1 if v.route.shielded else 0,
                        key=knob)
     if knob == "max_tran_ns":
-        return _Column("Max transition (ns)",
-                       lambda v: f"{v.max_tran_ns:.1f}",
-                       lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
+        units = gui_format.current_units()
+        unit = units.input_time_unit
+        scale = units.input_time_scale
+        return _Column(f"Max transition ({unit})",
+                       lambda v, s=scale: f"{v.max_tran_ns * s:.1f}",
+                       lambda v: v.max_tran_ns,
+                       lambda v, s=scale: v.max_tran_ns * s,
                        heat=True, key=knob)
     return None
 
@@ -427,10 +459,7 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
                 key="objective"),
         _time_column("Window", "window_s", lambda v: v.window_s, views),
         _time_column("Base delay", "delay_base_s", lambda v: v.delay_base_s, views),
-        _Column("Delay / length (ps/mm)",
-                lambda v: "" if _delay_per_mm(v) is None else f"{_delay_per_mm(v):.1f}",
-                _delay_per_mm, _delay_per_mm, heat=True, lower_better=True,
-                key="delay_per_um_s"),
+        _delay_per_length_column(),
         _time_column("Sigma early", "sigma_early_s",
                      lambda v: v.sigma_early_s, views, heat=False),
         _time_column("Sigma late", "sigma_late_s",
@@ -630,7 +659,11 @@ class KnobEdit(QWidget):
             self.choices.setFixedHeight(shown * self.choices.sizeHintForRow(0)
                                         + 2 * self.choices.frameWidth())
 
-        unit = SETTING_UNITS.get(knob, "")
+        unit = setting_unit(knob)
+        self._display_scale = (
+            gui_format.current_units().input_time_scale
+            if knob == "max_tran_ns" else 1.0
+        )
         self.range_box = QWidget()
         range_row = QHBoxLayout(self.range_box)
         range_row.setContentsMargins(0, 0, 0, 0)
@@ -744,6 +777,12 @@ class KnobEdit(QWidget):
         else:
             self.locked.setText(text)
 
+    def _format_scaled(self, value: float) -> str:
+        if self._display_scale == 1.0:
+            return format_value(value)
+        scaled = float(Decimal(format_value(value)) * Decimal(str(self._display_scale)))
+        return format_value(scaled)
+
     def _set_locked_value(self, value) -> None:
         if isinstance(self.locked, QComboBox):
             index = self.locked.findData(value)
@@ -754,7 +793,47 @@ class KnobEdit(QWidget):
                 index = self.locked.count() - 1
             self.locked.setCurrentIndex(index)
         else:
-            self.locked.setText(format_value(value))
+            self.locked.setText(
+                self._format_scaled(float(value)) if self.numeric else format_value(value))
+
+    def refresh_units(self) -> None:
+        """Update displayed unit and numeric text when global time units change."""
+        if self.knob != "max_tran_ns":
+            return
+        units = gui_format.current_units()
+        new_scale = units.input_time_scale
+        if self.unit_label is not None:
+            self.unit_label.setText(units.input_time_unit)
+        old_scale = self._display_scale
+        if new_scale == old_scale:
+            return
+        factor = Decimal(str(new_scale)) / Decimal(str(old_scale))
+
+        def _convert_text(text: str) -> str:
+            raw = text.strip()
+            if not raw:
+                return text
+            try:
+                num = locale_number(raw)
+            except ValueError:
+                return text
+            converted = float(Decimal(repr(num)) * factor)
+            return format_value(converted)
+
+        self._sync = True
+        try:
+            if isinstance(self.locked, QLineEdit):
+                self.locked.setText(_convert_text(self.locked.text()))
+            self.lo.setText(_convert_text(self.lo.text()))
+            self.hi.setText(_convert_text(self.hi.text()))
+            self.step.setText(_convert_text(self.step.text()))
+            raw_list = self.values.text().strip()
+            if raw_list:
+                pieces = [_convert_text(p) for p in raw_list.split(",")]
+                self.values.setText(", ".join(pieces))
+            self._display_scale = new_scale
+        finally:
+            self._sync = False
 
     def _on_lock_toggle(self, locked: bool) -> None:
         target = "Locked" if locked else "Search"
@@ -834,13 +913,16 @@ class KnobEdit(QWidget):
             return
         if isinstance(spec, KnobRange):
             self.kind.setCurrentText("Range")
-            self.lo.setText(format_value(spec.min))
-            self.hi.setText(format_value(spec.max))
-            self.step.setText(format_value(spec.step))
+            self.lo.setText(self._format_scaled(spec.min))
+            self.hi.setText(self._format_scaled(spec.max))
+            self.step.setText(self._format_scaled(spec.step))
         else:
             if self.numeric:
                 self.kind.setCurrentText("List")
-            self.values.setText(format_spec(spec))
+            if self._display_scale != 1.0 and isinstance(spec, (tuple, list)):
+                self.values.setText(", ".join(self._format_scaled(float(v)) for v in spec))
+            else:
+                self.values.setText(format_spec(spec))
 
     def _tick(self, spec) -> None:
         """Tick exactly the values of a categorical grid ("all" or a tuple)."""
@@ -892,6 +974,12 @@ class KnobEdit(QWidget):
         if not self.numeric:
             self._tick(parse_free_spec(self.knob, text))
             return
+        if self._display_scale != 1.0:
+            try:
+                self._apply_spec(parse_free_spec(self.knob, text))
+                return
+            except PlanError:
+                pass
         pieces = text.split(":")
         if len(pieces) == 3:
             self.kind.setCurrentText("Range")
@@ -1283,8 +1371,9 @@ class OptimizeTab(QWidget):
         # the candidate layer (FOX/none at the stack's ends); a concrete layer
         # bounds the layer grid.
         self.length_edit = self._entry(5000.0)
-        self.length_edit.setText(format_length(5000.0))
+        self.length_edit.setText(format_input_length(5000.0))
         self.length_edit.setValidator(LengthValidator(self.length_edit))
+        self.length_unit_label = QLabel(gui_format.current_units().input_length_unit)
         backend = getattr(tech, "wire_rc_backend", None)
         supports_planes = backend is None or backend.supports_over_under_planes()
         self.below_plane = PlaneRow(
@@ -1418,7 +1507,7 @@ class OptimizeTab(QWidget):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.addWidget(SectionHeading("Inputs"))
         content_layout.addLayout(labelled_row(
-            setting_label("length_um"), self.length_edit, "µm",
+            setting_label("length_um"), self.length_edit, self.length_unit_label,
             label_width=fixed_label_w))
         content_layout.addWidget(self.sigma_slider)
         content_layout.addWidget(SectionHeading("Geometry"))
@@ -2235,7 +2324,7 @@ class OptimizeTab(QWidget):
     def _commit_length(self) -> bool:
         """Commit the length editor text, or show its field error and refuse."""
         try:
-            value = read_length(self.length_edit.text())
+            value = read_input_length(self.length_edit.text())
         except ValueError as exc:
             self.status_label.setText(f"{setting_label('length_um')}: {exc}")
             return False
@@ -2304,7 +2393,7 @@ class OptimizeTab(QWidget):
                    self.predriver_combo)
         for widget in widgets:
             widget.blockSignals(True)
-        self.length_edit.setText(format_length(fixed["length_um"]))
+        self.length_edit.setText(format_input_length(fixed["length_um"]))
         self.below_plane.configure(
             self._below_plane_choices(), fixed["below_layer"],
             sentinel_available=True, default="one_below", reset=True)
@@ -2402,7 +2491,14 @@ class OptimizeTab(QWidget):
         side_aggr = self.side_routes.settings()
         side_desc = ("shielded" if self.side_routes.shielded()
                      else side_aggr.mode)
-        parts = [f"length {format_value(fixed['length_um'])} µm",
+        length_um = fixed["length_um"]
+        length_mode = gui_format.current_units().length
+        length_txt = (
+            gui_format.format_route_length(length_um, exact=True)
+            if length_mode == "mm" or (length_mode == "auto" and abs(length_um) >= 1000.0)
+            else f"{format_value(length_um)} µm"
+        )
+        parts = [f"length {length_txt}",
                  f"spacing ×{format_value(base_route.spacing_factor)}",
                  below_txt, above_txt,
                  gui_format.count_noun(fixed["via_cuts"], "cut"),
@@ -2803,8 +2899,16 @@ class OptimizeTab(QWidget):
         free = {}
         for knob in KNOBS:
             row = self.knobs[knob]
+            scale = row._display_scale
             if not row.free():
-                locked[knob] = parse_value(knob, row.locked_text(), number=locale_number)
+                if scale != 1.0:
+                    shown_val = parse_number(
+                        row.locked_text(), f"locked.{knob}", number=locale_number)
+                    canonical = float(Decimal(repr(shown_val)) / Decimal(str(scale)))
+                    locked[knob] = parse_value(knob, repr(canonical))
+                else:
+                    locked[knob] = parse_value(
+                        knob, row.locked_text(), number=locale_number)
             elif not row.numeric:
                 free[knob] = row.chosen()
             elif row.kind.currentText() == "Range":
@@ -2814,12 +2918,29 @@ class OptimizeTab(QWidget):
                                     number=locale_number)
                 step = parse_number(row.step.text(), f"free.{knob}.step",
                                     number=locale_number)
+                if scale != 1.0:
+                    div = Decimal(str(scale))
+                    low = float(Decimal(repr(low)) / div)
+                    high = float(Decimal(repr(high)) / div)
+                    step = float(Decimal(repr(step)) / div)
                 # Normalize the locale's decimal commas before the shared range
                 # reader sees the text: a comma there separates list entries.
                 free[knob] = parse_free_spec(knob, f"{low!r}:{high!r}:{step!r}")
             else:
-                free[knob] = parse_free_spec(knob, row.values.text(),
-                                             number=locale_number)
+                if scale != 1.0:
+                    raw_text = row.values.text().strip()
+                    if not raw_text:
+                        free[knob] = parse_free_spec(knob, raw_text, number=locale_number)
+                    else:
+                        div = Decimal(str(scale))
+                        parts_canon = []
+                        for piece in raw_text.split(","):
+                            num = parse_number(piece, f"free.{knob}", number=locale_number)
+                            parts_canon.append(repr(float(Decimal(repr(num)) / div)))
+                        free[knob] = parse_free_spec(knob, ", ".join(parts_canon))
+                else:
+                    free[knob] = parse_free_spec(knob, row.values.text(),
+                                                 number=locale_number)
         # `max_tran_ns` is a knob in its own right: it stays in lock when it is
         # locked, so a saved file names it, and the reference limit follows the
         # loader's rule.
@@ -3289,7 +3410,7 @@ class OptimizeTab(QWidget):
                   f"Signal pitch {_shown(best.metric('um_per_bit'), 'um_per_bit')} · "
                   f"Objective {score_text(best.score)}")
         if limits_vary(result.rows):
-            design += f" · limit {best.max_tran_ns:g} ns"
+            design += f" · limit {gui_format.format_limit_ns(best.max_tran_ns * 1e-9)}"
         rejected = [v for v in self.views if not v.feasible]
         if rejected:
             design += f" · {len(rejected)} rejected"
@@ -3398,13 +3519,25 @@ class OptimizeTab(QWidget):
         popup.show()
 
     def _prune_filters(self, headers: set[str]) -> bool:
-        # Remap time-column filters seamlessly when display units switch (ns <-> ps).
+        # Remap time & delay-per-length filters seamlessly when units switch (ns <-> ps).
+        suffixes = (
+            (" (ns)", "ns"),
+            (" (ps)", "ps"),
+            (" (ns/mm)", "ns/mm"),
+            (" (ps/mm)", "ps/mm"),
+        )
+        conversions = {
+            ("ns", "ps"): 1000.0,
+            ("ps", "ns"): 1e-3,
+            ("ns/mm", "ps/mm"): 1000.0,
+            ("ps/mm", "ns/mm"): 1e-3,
+        }
         by_base: dict[str, tuple[str, str]] = {}
         for h in headers:
-            if h.endswith(" (ns)"):
-                by_base[h[:-5]] = (h, "ns")
-            elif h.endswith(" (ps)"):
-                by_base[h[:-5]] = (h, "ps")
+            for suf, unit in suffixes:
+                if h.endswith(suf):
+                    by_base[h[:-len(suf)]] = (h, unit)
+                    break
 
         changed = False
         remapped: dict[str, ColumnFilter] = {}
@@ -3414,14 +3547,14 @@ class OptimizeTab(QWidget):
                 continue
             target = None
             scale = 1.0
-            if header.endswith(" (ns)") and header[:-5] in by_base:
-                new_h, new_u = by_base[header[:-5]]
-                if new_u == "ps":
-                    target, scale = new_h, 1000.0
-            elif header.endswith(" (ps)") and header[:-5] in by_base:
-                new_h, new_u = by_base[header[:-5]]
-                if new_u == "ns":
-                    target, scale = new_h, 1e-3
+            for suf, old_u in suffixes:
+                if header.endswith(suf):
+                    base = header[:-len(suf)]
+                    if base in by_base:
+                        new_h, new_u = by_base[base]
+                        if (old_u, new_u) in conversions:
+                            target, scale = new_h, conversions[(old_u, new_u)]
+                    break
             if target is not None:
                 changed = True
                 if isinstance(cf, FilterRange):
@@ -3439,6 +3572,40 @@ class OptimizeTab(QWidget):
         self._column_filters = remapped
         self._sync_filter_controls()
         return True
+
+    def refresh_units(self, old_units: gui_format.DisplayUnits | None = None) -> None:
+        """Refresh inputs, knobs, table headers/cells, and scatter plot for active units."""
+        new_units = gui_format.current_units()
+        self.length_unit_label.setText(new_units.input_length_unit)
+        if old_units is not None and old_units.input_length_unit != new_units.input_length_unit:
+            raw_text = self.length_edit.text().strip()
+            converted: str | None = None
+            if raw_text:
+                try:
+                    raw_val = read_length(raw_text)
+                    length_um = (
+                        raw_val * 1000.0 if old_units.input_length_unit == "mm"
+                        else raw_val
+                    )
+                    converted = format_input_length(length_um)
+                except ValueError:
+                    converted = None
+            self.length_edit.blockSignals(True)
+            try:
+                if converted is not None:
+                    self.length_edit.setText(converted)
+                else:
+                    self.length_edit.setText(
+                        format_input_length(self._fixed_fields()["length_um"]))
+            finally:
+                self.length_edit.blockSignals(False)
+        for row in self.knobs.values():
+            row.refresh_units()
+        self.side_routes.refresh_units()
+        self._show_base()
+        if self._column_filters:
+            self._prune_filters({column.header for column in self._specs()})
+        self._refresh()
 
     def _sync_filter_controls(self) -> None:
         active = bool(self._column_filters)
@@ -4415,6 +4582,8 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
     free = set(problem.free_knobs) if problem is not None else set()
     base = view.delay_worst_s if view.delay_base_s is None else view.delay_base_s
     per_mm = _delay_per_mm(view)
+    delay_per_mm_unit, _ = gui_format.delay_per_mm_column_unit()
+    delay_per_mm_decimals = 3 if delay_per_mm_unit == "ns/mm" else 1
     ir_drop = getattr(view, "ir_drop_pct", None)
     measured = [
         ("Late variation delay", _shown(view.delay_late_s, "delay")),
@@ -4423,7 +4592,9 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("Window", _shown(view.window_s, "window")),
         ("Sigma early", _shown(view.sigma_early_s, "delay")),
         ("Sigma late", _shown(view.sigma_late_s, "delay")),
-        ("Delay / length", "n/a ps/mm" if per_mm is None else f"{per_mm:.1f} ps/mm"),
+        ("Delay / length",
+         f"n/a {delay_per_mm_unit}" if per_mm is None
+         else f"{per_mm:.{delay_per_mm_decimals}f} {delay_per_mm_unit}"),
         ("Energy", _shown(view.energy_cycle_j, "energy")),
         ("Area", _shown(view.area_um2, "area")),
         ("Signal pitch", ("n/a µm/bit"
@@ -4438,7 +4609,8 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("drive", setting_label("drive"), str(r.drive)),
         ("width_factor", setting_label("width_factor"),
          gui_format.format_multiplier(r.width_factor)),
-        ("max_tran_ns", setting_label("max_tran_ns"), f"{view.max_tran_ns:g} ns"),
+        ("max_tran_ns", setting_label("max_tran_ns"),
+         gui_format.format_limit_ns(view.max_tran_ns * 1e-9)),
         ("vth", setting_label("vth"), r.vth),
         ("family", setting_label("family"), r.family),
         ("spacing_factor", setting_label("spacing_factor"),
@@ -4455,7 +4627,7 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("End load", end_load_name or "on"),
         (setting_label("via_cuts"), f"{r.via_cuts}"),
         (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
-        (setting_label("length_um"), gui_format.format_si(r.length_um, "um")),
+        (setting_label("length_um"), gui_format.format_route_length(r.length_um)),
     ]
     if r.vdd_boost_pct != 0:
         fixed.append((setting_label("vdd_boost_pct"),

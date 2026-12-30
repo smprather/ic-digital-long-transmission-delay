@@ -163,7 +163,9 @@ def _fmt_neighbor(agg, stage_um: float | None) -> tuple[str, str | None]:
         if agg.stagger != 0:
             if stage_um is not None:
                 shift = agg.stagger * stage_um
-                parts.append(f"stagger {agg.stagger:g} ({shift:+.3g} µm)")
+                parts.append(
+                    f"stagger {agg.stagger:g} "
+                    f"({gui_format.format_route_length(shift, signed=True, sig=3)})")
             else:
                 parts.append(f"stagger {agg.stagger:g}")
         else:
@@ -218,7 +220,7 @@ def _input_groups(
 
     # 1. Route & Cell
     route_rows: list[tuple[str, str, str | None]] = [
-        ("Length", gui_format.format_si(route.length_um, "um"), None),
+        ("Length", gui_format.format_route_length(route.length_um), None),
         ("Vth", route.vth, None),
         ("Family / Drive", f"{route.family} · drive {route.drive}", None),
     ]
@@ -352,7 +354,7 @@ def _input_groups(
         ("Timing mode",
          "n/a (shielded)" if route.shielded else sides.timing,
          "launched = driven at stage 1 input; aligned = phase aligned at victim"),
-        ("Cycle period", f"{sides.period_ns:g} ns", None),
+        ("Cycle period", gui_format.format_period_ns(sides.period_ns), None),
         ("Left neighbor", neighbor_val, neighbor_det),
         ("Right neighbor", neighbor_val, neighbor_det),
         ("Outer aggressors", ", ".join(outer_sides) if outer_sides else "None",
@@ -995,7 +997,7 @@ def build_solve_report_html(
                      if result.n_stages is not None else "")
     title_text = (
         f"{route.layer} · {route.vth} {route.family}_{route.drive} · "
-        f"{gui_format.format_si(route.length_um, 'um')}{stage_summary}"
+        f"{gui_format.format_route_length(route.length_um)}{stage_summary}"
     )
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     subtitle_text = (

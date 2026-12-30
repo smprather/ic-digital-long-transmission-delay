@@ -61,9 +61,21 @@ def setting_label(name: str) -> str:
     return SETTING_LABELS.get(name, name.replace("_", " ").capitalize())
 
 
+def setting_unit(name: str) -> str:
+    """Active GUI display/input unit for a setting name."""
+    from longhaul.gui import format as gui_format
+
+    units = gui_format.current_units()
+    if name == "length_um":
+        return units.input_length_unit
+    if name == "max_tran_ns":
+        return units.input_time_unit
+    return SETTING_UNITS.get(name, "")
+
+
 def setting_choice_label(name: str) -> str:
     """A setting name with its unit, for axis and metric choice lists."""
-    unit = SETTING_UNITS.get(name)
+    unit = setting_unit(name)
     label = setting_label(name)
     return f"{label} ({unit})" if unit else label
 

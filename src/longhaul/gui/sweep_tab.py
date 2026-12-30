@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -59,6 +60,7 @@ from longhaul.gui.labels import (
     layer_rule_prose,
     param_label,
     setting_label,
+    setting_unit,
     translate_text,
     vdd_boost_readout,
     vdd_boost_tooltip,
@@ -78,6 +80,7 @@ from longhaul.gui.widgets import (
     PlaneRow,
     SectionHeading,
     bottom_bar,
+    read_input_length,
     read_length,
     set_running_indicator,
 )
@@ -303,6 +306,59 @@ def _axis_title(key: str) -> str:
     return key
 
 
+def _param_display_scale(param: str | None) -> float:
+    """Factor converting a canonical sweep parameter value into its active display unit."""
+    if param == "length_um":
+        return gui_format.current_units().input_length_scale
+    if param == "max_tran_ns":
+        return gui_format.current_units().input_time_scale
+    return 1.0
+
+
+def _scale_value(value, scale: float):
+    if scale == 1.0 or not isinstance(value, (int, float)) or isinstance(value, bool):
+        return value
+    return float(Decimal(repr(float(value))) * Decimal(str(scale)))
+
+
+def _unscale_value(value, scale: float):
+    if scale == 1.0 or not isinstance(value, (int, float)) or isinstance(value, bool):
+        return value
+    return float(Decimal(repr(float(value))) / Decimal(str(scale)))
+
+
+def _fixed_row_label(param: str) -> str:
+    if param in ("length_um", "max_tran_ns"):
+        return f"{setting_label(param)} ({setting_unit(param)})"
+    return setting_label(param)
+
+
+def _format_fixed_cell(param: str, canonical_text: str) -> str:
+    scale = _param_display_scale(param)
+    if scale == 1.0 or not canonical_text.strip():
+        return canonical_text
+    try:
+        val = float(canonical_text)
+    except ValueError:
+        return canonical_text
+    if not math.isfinite(val):
+        return canonical_text
+    return _text(_scale_value(val, scale))
+
+
+def _unscale_fixed_cell(param: str, display_text: str) -> str:
+    scale = _param_display_scale(param)
+    if scale == 1.0 or not display_text.strip():
+        return display_text
+    try:
+        val = float(display_text)
+    except ValueError:
+        return display_text
+    if not math.isfinite(val):
+        return display_text
+    return _text(_unscale_value(val, scale))
+
+
 class AxisEdit(QWidget):
     """One parameter's values: a typed choice list, a list, or a from/to range."""
 
@@ -413,12 +469,14 @@ class AxisEdit(QWidget):
         if self.by_step.isChecked() and not self.step.text().strip():
             step = self._step_of(self._param) if self._step_of and self._param else None
             if step is not None:
-                self.step.setText(f"{step:g}")
+                shown = _scale_value(step, self._display_scale)
+                self.step.setText(f"{shown:g}")
         self.changed.emit()
 
     def set_param(self, param: str | None, choices: tuple = ()) -> None:
         """Re-target the editors at `param`: clear them and show the right one."""
         self._param = param
+        self._display_scale = _param_display_scale(param)
         self._sync = True
         try:
             for edit in (self.values, self.start, self.stop, self.step):
@@ -436,13 +494,46 @@ class AxisEdit(QWidget):
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked)
                 self.choices.addItem(item)
-            self.unit_label.setText(SETTING_UNITS.get(param, ""))
+            self.unit_label.setText(setting_unit(param) if param else "")
         finally:
             self._sync = False
         if self._prefiller is not None:
             self._prefiller(self, param)
         self._apply_mode()
         self.setEnabled(param is not None)
+
+    def refresh_units(self) -> None:
+        """Update displayed unit and convert numeric axis text when global units change."""
+        param = self._param
+        new_scale = _param_display_scale(param)
+        self.unit_label.setText(setting_unit(param) if param else "")
+        old_scale = getattr(self, "_display_scale", 1.0)
+        if new_scale == old_scale:
+            return
+        factor = Decimal(str(new_scale)) / Decimal(str(old_scale))
+
+        def _convert(text: str) -> str:
+            raw = text.strip()
+            if not raw:
+                return text
+            try:
+                num = float(raw)
+            except ValueError:
+                return text
+            if not math.isfinite(num):
+                return text
+            return _text(float(Decimal(repr(num)) * factor))
+
+        self._sync = True
+        try:
+            for box in (self.start, self.stop, self.step):
+                box.setText(_convert(box.text()))
+            raw_vals = self.values.text().strip()
+            if raw_vals and param in NUMERIC:
+                self.values.setText(", ".join(_convert(p) for p in raw_vals.split(",")))
+            self._display_scale = new_scale
+        finally:
+            self._sync = False
 
     def set_mode(self, name: str) -> None:
         """Switch between the two numeric editors, clearing the one being left."""
@@ -496,10 +587,12 @@ class AxisEdit(QWidget):
     # -- the axis ----------------------------------------------------------------
 
     def fill(self, axis: Axis) -> None:
+        scale = getattr(self, "_display_scale", _param_display_scale(axis.param))
         self._sync = True
         try:
             if axis.values is not None:
-                self.values.setText(", ".join(_text(v) for v in axis.values))
+                self.values.setText(
+                    ", ".join(_text(_scale_value(v, scale)) for v in axis.values))
                 if axis.param in NUMERIC:
                     self.mode.setCurrentText(LIST_MODE)
                     self.start.clear()
@@ -508,8 +601,8 @@ class AxisEdit(QWidget):
                 if axis.param in NUMERIC:
                     self.mode.setCurrentText(RANGE_MODE)
                     self.values.clear()
-                self.start.setText(_text(axis.start))
-                self.stop.setText(_text(axis.stop))
+                self.start.setText(_text(_scale_value(axis.start, scale)))
+                self.stop.setText(_text(_scale_value(axis.stop, scale)))
             self._sampling.setExclusive(False)
             if axis.step is not None:
                 self.by_count.setChecked(False)
@@ -519,7 +612,7 @@ class AxisEdit(QWidget):
                 self.by_step.setChecked(False)
             self._sampling.setExclusive(True)
             if axis.step is not None:
-                self.step.setText(_text(axis.step))
+                self.step.setText(_text(_scale_value(axis.step, scale)))
             else:
                 self.count.setValue(axis.count if axis.count is not None else DEFAULT_COUNT)
         finally:
@@ -528,6 +621,7 @@ class AxisEdit(QWidget):
         self._sync_checks()
 
     def axis(self, param: str, key: str, *, with_count: bool) -> Axis:
+        scale = getattr(self, "_display_scale", _param_display_scale(param))
         text = self.values.text().strip()
         start, stop = self.start.text().strip(), self.stop.text().strip()
         if param not in NUMERIC:
@@ -541,20 +635,27 @@ class AxisEdit(QWidget):
             if not all(pieces):
                 raise PlanError(f"{prefix}: {label} has an empty list entry in {text!r}")
             return Axis(param, values=tuple(
-                value_from_text(param, p, f"{prefix}: {label}") for p in pieces))
+                _unscale_value(value_from_text(param, p, f"{prefix}: {label}"), scale)
+                for p in pieces))
         if not (start or stop):
             if self.mode.currentText() == LIST_MODE:
                 return Axis(param)
             raise PlanError(axis_error(key, param, "needs From and To"))
         if not (start and stop):
             raise PlanError(axis_error(key, param, "needs From and To"))
-        axis = Axis(param, start=value_from_text(param, start, f"{prefix}: {label} From"),
-                    stop=value_from_text(param, stop, f"{prefix}: {label} To"))
+        axis = Axis(
+            param,
+            start=_unscale_value(
+                value_from_text(param, start, f"{prefix}: {label} From"), scale),
+            stop=_unscale_value(
+                value_from_text(param, stop, f"{prefix}: {label} To"), scale),
+        )
         if self.by_step.isChecked():
             text = self.step.text().strip()
             if not text:
                 raise PlanError(f"{prefix}: {label} needs a step size")
-            step = value_from_text(param, text, f"{prefix}: {label} Step")
+            step = _unscale_value(
+                value_from_text(param, text, f"{prefix}: {label} Step"), scale)
             if not step > 0:
                 raise PlanError(f"{prefix}: {label} step must be above 0")
             return replace(axis, step=step)
@@ -788,7 +889,7 @@ class SweepTab(QWidget):
         self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
         self._fixed_text: dict[str, str] = {"sigma": _text(tech.cfg.variation_sigma)}
         for r, name in enumerate(PARAMS):
-            label_text = setting_label(name)
+            label_text = _fixed_row_label(name)
             label = QTableWidgetItem(label_text)
             label.setData(Qt.ItemDataRole.UserRole, name)
             label.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -989,7 +1090,7 @@ class SweepTab(QWidget):
             length = self.main.route().length_um
         except (RouteError, AttributeError, IndexError, ValueError):
             try:
-                length = read_length(self.main.length_edit.text())
+                length = read_input_length(self.main.length_edit.text())
             except (AttributeError, ValueError):
                 length = None
         if length is not None:
@@ -1018,11 +1119,12 @@ class SweepTab(QWidget):
         if edit.start.text().strip() or edit.stop.text().strip():
             return
         start, stop = self._solve_ranges[param]
+        scale = getattr(edit, "_display_scale", _param_display_scale(param))
         edit.start.blockSignals(True)
         edit.stop.blockSignals(True)
         try:
-            edit.start.setText(_text(start))
-            edit.stop.setText(_text(stop))
+            edit.start.setText(_text(_scale_value(start, scale)))
+            edit.stop.setText(_text(_scale_value(stop, scale)))
         finally:
             edit.start.blockSignals(False)
             edit.stop.blockSignals(False)
@@ -1246,7 +1348,13 @@ class SweepTab(QWidget):
         self.fixed_table.blockSignals(True)
         try:
             for name in PARAMS:
-                item = self.fixed_table.item(self._fixed_row[name], 1)
+                row_idx = self._fixed_row[name]
+                label_item = self.fixed_table.item(row_idx, 0)
+                if label_item is not None:
+                    label_text = _fixed_row_label(name)
+                    label_item.setText(label_text)
+                    label_item.setToolTip(label_text)
+                item = self.fixed_table.item(row_idx, 1)
                 disabled_reason = (self._density_disabled_reason(name, swept)
                                    or self._scale_disabled_reason(name, swept))
                 if name in axes:
@@ -1258,14 +1366,14 @@ class SweepTab(QWidget):
                     item.setToolTip(
                         f"{text}\nswept by the plan" if text else "swept by the plan")
                 elif disabled_reason is not None:
-                    text = self._fixed_text.get(name, "")
+                    text = _format_fixed_cell(name, self._fixed_text.get(name, ""))
                     item.setText(text)
                     item.setFlags(Qt.ItemFlag.NoItemFlags)
                     item.setForeground(muted)
                     item.setToolTip(
                         f"{text}\n{disabled_reason}" if text else disabled_reason)
                 else:
-                    text = self._fixed_text.get(name, "")
+                    text = _format_fixed_cell(name, self._fixed_text.get(name, ""))
                     item.setText(text)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled
                                   | Qt.ItemFlag.ItemIsEditable)
@@ -1331,7 +1439,7 @@ class SweepTab(QWidget):
         name = self.fixed_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
         if name not in self._swept():
             text = item.text()
-            self._fixed_text[name] = text
+            self._fixed_text[name] = _unscale_fixed_cell(name, text)
             self.fixed_table.blockSignals(True)
             try:
                 item.setToolTip(text)
@@ -1365,18 +1473,23 @@ class SweepTab(QWidget):
             param = edit._param
             if param not in self._solve_ranges:
                 continue
+            scale = getattr(edit, "_display_scale", _param_display_scale(param))
             current = (edit.start.text().strip(), edit.stop.text().strip())
             old = old_ranges.get(param)
             empty_or_auto = (
                 not any(current)
                 or (old is not None
-                    and current == (_text(old[0]), _text(old[1]))))
+                    and current == (
+                        _text(_scale_value(old[0], scale)),
+                        _text(_scale_value(old[1], scale)))))
             if empty_or_auto:
                 edit.start.blockSignals(True)
                 edit.stop.blockSignals(True)
                 try:
-                    edit.start.setText(_text(self._solve_ranges[param][0]))
-                    edit.stop.setText(_text(self._solve_ranges[param][1]))
+                    edit.start.setText(
+                        _text(_scale_value(self._solve_ranges[param][0], scale)))
+                    edit.stop.setText(
+                        _text(_scale_value(self._solve_ranges[param][1], scale)))
                 finally:
                     edit.start.blockSignals(False)
                     edit.stop.blockSignals(False)
@@ -1387,6 +1500,20 @@ class SweepTab(QWidget):
         # still reading the old draft, and leave the shown run and its export
         # bound to the snapshot they were recorded with.
         self._mark_changed()
+
+    def refresh_units(self, _old_units: gui_format.DisplayUnits | None = None) -> None:
+        """Refresh Sweep axis labels, editors, fixed table, and plots for active units."""
+        for combo in (self.x_combo, *(row.param for row in self.group_rows)):
+            for i in range(combo.count()):
+                data = combo.itemData(i)
+                if data in PARAMS:
+                    combo.setItemText(i, param_label(data))
+        self._x.refresh_units()
+        for row in self.group_rows:
+            row._axis.refresh_units()
+        self.side_routes.refresh_units()
+        self._refresh_params_table()
+        self._redraw()
 
     # -- metrics ------------------------------------------------------------------
 

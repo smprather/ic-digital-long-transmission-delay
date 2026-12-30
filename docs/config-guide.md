@@ -469,16 +469,18 @@ lines, and every scheduler call is logged at DEBUG with its command and id
 count. `doctor` reports whether this LSF supports `-ptl` and prints the
 scheduler calls made during its sample.
 
-### `[gui]` (desktop theme and Optimize results-table columns)
+### `[gui]` (desktop theme, display units, and Optimize results-table columns)
 
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
 | `gui.theme` | No | `str` | `"longhaul"` | Desktop color theme: `"longhaul"` (default) or `"racing"` (dark navy and yellow with a red tab stripe). Unknown names are ignored with one warning naming the valid themes and the default is used. `gui --theme NAME` overrides it for one session; **View → Theme** saves it. View-only: never enters the probe key, run settings or technology revision. | No |
+| `gui.time_unit` | No | `str` | `"auto"` | Display and input time unit for the GUI and HTML Solve Report: `"auto"` (default: `ps` below `1 ns`, `ns` at or above; inputs in `ns`), `"ps"`, or `"ns"`. Applies to delays, slews, windows, `Delay / length` (`ps/mm` vs `ns/mm`), waveforms, schematic stage delays, `Max transition`, and `Period`. Unknown values warn and fall back to `"auto"`. **View → Units → Time** saves it and refreshes live. View-only; TOML/JSON/CSV files remain canonical. | No |
+| `gui.length_unit` | No | `str` | `"um"` | Display and input route-length unit for the GUI and HTML Solve Report: `"um"` (default), `"mm"`, or `"auto"` (`mm` at or above `1000 µm`, inputs in `µm`). Applies to route length, stage length, and stagger offset; wire width/spacing/pitch and cell area stay in `µm` / `µm²`. Unknown values warn and fall back to `"um"`. **View → Units → Length** saves it and refreshes live. View-only; TOML/JSON/CSV files remain canonical. | No |
 | `gui.optimize_column_order` | No | `list[str]` | `[]` (default order) | Stable Optimize table column ids, first to last. Unknown ids are ignored with one warning; `check --update` removes them. Ids missing from the list go right after their nearest preceding default-order column. | No |
 | `gui.optimize_hidden_columns` | No | `list[str]` | `[]` (all shown) | Stable Optimize table column ids hidden from the table. Unknown ids are ignored with one warning; `check --update` removes them. At least one non-Rank column stays shown. | No |
 
-`[gui]` is optional; absent keys mean the default `longhaul` theme, default
-column order and all columns shown.
+`[gui]` is optional; absent keys mean the default `longhaul` theme, `auto` time
+units, `um` route-length units, default column order and all columns shown.
 These are view-only settings: they never enter `run_settings`, the technology
 revision or the probe key, so changing them never causes a cache miss.
 

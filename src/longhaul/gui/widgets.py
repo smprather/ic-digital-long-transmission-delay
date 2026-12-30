@@ -1,5 +1,6 @@
 """Quantized slider widgets with a tick and a value label for every quantum."""
 
+from decimal import Decimal
 import itertools
 import math
 from collections.abc import Callable, Sequence
@@ -13,6 +14,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul.grid import decimals, index_of, value_at
 from longhaul.config import Range
+from longhaul.gui import format as gui_format
 from longhaul.gui.theme import current_theme
 
 LABEL_GAP_PX = 6
@@ -87,7 +89,7 @@ def set_running_indicator(label: QLabel, running: bool) -> None:
         label.setStyleSheet(style)
 
 
-def labelled_row(label: str, widget: QWidget, unit: str = "",
+def labelled_row(label: str, widget: QWidget, unit: str | QLabel = "",
                  *, label_width: int = NAME_WIDTH) -> QHBoxLayout:
     """A named field row: fixed-width label, left-packed control, optional unit."""
     row = QHBoxLayout()
@@ -99,7 +101,10 @@ def labelled_row(label: str, widget: QWidget, unit: str = "",
     name.setBuddy(widget)
     row.addWidget(name)
     row.addWidget(widget)
-    if unit:
+    if isinstance(unit, QLabel):
+        unit.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(unit)
+    elif unit:
         unit_label = QLabel(unit)
         unit_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(unit_label)
@@ -354,6 +359,22 @@ def format_length(value: float) -> str:
     text = repr(float(value))
     separator = QLocale().decimalPoint()
     return text.replace(".", separator) if separator != "." else text
+
+
+def read_input_length(text: str) -> float:
+    """Read a route length in the active input length unit (`µm` or `mm`), returning `µm`."""
+    value = read_length(text)
+    if gui_format.current_units().input_length_unit == "mm":
+        return float(Decimal(repr(value)) * Decimal("1000"))
+    return value
+
+
+def format_input_length(length_um: float) -> str:
+    """Format a canonical route length (`µm`) in the active input length unit (`µm` or `mm`)."""
+    if gui_format.current_units().input_length_unit == "mm":
+        scaled = float(Decimal(repr(float(length_um))) * Decimal("1e-3"))
+        return format_length(scaled)
+    return format_length(length_um)
 
 
 class LengthValidator(QValidator):
@@ -785,10 +806,12 @@ class FloatSlider(_Row, QWidget):
                  wrap_label: bool = False) -> None:
         super().__init__()
         self._unit = "× min" if unit == "x min" else unit
+        self._display_scale = 1.0
         self._step = rng.step
         self._anchor = rng.min
         self._lo = 0  # absolute grid indices: value = anchor + index * step
         self._d = decimals(rng.min, rng.step)
+        self._display_d = self._d
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
         self._exact: float | None = None  # a delivered value that is off the grid
@@ -903,7 +926,20 @@ class FloatSlider(_Row, QWidget):
         if self.value() != before:
             self.valueChanged.emit(self.value())
 
+    def setDisplayUnit(self, unit: str, scale: float = 1.0) -> None:
+        """Change the displayed unit and scale while keeping canonical values unchanged."""
+        self._unit = "× min" if unit == "x min" else unit
+        self._display_scale = float(scale)
+        self._display_d = decimals(
+            self._anchor * self._display_scale, self._step * self._display_scale)
+        if self._unit_label is not None:
+            self._unit_label.setText(self._unit)
+        self._refresh()
+
     # -- internals ----------------------------------------------------------------
+
+    def _display_value(self, canonical: float) -> float:
+        return canonical * self._display_scale
 
     def _refresh(self) -> None:
         n = self._hi - self._lo
@@ -912,8 +948,13 @@ class FloatSlider(_Row, QWidget):
         self._slider.setValue(self._idx - self._lo)
         self._slider.blockSignals(False)
         unit = f" {self._unit}" if self._unit else ""
-        shown = repr(self._exact) if self._exact is not None \
-            else f"{self.value():.{self._d}f}"
+        if self._exact is not None:
+            if self._display_scale == 1.0:
+                shown = repr(self._exact)
+            else:
+                shown = f"{self._display_value(self._exact):g}"
+        else:
+            shown = f"{self._display_value(self.value()):.{self._display_d}f}"
         full = f"{shown}{unit}"
         if isinstance(self._readout, QLineEdit):
             self._readout.setText(shown)
@@ -924,8 +965,10 @@ class FloatSlider(_Row, QWidget):
             self._readout.setToolTip(full)
             self._fit_readout(self._readout, full)
         if self._max_box is not None:
-            self._max_box.setText(f"{self.maximum():.{self._d}f}")
-        texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
+            self._max_box.setText(
+                f"{self._display_value(self.maximum()):.{self._display_d}f}")
+        texts = [f"{self._display_value(self._at(self._lo + k)):.{self._display_d}f}"
+                 for k in range(n + 1)]
         # Interior labels sit on absolute multiples of the label spacing (0.25,
         # 0.50, ... rather than 0.30, 0.55, ... off a 0.05 minimum). The phase is
         # the index where the value would be 0; even_labels takes it modulo the
@@ -954,7 +997,8 @@ class FloatSlider(_Row, QWidget):
         if self._unit:
             text = text.removesuffix(self._unit).strip()
         try:
-            value = locale_number(text)
+            shown_value = locale_number(text)
+            value = shown_value / self._display_scale
         except ValueError:
             value = math.nan
         if self.minimum() <= value <= self.maximum():
@@ -963,14 +1007,16 @@ class FloatSlider(_Row, QWidget):
             return
         if value != self.value():
             self._refresh()
-            self._readout.setToolTip(f"Enter a value from {self.minimum():g} to {self.maximum():g}")
+            lo = self._display_value(self.minimum())
+            hi = self._display_value(self.maximum())
+            self._readout.setToolTip(f"Enter a value from {lo:g} to {hi:g}")
 
     def _on_max_edited(self) -> None:
         box = self._max_box
         if box is None:
             return
         try:
-            new_max = locale_number(box.text())
+            new_max = locale_number(box.text()) / self._display_scale
         except ValueError:
             new_max = math.nan
         if math.isfinite(new_max):
@@ -992,7 +1038,7 @@ class FloatSlider(_Row, QWidget):
                     box.setToolTip("range must span at least one step")
                 else:
                     box.setToolTip(f"range must span at most {MAX_STEPS} steps")
-        box.setText(f"{self.maximum():.{self._d}f}")
+        box.setText(f"{self._display_value(self.maximum()):.{self._display_d}f}")
 
 
 class ChoiceSlider(_Row, QWidget):
