@@ -71,6 +71,7 @@ from longhaul.gui.session import format_log_link
 from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.sweep_hover import (
     SweepHoverCard,
+    SweepHoverDialog,
     SweepPlotHover,
     plotted_points,
 )
@@ -124,6 +125,7 @@ from longhaul.sweep_spec import (
     NUMERIC,
     PARAMS,
     Axis,
+    HoverSpec,
     SweepSpec,
     dump_sweep,
     load_sweep,
@@ -916,6 +918,9 @@ class SweepTab(QWidget):
         self.load_button = QPushButton("Load…")
         self.export_button = QPushButton("Export…")
         self.enlarge_button = QPushButton("Enlarge")
+        self.hover_data_button = QPushButton("Hover data…")
+        self.hover_data_button.setToolTip(
+            "Choose which parameters and metrics appear when hovering over Sweep plots")
         self.enlarge_combo = QComboBox()
         self.enlarge_combo.setPlaceholderText("Plot")
         # Wide enough for the metric names it lists, never clipped to "Base de".
@@ -992,6 +997,7 @@ class SweepTab(QWidget):
 
         self.plot_canvases: dict[str, FigureCanvasQTAgg] = {}
         self._plot_hovers: dict[str, SweepPlotHover] = {}
+        self._hover_spec: HoverSpec = HoverSpec()
         self._hover_card = SweepHoverCard(self)
         self._plots_dirty = False
         self._flush_scheduled = False
@@ -1048,7 +1054,8 @@ class SweepTab(QWidget):
         content.addWidget(self.plot_area, 1)
         self.bottom_bar = bottom_bar(
             self.save_now_button, self.save_button, self.load_button,
-            (self.export_button, self.enlarge_combo, self.enlarge_button),
+            (self.export_button, self.enlarge_combo, self.enlarge_button,
+             self.hover_data_button),
             self.status_label)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
@@ -1078,6 +1085,7 @@ class SweepTab(QWidget):
         self.run_button.clicked.connect(self.run)
         self.export_button.clicked.connect(self._export_dialog)
         self.enlarge_button.clicked.connect(self.enlarge_selected)
+        self.hover_data_button.clicked.connect(self.open_hover_dialog)
 
         self._loading = False
         self._refresh_plane_enabled()
@@ -1566,7 +1574,7 @@ class SweepTab(QWidget):
             name=self._name, max_points=self._max_points, x=x,
             group_by=tuple(groups), below=self.below_plane.value(),
             above=self.above_plane.value(), outputs=chosen, fixed=fixed,
-            sides=self.side_settings())
+            sides=self.side_settings(), hover=self._hover_spec)
 
     def spec(self) -> SweepSpec:
         return self._draft_spec(require_outputs=True)
@@ -1604,6 +1612,7 @@ class SweepTab(QWidget):
         self._loading = True
         try:
             self._name = spec.name
+            self._hover_spec = spec.hover
             self._set_sides(spec.sides)
             self.x_combo.setCurrentIndex(max(self.x_combo.findData(spec.x.param), 0))
             self._x.set_param(spec.x.param, self._choices_of(spec.x.param))
@@ -2310,7 +2319,53 @@ class SweepTab(QWidget):
         names = self.chosen_metrics()
         if tuple(self.plot_canvases) != tuple(names):
             self._build_plots(names)
+        self._sync_hover_configs()
         self._redraw_incremental()
+
+    def hover_spec(self) -> HoverSpec:
+        """The active Sweep plot hover configuration."""
+        return self._hover_spec
+
+    def set_hover_spec(self, spec: HoverSpec) -> None:
+        """Apply a new hover configuration immediately to every grid and enlarged plot."""
+        self._hover_spec = spec
+        self._sync_hover_configs()
+
+    def _sync_hover_configs(self) -> None:
+        chosen = self.chosen_metrics()
+        for hover in self._plot_hovers.values():
+            hover.set_hover_config(self._hover_spec, chosen)
+        for hover in self._dialog_hovers.values():
+            hover.set_hover_config(self._hover_spec, chosen)
+
+    def _current_auto_hover_params(self) -> tuple[str, ...]:
+        if self._shown is not None:
+            plan = self._shown.plan
+            return tuple(dict.fromkeys((
+                plan.x_param,
+                *(ax.param for ax in plan.spec.group_by),
+            )))
+        params = [self._x_param()]
+        for row in self.group_rows:
+            if row.isVisible():
+                p = row.param.currentData()
+                if p:
+                    params.append(p)
+        return tuple(dict.fromkeys(params))
+
+    def build_hover_dialog(self) -> SweepHoverDialog:
+        """Create the Hover data dialog seeded with the current sweep's auto fields."""
+        return SweepHoverDialog(
+            self._hover_spec,
+            auto_params=self._current_auto_hover_params(),
+            auto_metrics=self.chosen_metrics(),
+            parent=self,
+        )
+
+    def open_hover_dialog(self) -> None:
+        dialog = self.build_hover_dialog()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.set_hover_spec(dialog.hover_spec())
 
     def _redraw_incremental(self) -> None:
         self._incremental_redraw = True
@@ -2460,8 +2515,12 @@ class SweepTab(QWidget):
                 fig.legend(handles, labels, loc="outside right upper", frameon=False,
                            labelcolor=style.ink)
         if hover is not None:
-            hover.set_data(ax, run.plan, name,
-                           plotted_points(run.plan, run.points, name, style=style))
+            hover.set_data(
+                ax, run.plan, name,
+                plotted_points(run.plan, run.points, name, style=style),
+                hover_spec=self._hover_spec,
+                plotted_metrics=self.chosen_metrics(),
+            )
         canvas = fig.canvas
         if (canvas is not None and canvas.isVisible()
                 and canvas.width() > 0 and canvas.height() > 0):

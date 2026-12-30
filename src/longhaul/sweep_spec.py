@@ -57,6 +57,20 @@ class Provenance:
 
 
 @dataclass(frozen=True)
+class HoverSpec:
+    """Saved Sweep plot hover configuration (`[hover]`).
+
+    When `auto` is True (the default), the hover readout shows every swept
+    parameter and all currently plotted metrics. When `auto` is False, it shows
+    the explicit `params` and `metrics` lists.
+    """
+
+    auto: bool = True
+    params: tuple[str, ...] = ()
+    metrics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SweepSpec:
     name: str
     max_points: int
@@ -68,6 +82,7 @@ class SweepSpec:
     fixed: dict[str, Any]
     provenance: Provenance | None = None
     sides: SideRoutes = field(default_factory=SideRoutes)
+    hover: HoverSpec = field(default_factory=HoverSpec)
 
 
 def _kind(param: str) -> str:
@@ -212,8 +227,33 @@ def _parse_provenance(raw: Any) -> Provenance:
                       lists["skipped"])
 
 
+def _parse_hover(raw: Any) -> HoverSpec:
+    if raw is None:
+        return HoverSpec()
+    raw = _table(raw, "hover", ("auto", "params", "metrics"))
+    auto = raw.get("auto", True)
+    if not isinstance(auto, bool):
+        raise PlanError("hover.auto: must be true or false")
+    raw_params = raw.get("params", [])
+    if not isinstance(raw_params, list) or not all(isinstance(p, str) for p in raw_params):
+        raise PlanError("hover.params: must be a list of parameter names")
+    params = tuple(dict.fromkeys(raw_params))
+    bad_params = [p for p in params if p not in PARAMS]
+    if bad_params:
+        raise PlanError(f"hover.params: unknown parameter(s): {', '.join(bad_params)}")
+    raw_metrics = raw.get("metrics", [])
+    if not isinstance(raw_metrics, list) or not all(isinstance(m, str) for m in raw_metrics):
+        raise PlanError("hover.metrics: must be a list of output names")
+    valid_metrics = set(outputs_mod.names())
+    metrics = tuple(dict.fromkeys(outputs_mod.canonical_name(m) for m in raw_metrics))
+    bad_metrics = [m for m in metrics if m not in valid_metrics]
+    if bad_metrics:
+        raise PlanError(f"hover.metrics: unknown output(s): {', '.join(bad_metrics)}")
+    return HoverSpec(auto=auto, params=params, metrics=metrics)
+
+
 def parse_sweep(doc: dict, path: Path | None = None) -> SweepSpec:
-    doc = _table(doc, "<file>", ("sweep", "provenance", "sides"))
+    doc = _table(doc, "<file>", ("sweep", "provenance", "sides", "hover"))
     if "sweep" not in doc:
         raise PlanError("sweep: the file needs a [sweep] table")
     warn_obsolete_study_keys("sweep", doc, path)
@@ -304,8 +344,9 @@ def parse_sweep(doc: dict, path: Path | None = None) -> SweepSpec:
                 "both mode = \"shield\" (shielded = true)")
         fixed["shielded"] = True
     prov = _parse_provenance(doc["provenance"]) if "provenance" in doc else None
+    hover = _parse_hover(doc.get("hover"))
     return SweepSpec(name, max_points, x, tuple(groups), below, above,
-                     tuple(outs), fixed, prov, sides=parsed.sides)
+                     tuple(outs), fixed, prov, sides=parsed.sides, hover=hover)
 
 
 def load_sweep(path: Path) -> SweepSpec:
@@ -368,6 +409,11 @@ def dump_sweep(spec: SweepSpec) -> str:
               "[sweep.fixed]"]
     lines += [f"{k} = {_scalar(v)}" for k, v in spec.fixed.items()]
     lines += ["", *dump_sides_table(spec.sides).splitlines()]
+    if not spec.hover.auto:
+        lines += ["", "[hover]",
+                  "auto = false",
+                  f"params = {_array(spec.hover.params)}",
+                  f"metrics = {_array(spec.hover.metrics)}"]
     p = spec.provenance
     if p is not None:
         lines += ["", "[provenance]",

@@ -20,7 +20,7 @@ from longhaul.gui.sweep_hover import (
 )
 from longhaul.model import track_geometry
 from longhaul.sweep import Point, PointResult, SweepPlan, plan_sweep
-from longhaul.sweep_spec import Axis, SweepSpec
+from longhaul.sweep_spec import Axis, HoverSpec, SweepSpec, dump_sweep, parse_sweep
 
 
 def _make_plan(pdk, *, group_by: tuple[Axis, ...] = ()) -> SweepPlan:
@@ -126,21 +126,46 @@ def test_hover_html_single_met_cannot_meet_failed_and_stacked(pdk):
     ]
     items = plotted_points(plan, pts, "delay_late_s")
 
-    # Single met point: shows curve header, X, Y, stages with polarity fix, and no duplicate Y.
+    # Single met point in Auto mode: shows curve header, all swept params, and all plotted metrics.
     old_units = gui_format.current_units()
     try:
         gui_format.set_units(time="ps", length="um")
-        single = sweep_hover_html(plan, "delay_late_s", [items[0]])
+        single = sweep_hover_html(
+            plan, "delay_late_s", [items[0]],
+            hover_spec=HoverSpec(auto=True),
+            plotted_metrics=("delay_late_s", "n_stages", "tracks_per_bit"),
+        )
         assert "drive=4" in single
         assert "1000 µm" in single
+        assert "Drive" in single
         assert "500 ps" in single
         assert "3 (even)" in single
         assert single.count("Late variation delay") == 1
         assert "Tracks / bit" in single
+        # Non-plotted metrics are omitted in Auto mode.
+        assert "Energy / cycle" not in single
+
+        # Custom mode shows only the selected parameters and metrics.
+        custom = sweep_hover_html(
+            plan, "delay_late_s", [items[0]],
+            hover_spec=HoverSpec(
+                auto=False,
+                params=("length_um", "layer"),
+                metrics=("delay_late_s", "worst_tran_s"),
+            ),
+            plotted_metrics=("delay_late_s", "n_stages"),
+        )
+        assert "Routing layer" in custom and "Metal4" in custom
+        assert "Worst transition" in custom
+        assert "Stages" not in custom
 
         # Switching global units immediately changes the hover readout.
         gui_format.set_units(time="ns", length="mm")
-        in_ns = sweep_hover_html(plan, "delay_late_s", [items[0]])
+        in_ns = sweep_hover_html(
+            plan, "delay_late_s", [items[0]],
+            hover_spec=HoverSpec(auto=True),
+            plotted_metrics=("delay_late_s", "n_stages"),
+        )
         assert "1 mm" in in_ns
         assert "0.500 ns" in in_ns
     finally:
@@ -346,5 +371,85 @@ def test_metrics_to_plot_and_checklists_toggle_on_row_click(qtbot, pdk, tmp_path
     popup = DiscretePopup("Layer", [("Metal3", 2), ("Metal4", 3)], frozenset(), w)
     qtbot.addWidget(popup)
     assert isinstance(popup.list, CheckListWidget)
+
+
+def test_hover_spec_round_trips_in_sweep_toml_and_omits_when_auto(pdk):
+    import tomllib
+
+    base = _make_plan(pdk).spec
+    # Default Auto omits [hover] from the dumped TOML.
+    auto_text = dump_sweep(base)
+    assert "[hover]" not in auto_text
+    assert parse_sweep(tomllib.loads(auto_text)).hover == HoverSpec(auto=True)
+
+    # Custom selection writes [hover] and round-trips losslessly.
+    custom = replace(
+        base,
+        hover=HoverSpec(
+            auto=False,
+            params=("length_um", "drive"),
+            metrics=("delay_late_s", "n_stages", "tracks_per_bit"),
+        ),
+    )
+    custom_text = dump_sweep(custom)
+    assert "[hover]" in custom_text and "auto = false" in custom_text
+    loaded = parse_sweep(tomllib.loads(custom_text))
+    assert loaded.hover == custom.hover
+
+
+def test_sweep_hover_dialog_auto_custom_match_and_save_round_trip(qtbot, pdk, tmp_path):
+    from PyQt6.QtCore import Qt
+
+    w = MainWindow(fake_tech(pdk, tmp_path),
+                   solve_fn=lambda _t, r, lim, **_kw: canned_result(r, lim),
+                   debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.sweep_tab
+    w.main_tabs.setCurrentWidget(tab)
+    assert tab.hover_data_button.text() == "Hover data…"
+    assert tab.hover_spec() == HoverSpec(auto=True)
+
+    # Build dialog in Auto mode: lists show live Auto selection and are disabled.
+    dialog = tab.build_hover_dialog()
+    qtbot.addWidget(dialog)
+    assert dialog.auto_check.isChecked()
+    assert not dialog.params_list.isEnabled()
+    assert not dialog.metrics_list.isEnabled()
+    assert not dialog.match_button.isEnabled()
+
+    # Unchecking Auto unlocks lists pre-populated from the current sweep.
+    dialog.auto_check.setChecked(False)
+    assert dialog.params_list.isEnabled()
+    assert dialog.metrics_list.isEnabled()
+    assert dialog.match_button.isEnabled()
+    initial_custom = dialog.hover_spec()
+    assert not initial_custom.auto
+    assert tab._x_param() in initial_custom.params
+    assert initial_custom.metrics == tab.chosen_metrics()
+
+    # Toggle an extra metric and verify hover_spec() reflects it.
+    for i in range(dialog.metrics_list.count()):
+        item = dialog.metrics_list.item(i)
+        if item.data(Qt.ItemDataRole.UserRole) == "tracks_per_bit":
+            item.setCheckState(Qt.CheckState.Checked)
+            break
+    edited = dialog.hover_spec()
+    assert "tracks_per_bit" in edited.metrics
+
+    # "Match current sweep" resets custom ticks back to the sweep's auto selection.
+    dialog.match_button.click()
+    assert dialog.hover_spec().metrics == tab.chosen_metrics()
+
+    # Re-apply custom selection to tab and verify TOML save/load round-trip.
+    tab.set_hover_spec(edited)
+    path = tmp_path / "custom-hover.toml"
+    tab.save_to(path)
+    assert "[hover]" in path.read_text()
+
+    tab.set_hover_spec(HoverSpec(auto=True))
+    assert tab.hover_spec().auto
+    tab.load_from(path)
+    assert tab.hover_spec() == edited
+
 
 

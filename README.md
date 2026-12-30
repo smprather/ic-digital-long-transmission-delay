@@ -1947,7 +1947,11 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   (active simulator slots over the run's simulation slots), then `done`,
   `stopped after k of M points` or `error`; counts of one use the singular.
 - One plot per ticked output fills in live (redrawn at most every 200 ms). A
-  legend sits above the plots when there is more than one series. Click a plot,
+  legend sits above the plots when there is more than one series. Hovering a
+  marker shows a floating readout card (default **Auto**: all swept parameters
+  and all currently ticked **Metrics to Plot**); **Hover data…** beside
+  **Enlarge** lets you customize which parameters and metrics appear, and
+  custom selections are saved in the sweep `.toml` (`[hover]`). Click a plot,
   or pick it beside **Enlarge**, to open it enlarged in its own window; the
   Enlarge picker is disabled with the placeholder **Plot** until plots exist.
 - The run is recorded under the run directory's `sweeps` folder, like the CLI.

@@ -1,4 +1,4 @@
-"""Hover readout for Sweep matplotlib plots (grid tiles and enlarged dialogs).
+"""Hover readout and configuration dialog for Sweep matplotlib plots.
 
 Reads pixel positions directly from the axes' active transforms on pointer
 movement and shows a floating click-through Qt card beside the hovered marker,
@@ -16,12 +16,23 @@ from dataclasses import dataclass
 
 from matplotlib.transforms import blended_transform_factory
 from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
-from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from longhaul import outputs
 from longhaul.gui import format as gui_format
 from longhaul.gui.labels import setting_label
 from longhaul.gui.theme import current_theme
+from longhaul.gui.widgets import CheckListWidget, SectionHeading
 from longhaul.sweep import PointResult, SweepPlan, curve_label, point_error
 from longhaul.sweep_plot import (
     PlotStyle,
@@ -33,6 +44,7 @@ from longhaul.sweep_plot import (
     static_style,
     x_position,
 )
+from longhaul.sweep_spec import PARAMS, HoverSpec
 
 HOVER_ENTER_PX = 14.0  # logical px from a marker centre to activate hover
 HOVER_EXIT_PX = 22.0   # logical px to leave before dismissing the current card
@@ -88,8 +100,21 @@ def plotted_points(
     return tuple(items)
 
 
+def auto_hover_fields(
+    plan: SweepPlan,
+    plotted_metrics: Sequence[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The Auto hover field lists: every swept parameter and all plotted metrics."""
+    params = tuple(dict.fromkeys((
+        plan.x_param,
+        *(ax.param for ax in plan.spec.group_by),
+    )))
+    metrics = tuple(dict.fromkeys(plotted_metrics)) or tuple(plan.spec.outputs)
+    return params, metrics
+
+
 def format_x_value(param: str, value) -> str:
-    """Human-readable sweep X value, honouring global GUI display units."""
+    """Human-readable sweep parameter value, honouring global GUI display units."""
     if isinstance(value, bool):
         return "yes" if value else "no"
     if param == "length_um":
@@ -112,9 +137,28 @@ def format_x_value(param: str, value) -> str:
     return str(value)
 
 
+def _param_value(param: str, pr: PointResult):
+    """Extract the typed value of sweep parameter `param` for `pr`."""
+    if param == "max_tran_ns":
+        return pr.point.max_tran_ns
+    if param == "sigma":
+        if pr.point.sigma is not None:
+            return pr.point.sigma
+        if pr.result is not None and pr.result.sigma_multiplier is not None:
+            return pr.result.sigma_multiplier
+        return None
+    val = getattr(pr.route, param, None)
+    if val == "":
+        return "default" if param in ("predriver", "decap_cell") else None
+    return val
+
+
 def _format_metric(output: outputs.Output, pr: PointResult) -> str:
     if pr.status == "met" and pr.result is not None:
-        return gui_format.format_output(output, output.derive(pr.result), pr.result)
+        text = gui_format.format_output(output, output.derive(pr.result), pr.result)
+        if output.name == "n_stages" and pr.result.polarity_fix:
+            text += f" ({pr.result.polarity_fix})"
+        return text
     if pr.status == "cannot_meet":
         return "cannot meet limit"
     return "failed"
@@ -127,41 +171,27 @@ def _truncate(text: str, limit: int = _MAX_ERROR_CHARS) -> str:
     return cleaned[: limit - 1].rstrip() + "…"
 
 
-def _secondary_rows(metric_name: str, pr: PointResult) -> list[tuple[str, str]]:
-    """Compact context metrics for a single met point, omitting the plotted metric."""
-    res = pr.result
-    if pr.status != "met" or res is None:
-        return []
-    rows: list[tuple[str, str]] = []
-    fix = res.polarity_fix
-    if metric_name != "n_stages":
-        if res.n_stages is not None:
-            stage_text = f"{res.n_stages}" + (f" ({fix})" if fix else "")
-            rows.append(("Stages", stage_text))
-    elif fix:
-        rows.append(("Polarity fix", fix))
-
-    delay_name = "delay_late_s" if outputs.by_name("delay_late_s").derive(res) is not None else "delay_base_s"
-    for name in (delay_name, "energy_cycle_j", "worst_tran_s", "ir_drop_pct", "tracks_per_bit"):
-        if name == metric_name:
-            continue
-        out = outputs.by_name(name)
-        val = out.derive(res)
-        if val is None:
-            continue
-        rows.append((gui_format.output_label(out, res),
-                     gui_format.format_output(out, val, res)))
-    return rows
-
-
 def sweep_hover_html(
     plan: SweepPlan,
     metric_name: str,
     hits: Sequence[PlottedPoint],
+    *,
+    hover_spec: HoverSpec | None = None,
+    plotted_metrics: Sequence[str] = (),
 ) -> str:
     """Rich HTML for one hovered marker, or several stacked at the same pixel."""
     if not hits:
         return ""
+    spec = hover_spec if hover_spec is not None else HoverSpec()
+    if spec.auto:
+        selected_params, selected_metrics = auto_hover_fields(plan, plotted_metrics)
+    else:
+        selected_params = spec.params
+        selected_metrics = spec.metrics
+        if not selected_params and not selected_metrics:
+            selected_params = (plan.x_param,)
+            selected_metrics = (metric_name,)
+
     theme = current_theme()
     muted = theme.plot.muted
     ink = theme.plot.ink
@@ -189,17 +219,41 @@ def sweep_hover_html(
                 f"<div style='font-weight:600; margin-bottom:4px; white-space:nowrap;'>"
                 f"{swatch} {html.escape(hit.curve_name)}</div>"
             )
-        x_text = html.escape(format_x_value(plan.x_param, pr.point.x))
-        y_text = html.escape(_format_metric(output, pr))
-        primary = [row(x_label, x_text, bold=True), row(y_label, y_text, bold=True)]
-        parts.append(
-            "<table cellspacing='0' cellpadding='1' style='border-collapse:collapse;'>"
-            + "".join(primary)
-            + "</table>"
-        )
+
+        primary: list[str] = []
+        for param in selected_params:
+            val = _param_value(param, pr)
+            if val is None:
+                continue
+            primary.append(row(
+                html.escape(setting_label(param)),
+                html.escape(format_x_value(param, val)),
+                bold=(param == plan.x_param),
+            ))
+
+        show_plotted_in_primary = (metric_name in selected_metrics or pr.status != "met")
+        if show_plotted_in_primary:
+            primary.append(row(y_label, html.escape(_format_metric(output, pr)), bold=True))
+
+        if primary:
+            parts.append(
+                "<table cellspacing='0' cellpadding='1' style='border-collapse:collapse;'>"
+                + "".join(primary)
+                + "</table>"
+            )
+
         extra: list[tuple[str, str]] = []
-        if pr.status == "met":
-            extra = _secondary_rows(metric_name, pr)
+        if pr.status == "met" and pr.result is not None:
+            res = pr.result
+            for name in selected_metrics:
+                if name == metric_name and show_plotted_in_primary:
+                    continue
+                out = outputs.by_name(name)
+                val = out.derive(res)
+                if val is None:
+                    continue
+                extra.append((gui_format.output_label(out, res),
+                              _format_metric(out, pr)))
         elif pr.status == "cannot_meet" and pr.result is not None:
             best_t = pr.result.best_worst_tran_s
             best_n = pr.result.best_n
@@ -212,9 +266,13 @@ def sweep_hover_html(
             err = point_error(pr)
             if err:
                 extra.append(("Error", _truncate(err)))
+
         if extra:
+            if primary:
+                parts.append(
+                    f"<div style='border-top:1px solid {border}; margin:4px 0 3px 0;'></div>"
+                )
             parts.append(
-                f"<div style='border-top:1px solid {border}; margin:4px 0 3px 0;'></div>"
                 "<table cellspacing='0' cellpadding='1' style='border-collapse:collapse;'>"
                 + "".join(row(html.escape(k), html.escape(v)) for k, v in extra)
                 + "</table>"
@@ -229,12 +287,14 @@ def sweep_hover_html(
         f"<span style='color:{muted}; font-weight:normal;'> · {y_label}</span></div>"
     )
     table_rows: list[str] = []
+    show_stages = ("n_stages" in selected_metrics and metric_name != "n_stages")
     for hit in sorted(hits, key=lambda h: h.curve_index):
         pr = hit.point
         swatch = f"<span style='color:{hit.color};'>&#9679;</span>"
         name = html.escape(hit.curve_name)
         val = html.escape(_format_metric(output, pr))
-        if pr.status == "met" and metric_name != "n_stages" and pr.result is not None and pr.result.n_stages is not None:
+        if (show_stages and pr.status == "met"
+                and pr.result is not None and pr.result.n_stages is not None):
             val += f" <span style='color:{muted};'>(N={pr.result.n_stages})</span>"
         table_rows.append(row(f"{swatch} {name}", val))
     return (
@@ -243,6 +303,153 @@ def sweep_hover_html(
         + "".join(table_rows)
         + "</table>"
     )
+
+
+class SweepHoverDialog(QDialog):
+    """Configure which parameters and metrics appear in Sweep plot hover cards."""
+
+    def __init__(
+        self,
+        spec: HoverSpec,
+        *,
+        auto_params: Sequence[str],
+        auto_metrics: Sequence[str],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Sweep Hover Data")
+        self._auto_params = tuple(dict.fromkeys(auto_params))
+        self._auto_metrics = tuple(dict.fromkeys(auto_metrics))
+        self._custom_params = tuple(spec.params) if not spec.auto else self._auto_params
+        self._custom_metrics = tuple(spec.metrics) if not spec.auto else self._auto_metrics
+        self._syncing = False
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.auto_check = QCheckBox("Auto (swept parameters and plotted metrics)")
+        self.auto_check.setChecked(spec.auto)
+        self.match_button = QPushButton("Match current sweep")
+        self.match_button.setToolTip(
+            "Check the current swept parameters and selected Metrics to Plot")
+        top.addWidget(self.auto_check)
+        top.addStretch(1)
+        top.addWidget(self.match_button)
+        layout.addLayout(top)
+
+        columns = QHBoxLayout()
+        columns.setSpacing(12)
+
+        param_col = QVBoxLayout()
+        param_col.setSpacing(4)
+        param_col.addWidget(SectionHeading("Parameters"))
+        self.params_list = CheckListWidget(self)
+        swept_set = set(self._auto_params)
+        for param in PARAMS:
+            label = setting_label(param)
+            if param in swept_set:
+                label += " (swept)"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, param)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            self.params_list.addItem(item)
+        param_col.addWidget(self.params_list, 1)
+
+        metric_col = QVBoxLayout()
+        metric_col.setSpacing(4)
+        metric_col.addWidget(SectionHeading("Metrics"))
+        self.metrics_list = CheckListWidget(self)
+        plotted_set = set(self._auto_metrics)
+        for out in outputs.REGISTRY:
+            if not out.listed:
+                continue
+            label = gui_format.output_label(out)
+            if out.name in plotted_set:
+                label += " (plotted)"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, out.name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            self.metrics_list.addItem(item)
+        metric_col.addWidget(self.metrics_list, 1)
+
+        columns.addLayout(param_col, 1)
+        columns.addLayout(metric_col, 1)
+        layout.addLayout(columns, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cancel_button = QPushButton("Cancel")
+        self.ok_button = QPushButton("OK")
+        self.ok_button.setProperty("primary", True)
+        self.ok_button.setDefault(True)
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.ok_button)
+        layout.addLayout(buttons)
+
+        self.auto_check.toggled.connect(self._on_auto_toggled)
+        self.match_button.clicked.connect(self._match_current_sweep)
+        self.params_list.itemChanged.connect(self._capture_custom)
+        self.metrics_list.itemChanged.connect(self._capture_custom)
+        self.cancel_button.clicked.connect(self.reject)
+        self.ok_button.clicked.connect(self.accept)
+
+        self._apply_mode(spec.auto)
+        self.resize(560, 440)
+
+    def _set_checked(self, widget: CheckListWidget, wanted: Sequence[str]) -> None:
+        wanted_set = set(wanted)
+        self._syncing = True
+        try:
+            for i in range(widget.count()):
+                item = widget.item(i)
+                key = item.data(Qt.ItemDataRole.UserRole)
+                item.setCheckState(
+                    Qt.CheckState.Checked if key in wanted_set else Qt.CheckState.Unchecked
+                )
+        finally:
+            self._syncing = False
+
+    def _checked(self, widget: CheckListWidget) -> tuple[str, ...]:
+        return tuple(
+            widget.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(widget.count())
+            if widget.item(i).checkState() == Qt.CheckState.Checked
+        )
+
+    def _capture_custom(self, *_args) -> None:
+        if self._syncing or self.auto_check.isChecked():
+            return
+        self._custom_params = self._checked(self.params_list)
+        self._custom_metrics = self._checked(self.metrics_list)
+
+    def _apply_mode(self, auto: bool) -> None:
+        self.params_list.setEnabled(not auto)
+        self.metrics_list.setEnabled(not auto)
+        self.match_button.setEnabled(not auto)
+        if auto:
+            self._set_checked(self.params_list, self._auto_params)
+            self._set_checked(self.metrics_list, self._auto_metrics)
+        else:
+            self._set_checked(self.params_list, self._custom_params)
+            self._set_checked(self.metrics_list, self._custom_metrics)
+
+    def _on_auto_toggled(self, checked: bool) -> None:
+        self._apply_mode(checked)
+
+    def _match_current_sweep(self) -> None:
+        self._custom_params = self._auto_params
+        self._custom_metrics = self._auto_metrics
+        self._apply_mode(False)
+
+    def hover_spec(self) -> HoverSpec:
+        if self.auto_check.isChecked():
+            return HoverSpec(auto=True)
+        return HoverSpec(
+            auto=False,
+            params=self._checked(self.params_list),
+            metrics=self._checked(self.metrics_list),
+        )
 
 
 class SweepHoverCard(QLabel):
@@ -316,6 +523,8 @@ class SweepPlotHover(QObject):
         self._plan: SweepPlan | None = None
         self._metric_name: str = ""
         self._points: tuple[PlottedPoint, ...] = ()
+        self._hover_spec: HoverSpec = HoverSpec()
+        self._plotted_metrics: tuple[str, ...] = ()
         self._hovered: tuple[int, ...] = ()
         self._cids = (
             canvas.mpl_connect("motion_notify_event", self._on_motion),
@@ -325,18 +534,36 @@ class SweepPlotHover(QObject):
         canvas.setMouseTracking(True)
         canvas.installEventFilter(self)
 
+    def set_hover_config(
+        self,
+        hover_spec: HoverSpec,
+        plotted_metrics: Sequence[str],
+    ) -> None:
+        """Update hover field preferences without repainting the figure."""
+        self._hover_spec = hover_spec
+        self._plotted_metrics = tuple(plotted_metrics)
+        if self._hovered:
+            self.hide_card()
+
     def set_data(
         self,
         ax,
         plan: SweepPlan,
         metric_name: str,
         points: Sequence[PlottedPoint],
+        *,
+        hover_spec: HoverSpec | None = None,
+        plotted_metrics: Sequence[str] | None = None,
     ) -> None:
         """Bind the freshly drawn axes and its plotted markers."""
         self._ax = ax
         self._plan = plan
         self._metric_name = metric_name
         self._points = tuple(points)
+        if hover_spec is not None:
+            self._hover_spec = hover_spec
+        if plotted_metrics is not None:
+            self._plotted_metrics = tuple(plotted_metrics)
         if self._hovered:
             self.hide_card()
 
@@ -450,5 +677,11 @@ class SweepPlotHover(QObject):
             return
         self._hovered = stacked
         hits = [self._points[i] for i in stacked]
-        html_text = sweep_hover_html(self._plan, self._metric_name, hits)
+        html_text = sweep_hover_html(
+            self._plan,
+            self._metric_name,
+            hits,
+            hover_spec=self._hover_spec,
+            plotted_metrics=self._plotted_metrics,
+        )
         self.card.show_beside(html_text, self._to_global(nx, ny), owner=self)
