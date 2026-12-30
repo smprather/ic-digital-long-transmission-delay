@@ -488,9 +488,6 @@ class MainWindow(QMainWindow):
         self._section(primary, "Geometry")
         self.width_slider = FloatSlider(setting_label("width_factor"), "× min",
                                         cfg.width_factor, grid, primary.take())
-        self.spacing_slider = FloatSlider(setting_label("spacing_factor"), "× min",
-                                          cfg.spacing_factor, grid, primary.take(),
-                                          editable_value=False)
         self.cut_buttons: dict[int, QRadioButton] = {}
         self._cut_group = QButtonGroup(self)
         cuts_row = QHBoxLayout()
@@ -503,6 +500,9 @@ class MainWindow(QMainWindow):
         self._labelled_row(primary, setting_label("via_cuts"), cuts_row)
 
         self._section(primary, "Neighbor Routes")
+        self.spacing_slider = FloatSlider(setting_label("spacing_factor"), "× min",
+                                          cfg.spacing_factor, grid, primary.take(),
+                                          editable_value=False)
         self.side_routes = SideRoutesEditor(self, plan=True)
         grid.addWidget(self.side_routes, primary.take(), 0, 1, GRID_COLUMNS)
 

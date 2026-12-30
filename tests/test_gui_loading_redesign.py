@@ -64,7 +64,12 @@ def test_solve_sections_and_plane_rows(qtbot, pdk, tmp_path):
     assert w.below_plane.layout().indexOf(w.below_check) < \
         w.below_plane.layout().indexOf(w.below_combo)
     grid = w.settings_scroll.widget().layout()
-    order = [w.width_slider._name_label, w.spacing_slider._name_label,
+    neighbor_heading = next(
+        h for h in w.settings_scroll.widget().findChildren(SectionHeading)
+        if h.text() == "Neighbor Routes"
+    )
+    order = [w.width_slider._name_label, neighbor_heading,
+             w.spacing_slider._name_label, w.side_routes,
              w.below_plane, w.below_density_slider._name_label,
              w.below_scale_slider._name_label, w.above_plane,
              w.above_density_slider._name_label,
