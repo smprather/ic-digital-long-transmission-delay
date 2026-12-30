@@ -288,3 +288,63 @@ def test_sweep_section_headings_use_heading_role(qtbot, pdk, tmp_path):
         assert expected in headings
         assert headings[expected].title_label.property("role") == "heading"
 
+
+def test_metrics_to_plot_and_checklists_toggle_on_row_click(qtbot, pdk, tmp_path):
+    from PyQt6.QtCore import QPoint, Qt
+
+    from longhaul.gui.filter_popup import DiscretePopup
+    from longhaul.gui.widgets import CheckListWidget
+
+    w = MainWindow(fake_tech(pdk, tmp_path),
+                   solve_fn=lambda _t, r, lim, **_kw: canned_result(r, lim),
+                   debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.resize(1100, 720)
+    w.main_tabs.setCurrentWidget(w.sweep_tab)
+    w.show()
+    qtbot.waitExposed(w)
+
+    outputs_list = w.sweep_tab.outputs_list
+    assert isinstance(outputs_list, CheckListWidget)
+    assert isinstance(w.sweep_tab._x.choices, CheckListWidget)
+    assert isinstance(w.optimize_tab.knobs["layer"].choices, CheckListWidget)
+
+    # Pick an initially unchecked metric row.
+    row_idx = next(
+        i for i in range(outputs_list.count())
+        if outputs_list.item(i).checkState() == Qt.CheckState.Unchecked
+    )
+    item = outputs_list.item(row_idx)
+    rect = outputs_list.visualItemRect(item)
+
+    # Clicking the label text (well right of the checkbox) toggles ON, then OFF.
+    label_pos = QPoint(rect.left() + max(40, rect.width() // 2), rect.center().y())
+    qtbot.mouseClick(outputs_list.viewport(), Qt.MouseButton.LeftButton, pos=label_pos)
+    assert item.checkState() == Qt.CheckState.Checked
+    qtbot.mouseClick(outputs_list.viewport(), Qt.MouseButton.LeftButton, pos=label_pos)
+    assert item.checkState() == Qt.CheckState.Unchecked
+
+    # Clicking directly on the checkbox indicator toggles ONCE (never double-toggles).
+    box_pos = QPoint(rect.left() + 8, rect.center().y())
+    qtbot.mouseClick(outputs_list.viewport(), Qt.MouseButton.LeftButton, pos=box_pos)
+    assert item.checkState() == Qt.CheckState.Checked
+    qtbot.mouseClick(outputs_list.viewport(), Qt.MouseButton.LeftButton, pos=box_pos)
+    assert item.checkState() == Qt.CheckState.Unchecked
+
+    # Pressing on one row and releasing on another cancels the toggle.
+    other_idx = (row_idx + 1) % outputs_list.count()
+    other_item = outputs_list.item(other_idx)
+    other_before = other_item.checkState()
+    other_rect = outputs_list.visualItemRect(other_item)
+    qtbot.mousePress(outputs_list.viewport(), Qt.MouseButton.LeftButton, pos=label_pos)
+    qtbot.mouseRelease(outputs_list.viewport(), Qt.MouseButton.LeftButton,
+                       pos=other_rect.center())
+    assert item.checkState() == Qt.CheckState.Unchecked
+    assert other_item.checkState() == other_before
+
+    # Discrete filter popup also uses CheckListWidget.
+    popup = DiscretePopup("Layer", [("Metal3", 2), ("Metal4", 3)], frozenset(), w)
+    qtbot.addWidget(popup)
+    assert isinstance(popup.list, CheckListWidget)
+
+

@@ -39,7 +39,6 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMenu,
     QPushButton,
@@ -121,6 +120,7 @@ from longhaul.gui.widgets import (
     LAYER_BELOW_HELP,
     NAME_WIDTH,
     NONE_ABOVE_DENSITY_HELP,
+    CheckListWidget,
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
@@ -657,12 +657,7 @@ class KnobEdit(QWidget):
             edit.setFixedWidth(56)
         self.values = QLineEdit()
         self.values.setPlaceholderText("a, b, c")
-        self.choices = QListWidget()
-        # Track the real pointer, as the Sweep tab's metric list does, so a
-        # checkbox shows its hover fill on hover and not only after a scroll.
-        self.choices.setMouseTracking(True)
-        self.choices.viewport().setMouseTracking(True)
-        self.choices.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.choices = CheckListWidget()
         search_choices = () if self.boolean else choices
         for value in search_choices:
             item = QListWidgetItem(format_value(value))

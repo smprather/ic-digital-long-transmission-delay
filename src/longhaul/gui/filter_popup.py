@@ -18,7 +18,6 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QStyle,
@@ -30,7 +29,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul.errors import PlanError
 from longhaul.gui.table_filter import Excluded, Range
-from longhaul.gui.widgets import locale_number
+from longhaul.gui.widgets import CheckListWidget, locale_number
 from longhaul.optimize_spec import format_value, parse_number
 
 FUNNEL_WIDTH = 16
@@ -199,7 +198,7 @@ class DiscretePopup(QFrame):
         layout = QVBoxLayout(self)
         title = QLabel(header)
         layout.addWidget(title)
-        self.list = QListWidget()
+        self.list = CheckListWidget()
         self.list.setMaximumHeight(260)
         for label, count in values:
             item = QListWidgetItem(f"{label or NO_VALUE} ({count})")

@@ -27,7 +27,6 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QRadioButton,
@@ -82,6 +81,7 @@ from longhaul.gui.widgets import (
     LAYER_ABOVE_HELP,
     LAYER_BELOW_HELP,
     NONE_ABOVE_DENSITY_HELP,
+    CheckListWidget,
     PlaneRow,
     SectionHeading,
     bottom_bar,
@@ -416,7 +416,7 @@ class AxisEdit(QWidget):
         step_row.addWidget(self.by_step)
         step_row.addWidget(self.step, 1)
         column.addLayout(step_row)
-        self.choices = QListWidget()
+        self.choices = CheckListWidget()
         self.choices.setMaximumHeight(CHOICES_HEIGHT)
         self.column = QVBoxLayout(self)
         self.column.setContentsMargins(0, 0, 0, 0)
@@ -854,15 +854,9 @@ class SweepTab(QWidget):
         budget.addWidget(self.point_count_label)
         budget.addStretch(1)
 
-        self.outputs_list = QListWidget()
+        self.outputs_list = CheckListWidget()
         self.outputs_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.outputs_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        # Track the real pointer: without this, only a wheel repaint marks an item
-        # hovered, so the checkbox fill appears on scroll and never on hover.
-        self.outputs_list.setMouseTracking(True)
-        self.outputs_list.viewport().setMouseTracking(True)
-        self.outputs_list.viewport().setAttribute(
-            Qt.WidgetAttribute.WA_Hover, True)
         for name in outputs.plottable_names():
             output = outputs.by_name(name)
             item = QListWidgetItem(gui_format.unit_text(output.label))

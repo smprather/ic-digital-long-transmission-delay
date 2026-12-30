@@ -8,8 +8,8 @@ from collections.abc import Callable, Sequence
 from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QValidator
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy,
-    QSlider, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QSizePolicy, QSlider, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from longhaul.grid import decimals, index_of, value_at
@@ -145,6 +145,53 @@ class SectionHeading(QWidget):
 
     def hint_text(self) -> str:
         return self.hint_label.text()
+
+
+class CheckListWidget(QListWidget):
+    """A checkable QListWidget where clicking anywhere on a row toggles it.
+
+    Clicking directly on the checkbox indicator lets Qt's own delegate toggle it
+    once; clicking the label or empty space on the same row toggles it once too.
+    Dragging off the pressed row cancels the toggle.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._press_item = None
+        # Track the real pointer so checkbox hover styling updates immediately.
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_item = self.itemAt(event.position().toPoint())
+        else:
+            self._press_item = None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        pressed = self._press_item
+        self._press_item = None
+        if event.button() == Qt.MouseButton.LeftButton and pressed is not None:
+            item = self.itemAt(event.position().toPoint())
+            flags = item.flags() if item is not None else Qt.ItemFlag.NoItemFlags
+            can_toggle = (
+                item is pressed
+                and bool(flags & Qt.ItemFlag.ItemIsUserCheckable)
+                and bool(flags & Qt.ItemFlag.ItemIsEnabled)
+            )
+            if can_toggle:
+                before = item.checkState()
+                super().mouseReleaseEvent(event)
+                if item.checkState() == before:
+                    item.setCheckState(
+                        Qt.CheckState.Unchecked
+                        if before == Qt.CheckState.Checked
+                        else Qt.CheckState.Checked
+                    )
+                return
+        super().mouseReleaseEvent(event)
 
 
 class TokenCombo(QComboBox):
