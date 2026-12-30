@@ -548,7 +548,9 @@ class _KeyPanel(QScrollArea):
         def title(text: str) -> None:
             label = QLabel(text)
             label.setWordWrap(True)
-            label.setStyleSheet("font-weight: bold; font-size: 8pt; padding-top: 4px;")
+            label.setStyleSheet(
+                f"color: {theme.heading}; font-weight: bold; font-size: 8pt; padding-top: 4px;"
+            )
             self._texts.append(text)
             add(label)
 

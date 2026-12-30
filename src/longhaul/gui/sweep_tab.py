@@ -70,6 +70,11 @@ from longhaul.gui.labels import (
 )
 from longhaul.gui.session import format_log_link
 from longhaul.gui.side_routes import SideRoutesEditor
+from longhaul.gui.sweep_hover import (
+    SweepHoverCard,
+    SweepPlotHover,
+    plotted_points,
+)
 from longhaul.gui.theme import current_theme
 from longhaul.gui.widgets import (
     DENSITY_UNSUPPORTED_HELP,
@@ -945,11 +950,11 @@ class SweepTab(QWidget):
         left.addWidget(self.rules_row)
         left.addWidget(self.geometry_label)
         left.addLayout(budget)
-        left.addWidget(QLabel("Metrics to plot"))
+        left.addWidget(SectionHeading("Metrics to Plot"))
         left.addWidget(self.outputs_list)
         left.addWidget(SectionHeading("Neighbor Routes"))
         left.addWidget(self.side_routes)
-        left.addWidget(QLabel("Parameters and values"))
+        left.addWidget(SectionHeading("Parameters and Values"))
         left.addWidget(self.fixed_table)
         left.addWidget(self.vdd_boost_voltage_label)
         left.addStretch(1)
@@ -992,6 +997,8 @@ class SweepTab(QWidget):
         column.addLayout(bottom)
 
         self.plot_canvases: dict[str, FigureCanvasQTAgg] = {}
+        self._plot_hovers: dict[str, SweepPlotHover] = {}
+        self._hover_card = SweepHoverCard(self)
         self._plots_dirty = False
         self._flush_scheduled = False
         self._columns = 1
@@ -1008,6 +1015,7 @@ class SweepTab(QWidget):
         self._capacity = 0
         self._last_redraw_ms = 0.0  # wall time of the last plot redraw
         self._dialogs: list[tuple[QDialog, Figure, str]] = []
+        self._dialog_hovers: dict[QDialog, SweepPlotHover] = {}
         self._redraw_timer = QTimer(self)
         self._redraw_timer.setSingleShot(True)
         self._redraw_timer.setInterval(REDRAW_MS)
@@ -2330,6 +2338,9 @@ class SweepTab(QWidget):
         for name, canvas in previous.items():
             if name not in wanted_set:
                 self._painted_names.discard(name)
+                hover = self._plot_hovers.pop(name, None)
+                if hover is not None:
+                    hover.detach()
                 canvas.removeEventFilter(self)
                 canvas.setParent(None)
                 canvas.deleteLater()
@@ -2343,6 +2354,7 @@ class SweepTab(QWidget):
                 canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
                 canvas.mpl_connect("button_press_event",
                                    lambda event, n=name: self._on_click(event, n))
+                self._plot_hovers[name] = SweepPlotHover(canvas, self._hover_card, self)
             self.plot_canvases[name] = canvas
         self.plot_hint.setVisible(not self.plot_canvases)
         self._plot_scroll.setVisible(bool(self.plot_canvases))
@@ -2410,6 +2422,12 @@ class SweepTab(QWidget):
         if self._plots_dirty and self._any_canvas_ready():
             self._schedule_flush()
 
+    def hideEvent(self, event) -> None:
+        self._hover_card.hide()
+        for hover in self._plot_hovers.values():
+            hover.hide_card()
+        super().hideEvent(event)
+
     def _schedule_flush(self) -> None:
         if self._flush_scheduled:
             return
@@ -2426,18 +2444,30 @@ class SweepTab(QWidget):
         if event.button == 1:
             self.enlarge(name)
 
-    def _paint(self, fig: Figure, name: str, legend: bool) -> None:
+    def _paint(
+        self,
+        fig: Figure,
+        name: str,
+        legend: bool,
+        hover: SweepPlotHover | None = None,
+    ) -> None:
         run = self._shown
         if run is None:
+            if hover is not None:
+                hover.clear()
             return
         style = current_theme().plot
         fig.clear()
-        draw(fig.add_subplot(), run.plan, run.points, name, style=style)
+        ax = fig.add_subplot()
+        draw(ax, run.plan, run.points, name, style=style)
         if legend:
             handles, labels = legend_handles(run.plan, run.points, style=style)
             if handles:
                 fig.legend(handles, labels, loc="outside right upper", frameon=False,
                            labelcolor=style.ink)
+        if hover is not None:
+            hover.set_data(ax, run.plan, name,
+                           plotted_points(run.plan, run.points, name, style=style))
         canvas = fig.canvas
         if (canvas is not None and canvas.isVisible()
                 and canvas.width() > 0 and canvas.height() > 0):
@@ -2459,6 +2489,8 @@ class SweepTab(QWidget):
         if run is None:
             self._painted_run = None
             self._painted_names.clear()
+            for hover in self._plot_hovers.values():
+                hover.clear()
             self.legend_canvas.setVisible(False)
             self._last_redraw_ms = (time.monotonic() - started) * 1000.0
             return
@@ -2480,7 +2512,8 @@ class SweepTab(QWidget):
         for name, canvas in self.plot_canvases.items():
             if same_state and name in self._painted_names and self._canvas_ready(canvas):
                 continue
-            self._paint(canvas.figure, name, legend=False)
+            self._paint(canvas.figure, name, legend=False,
+                        hover=self._plot_hovers.get(name))
             if (canvas.isVisible() and canvas.width() > 0
                     and canvas.height() > 0):
                 canvas.draw_idle()
@@ -2506,8 +2539,9 @@ class SweepTab(QWidget):
             self.legend_canvas.draw_idle()
         elif legend_shown:
             self._plots_dirty = True
-        for _dialog, dfig, name in self._dialogs:
-            self._paint(dfig, name, legend=True)
+        for dialog, dfig, name in self._dialogs:
+            self._paint(dfig, name, legend=True,
+                        hover=self._dialog_hovers.get(dialog))
             dfig.canvas.draw_idle()
         self._last_redraw_ms = (time.monotonic() - started) * 1000.0
         # No flush is scheduled from here: a still-collapsed canvas would
@@ -2528,14 +2562,23 @@ class SweepTab(QWidget):
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         fig = Figure(figsize=(9, 6), facecolor=current_theme().plot.figure)
         canvas = FigureCanvasQTAgg(fig)
+        dcard = SweepHoverCard(dialog)
+        dhover = SweepPlotHover(canvas, dcard, dialog)
+        dialog._sweep_hover = dhover  # type: ignore[attr-defined]
         column = QVBoxLayout(dialog)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(canvas)
         dialog.resize(*DIALOG_SIZE)
         entry = (dialog, fig, name)
         self._dialogs.append(entry)
-        dialog.destroyed.connect(lambda *_: self._dialogs.remove(entry)
-                                 if entry in self._dialogs else None)
+        self._dialog_hovers[dialog] = dhover
+
+        def _cleanup_dialog(*_args) -> None:
+            if entry in self._dialogs:
+                self._dialogs.remove(entry)
+            self._dialog_hovers.pop(dialog, None)
+
+        dialog.destroyed.connect(_cleanup_dialog)
         # Show first: painting before the dialog is visible would skip the
         # constrained layout the outside legend needs (zero-size canvas).
         # The deferred paint runs one tick later, once sized and visible.
@@ -2545,7 +2588,7 @@ class SweepTab(QWidget):
             try:
                 if entry not in self._dialogs or not dialog.isVisible():
                     return
-                self._paint(fig, name, legend=True)
+                self._paint(fig, name, legend=True, hover=dhover)
                 canvas.draw_idle()
             except RuntimeError:
                 return  # the dialog was deleted before the tick fired

@@ -26,6 +26,7 @@ from PyQt6.QtGui import (
     QAction,
     QActionGroup,
     QCloseEvent,
+    QColor,
     QFont,
     QGuiApplication,
     QKeySequence,
@@ -2789,6 +2790,7 @@ class MainWindow(QMainWindow):
         # Use the paired foreground and background roles for the table bands.
         palette = table.palette()
         heading_fill = palette.color(QPalette.ColorRole.Button)
+        heading_colour = QColor(current_theme().heading)
         label_colour = palette.color(QPalette.ColorRole.PlaceholderText)
         text = palette.color(QPalette.ColorRole.Text)
         surface = palette.color(QPalette.ColorRole.Base)
@@ -2801,7 +2803,7 @@ class MainWindow(QMainWindow):
             font.setBold(True)
             head.setFont(font)
             head.setBackground(heading_fill)
-            head.setForeground(text)
+            head.setForeground(heading_colour)
             head.setFlags(Qt.ItemFlag.ItemIsEnabled)
             head.setToolTip(heading)
             table.setItem(r, 0, head)

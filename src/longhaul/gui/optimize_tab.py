@@ -1613,13 +1613,18 @@ class OptimizeTab(QWidget):
         search_layout = QVBoxLayout(search_box)
         search_layout.setContentsMargins(0, 0, 0, 0)
         search_layout.addWidget(SectionHeading("Optimization Settings", large=True))
-        for label, widget in (("Name", self.name_edit),
-                              ("Search", self.search),
-                              ("Explore fraction", self.explore_fraction),
-                              ("Candidates in flight", self.jobs),
-                              ("Max minutes", self.max_minutes)):
+        search_rows = (("Name", self.name_edit),
+                       ("Search", self.search),
+                       ("Explore fraction", self.explore_fraction),
+                       ("Candidates in flight", self.jobs),
+                       ("Max minutes", self.max_minutes))
+        search_label_w = max(self.fontMetrics().horizontalAdvance(lbl)
+                             for lbl, _ in search_rows) + 8
+        for label, widget in search_rows:
             row = QHBoxLayout()
-            row.addWidget(QLabel(label))
+            lbl = QLabel(label)
+            lbl.setFixedWidth(search_label_w)
+            row.addWidget(lbl)
             row.addWidget(widget, 1)
             search_layout.addLayout(row)
 
