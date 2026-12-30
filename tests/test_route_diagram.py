@@ -432,15 +432,22 @@ def test_predrivers_and_neighbor_end_loads_are_drawn(pdk):
     scene = scene_for(data)
     preds = [i for i in items(scene, "end_cell")
              if i.meta_dict().get("cell_role") == "predriver"]
-    assert {i.meta_dict().get("lane") for i in preds} == {"left", "victim", "right"}
+    assert {i.meta_dict().get("lane") for i in preds} == {
+        "outer_left", "left", "victim", "right", "outer_right"}
     assert all(i.meta_dict().get("inverting") is True for i in preds)
     victim_pre = next(i for i in preds if i.meta_dict().get("lane") == "victim")
     node_a = next(i for i in items(scene, "node_a") if i.label == "A")
     assert victim_pre.x < node_a.x
-    neighbor_loads = [i for i in items(scene, "end_cell")
-                      if i.meta_dict().get("cell_role") == "end_load"
-                      and i.meta_dict().get("lane") in ("left", "right")]
-    assert {i.meta_dict().get("lane") for i in neighbor_loads} == {"left", "right"}
+    assert "stack_top" in node_a.meta_dict() and "stack_bottom" in node_a.meta_dict()
+    node_b = next(i for i in items(scene, "node_b")
+                  if i.label == "B" and not i.meta_dict().get("zoom"))
+    assert "stack_top" in node_b.meta_dict() and "stack_bottom" in node_b.meta_dict()
+    non_victim_loads = [i for i in items(scene, "end_cell")
+                        if i.meta_dict().get("cell_role") == "end_load"
+                        and i.meta_dict().get("lane") in ("outer_left", "left", "right", "outer_right")]
+    assert {i.meta_dict().get("lane") for i in non_victim_loads} == {
+        "outer_left", "left", "right", "outer_right"}
+    assert all(i.x > node_b.x for i in non_victim_loads)
 
     # Shielded route has only the victim pre-driver and no neighbor end loads.
     shield_res = dataclasses.replace(
@@ -451,7 +458,7 @@ def test_predrivers_and_neighbor_end_loads_are_drawn(pdk):
     assert {i.meta_dict().get("lane") for i in shield_preds} == {"victim"}
     assert not [i for i in items(shield_scene, "end_cell")
                 if i.meta_dict().get("cell_role") == "end_load"
-                and i.meta_dict().get("lane") in ("left", "right")]
+                and i.meta_dict().get("lane") in ("outer_left", "left", "right", "outer_right")]
 
 
 def test_open_end_has_no_end_cell():
@@ -775,7 +782,7 @@ def test_svg_export_is_valid_and_annotated(qapp, tmp_path, pdk):
     text = dest.read_text()
     assert text.lstrip().startswith("<?xml")
     assert "<svg" in text
-    assert "OVERVIEW" in text
+    assert "OVERVIEW" not in text
     assert "DRIVER SUPPLY" in text
     assert "STAGE" in text and "OF 4" in text
     assert scene.selected_stage == data.default_stage
@@ -938,11 +945,11 @@ def _svg_text(data, width, height):
     return svg, "".join(re.findall(r"<text[^>]*>(.*?)</text>", svg, re.DOTALL))
 
 
-def test_the_omission_label_sits_below_every_lane():
+def test_the_omission_label_sits_above_every_lane():
     scene = scene_for(make_data(17, mode="opposite"), width=940, height=360)
     label = next(i for i in items(scene, "omission") if i.label)
-    lowest = max(i.y for i in items(scene, "omission"))
-    assert label.meta_dict()["label_y"] > lowest
+    highest = min(i.y for i in items(scene, "omission"))
+    assert label.meta_dict()["label_y"] < highest
 
 
 def test_via_labels_shorten_before_they_are_elided(qapp):

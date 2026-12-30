@@ -772,16 +772,19 @@ def build_schematic_scene(
     if data.right_has_outer:
         lanes.append("outer_right")
 
-    ov_header_h = 15.0
-    ov_label = "OVERVIEW"
+    ov_header_h = 16.0
+    col_label_y = top_y + 1.0
     ov_sub = "click a stage to zoom" if interactive_hint and n > 1 else ""
-    items.append(SceneItem(
-        kind="annotation", x=pad_x, y=top_y, width=width - 2 * pad_x, height=ov_header_h,
-        label=ov_label, sublabel=ov_sub, role="overview_heading",
-    ))
+    if ov_sub:
+        items.append(SceneItem(
+            kind="annotation", x=pad_x, y=top_y, width=width - 2 * pad_x, height=ov_header_h,
+            label="", sublabel=ov_sub, role="overview_heading",
+        ))
 
-    ov_lanes_top = top_y + ov_header_h + 6.0
-    ov_lanes_bottom = top_y + overview_h - 10.0
+    ov_lanes_top = top_y + ov_header_h + 4.0
+    ov_lanes_bottom = top_y + overview_h - 4.0
+    stack_top = ov_lanes_top - 3.0
+    stack_bottom = ov_lanes_bottom + 2.0
     lane_count = len(lanes)
     lane_step = (ov_lanes_bottom - ov_lanes_top) / max(1, lane_count)
     lane_ys = {name: ov_lanes_top + (idx + 0.5) * lane_step
@@ -797,7 +800,7 @@ def build_schematic_scene(
     route_x1 = width - pad_x - 8.0
 
     has_predriver = bool(data.predriver_cell_name)
-    a_w = 56.0 if has_predriver else 24.0
+    a_w = 62.0 if has_predriver else 24.0
     if data.end_kind == "restorer":
         end_w = 142.0
     elif data.end_kind == "end_load":
@@ -914,16 +917,13 @@ def build_schematic_scene(
                     ("lane", "victim"),
                     ("inverting", data.predriver_inverting),
                     ("cell_name", data.predriver_cell_name or ""),
+                    ("label_y", col_label_y),
                 )
-                if lane_step < 26.0:
-                    pd_meta = (*pd_meta, ("label_y", ov_lanes_bottom - 1.0))
-                else:
-                    pd_meta = (*pd_meta, ("label_above", True))
                 items.append(SceneItem(
                     kind="end_cell", x=pd_x, y=ly, width=tri_w, height=tri_h,
                     label="Pre", role="victim", meta=pd_meta,
                 ))
-                ax = pd_out + 10.0
+                ax = pd_out + (stages_x0 - pd_out) * 0.48
                 items.append(SceneItem(
                     kind="wire", x=pd_out, y=ly, x2=ax, y2=ly, role="victim",
                     meta=(("lane", "victim"), ("segment", "predriver_out")),
@@ -932,13 +932,17 @@ def build_schematic_scene(
                 ax = route_x0 + a_w * 0.42
             items.append(SceneItem(
                 kind="node_a", x=ax, y=ly, label="A", sublabel="Input", role="victim",
+                meta=(("label_y", col_label_y),
+                      ("stack_top", stack_top), ("stack_bottom", stack_bottom)),
             ))
             items.append(SceneItem(
                 kind="wire", x=ax, y=ly, x2=stages_x0, y2=ly, role="victim",
                 meta=(("lane", "victim"), ("segment", "input")),
             ))
-        elif (has_predriver and lane_name in ("left", "right")
-              and data.sides.timing == "launched" and mode in ("same", "opposite")):
+        elif (has_predriver
+              and lane_name in ("left", "right", "outer_left", "outer_right")
+              and data.sides.timing == "launched"
+              and mode in ("same", "opposite", "outer")):
             items.append(SceneItem(
                 kind="wire", x=route_x0, y=ly, x2=pd_x, y2=ly, role=color_role,
                 meta=(("lane", lane_name), ("segment", "pre_input")),
@@ -959,9 +963,8 @@ def build_schematic_scene(
             if col_kind == "omission" and isinstance(payload, DiagramOmission):
                 om_meta: tuple[tuple[str, object], ...] = (
                     ("lane", lane_name), ("first", payload.first), ("last", payload.last))
-                if lane_name == "victim" and lane_step < 26.0:
-                    # No room between packed lanes: join the stage numbers.
-                    om_meta = (*om_meta, ("label_y", ov_lanes_bottom - 1.0))
+                if lane_name == "victim":
+                    om_meta = (*om_meta, ("label_y", col_label_y))
                 items.append(SceneItem(
                     kind="omission", x=x0, y=ly, x2=x1, y2=ly,
                     label=payload.label if lane_name == "victim" else "",
@@ -995,8 +998,8 @@ def build_schematic_scene(
                 ("lane", lane_name), ("inverting", data.cell_inverting),
                 ("mode", mode), ("shift_px", dx),
             )
-            if lane_name == "victim" and lane_step < 26.0:
-                rep_meta = (*rep_meta, ("label_y", ov_lanes_bottom - 1.0))
+            if lane_name == "victim":
+                rep_meta = (*rep_meta, ("label_y", col_label_y))
             items.append(SceneItem(
                 kind="repeater", x=rx, y=ly, width=tri_w, height=tri_h,
                 label=str(payload) if lane_name == "victim" else "",
@@ -1023,7 +1026,7 @@ def build_schematic_scene(
             ))
             wire_mid_x[(lane_name, payload)] = (wire_start + wire_end) / 2.0
 
-        # End structure on victim lane (A/B markers and delay target stay!)
+        # End structure on victim lane (A/B markers stay on top of the stack!)
         if lane_name == "victim":
             ex = stages_x1
             if data.end_kind == "restorer":
@@ -1035,7 +1038,7 @@ def build_schematic_scene(
                     kind="end_cell", x=r_x, y=ly, width=tri_w, height=tri_h,
                     label="Restorer", role="victim",
                     meta=(("cell_role", "restorer"), ("inverting", data.end_cell_inverting),
-                          ("cell_name", data.end_cell_name or ""), ("label_above", True)),
+                          ("cell_name", data.end_cell_name or ""), ("label_y", col_label_y)),
                 ))
                 r_out = r_x + tri_w + (2 * 2.4 + 1.0 if data.end_cell_inverting else 0.0)
                 bx = r_out + 34.0
@@ -1045,6 +1048,8 @@ def build_schematic_scene(
                 items.append(SceneItem(
                     kind="node_b", x=bx, y=ly, label="B",
                     role="victim",
+                    meta=(("label_y", col_label_y),
+                          ("stack_top", stack_top), ("stack_bottom", stack_bottom)),
                 ))
                 fx = bx + 38.0
                 items.append(SceneItem(
@@ -1054,7 +1059,7 @@ def build_schematic_scene(
                     kind="end_cell", x=fx, y=ly, width=tri_w, height=tri_h,
                     label=f"\u00d7{data.end_fanout}", role="victim",
                     meta=(("cell_role", "fanout"), ("inverting", data.end_cell_inverting),
-                          ("fanout", data.end_fanout), ("label_above", True)),
+                          ("fanout", data.end_fanout), ("label_y", col_label_y)),
                 ))
             elif data.end_kind == "end_load":
                 bx = ex + 18.0
@@ -1064,8 +1069,10 @@ def build_schematic_scene(
                 items.append(SceneItem(
                     kind="node_b", x=bx, y=ly, label="B",
                     role="victim",
+                    meta=(("label_y", col_label_y),
+                          ("stack_top", stack_top), ("stack_bottom", stack_bottom)),
                 ))
-                lx_end = bx + 42.0
+                lx_end = bx + 34.0
                 items.append(SceneItem(
                     kind="wire", x=bx, y=ly, x2=lx_end, y2=ly, role="victim",
                 ))
@@ -1073,7 +1080,7 @@ def build_schematic_scene(
                     kind="end_cell", x=lx_end, y=ly, width=tri_w, height=tri_h,
                     label="End load", role="victim",
                     meta=(("cell_role", "end_load"), ("inverting", data.end_cell_inverting),
-                          ("cell_name", data.end_cell_name or ""), ("label_above", True)),
+                          ("cell_name", data.end_cell_name or ""), ("label_y", col_label_y)),
                 ))
             else:
                 bx = ex + 20.0
@@ -1083,12 +1090,14 @@ def build_schematic_scene(
                 items.append(SceneItem(
                     kind="node_b", x=bx, y=ly, label="B",
                     role="victim",
+                    meta=(("label_y", col_label_y),
+                          ("stack_top", stack_top), ("stack_bottom", stack_bottom)),
                 ))
-        elif (lane_name in ("left", "right")
-              and mode in ("same", "opposite", "static0")
+        elif (lane_name in ("left", "right", "outer_left", "outer_right")
+              and mode in ("same", "opposite", "static0", "outer")
               and data.end_kind in ("end_load", "restorer")
               and data.end_cell_name):
-            n_el_x = stages_x1 + 18.0
+            n_el_x = stages_x1 + 52.0 if data.end_kind == "end_load" else stages_x1 + 8.0
             items.append(SceneItem(
                 kind="wire", x=stages_x1, y=ly, x2=n_el_x, y2=ly, role=color_role,
                 meta=(("lane", lane_name), ("segment", "end_load")),
@@ -2323,27 +2332,30 @@ def draw_schematic(
                 )
 
         elif item.kind == "node_a":
+            dash = QPen(col, 1.0, Qt.PenStyle.DashLine)
+            painter.setPen(dash)
+            y_top_dash = cast(float, meta.get("stack_top", item.y - 10.0))
+            y_bot_dash = cast(float, meta.get("stack_bottom", item.y + 10.0))
+            painter.drawLine(QPointF(item.x, y_top_dash),
+                             QPointF(item.x, y_bot_dash))
             painter.setPen(col)
-            painter.setBrush(col)
-            painter.drawEllipse(QPointF(item.x, item.y), 3.0, 3.0)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setFont(f_label_bold)
-            painter.drawText(QRectF(item.x - 10.0, item.y - 17.0, 20.0, 14.0),
+            label_y = cast(float, meta.get("label_y", y_top_dash - 14.0))
+            painter.drawText(QRectF(item.x - 10.0, label_y, 20.0, 14.0),
                              Qt.AlignmentFlag.AlignCenter, item.label)
 
         elif item.kind == "node_b":
-            painter.setPen(col)
-            painter.setBrush(col)
-            painter.drawEllipse(QPointF(item.x, item.y), 3.0, 3.0)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
             dash = QPen(col, 1.0, Qt.PenStyle.DashLine)
             painter.setPen(dash)
             h_dash = 14.0 if in_zoom else 10.0
-            painter.drawLine(QPointF(item.x, item.y - h_dash),
-                             QPointF(item.x, item.y + h_dash))
+            y_top_dash = cast(float, meta.get("stack_top", item.y - h_dash))
+            y_bot_dash = cast(float, meta.get("stack_bottom", item.y + h_dash))
+            painter.drawLine(QPointF(item.x, y_top_dash),
+                             QPointF(item.x, y_bot_dash))
             painter.setPen(col)
             painter.setFont(f_label_bold)
-            painter.drawText(QRectF(item.x - 10.0, item.y - h_dash - 13.0, 20.0, 13.0),
+            label_y = cast(float, meta.get("label_y", y_top_dash - 13.0))
+            painter.drawText(QRectF(item.x - 10.0, label_y, 20.0, 14.0),
                              Qt.AlignmentFlag.AlignCenter, item.label)
             if item.sublabel:
                 painter.setPen(colors.muted)
@@ -2351,7 +2363,7 @@ def draw_schematic(
                 # A packed lane can end just short of B, under this text.
                 _draw_text_over_lines(
                     painter, fill,
-                    QRectF(item.x - 32.0, item.y + h_dash + 1.0, 64.0, 13.0),
+                    QRectF(item.x - 32.0, y_bot_dash + 1.0, 64.0, 13.0),
                     Qt.AlignmentFlag.AlignCenter, item.sublabel)
 
         elif item.kind == "edge_glyph":
@@ -2429,15 +2441,10 @@ def draw_schematic(
             if item.role == "overview_heading":
                 painter.setPen(colors.muted)
                 painter.setFont(f_tiny)
-                painter.drawText(
-                    QRectF(item.x, item.y, item.width * 0.5, item.height),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    item.label,
-                )
                 if item.sublabel:
                     painter.drawText(
-                        QRectF(item.x + item.width * 0.5, item.y, item.width * 0.5, item.height),
-                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                        QRectF(item.x, item.y, item.width * 0.5, item.height),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                         item.sublabel,
                     )
             elif item.role in ("zoom_heading", "driver_zoom_heading"):
