@@ -486,7 +486,7 @@ class MainWindow(QMainWindow):
         self.cut_buttons[start.via_cuts].setChecked(True)
         self._labelled_row(primary, setting_label("via_cuts"), cuts_row)
 
-        self._section(primary, "Same Layer")
+        self._section(primary, "Neighbor Routes")
         self.side_routes = SideRoutesEditor(self, plan=True)
         grid.addWidget(self.side_routes, primary.take(), 0, 1, GRID_COLUMNS)
 

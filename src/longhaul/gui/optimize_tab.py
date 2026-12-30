@@ -1397,7 +1397,7 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.sigma_slider)
         content_layout.addWidget(SectionHeading("Geometry"))
         content_layout.addWidget(self.via_slider)
-        content_layout.addWidget(SectionHeading("Same Layer"))
+        content_layout.addWidget(SectionHeading("Neighbor Routes"))
         content_layout.addWidget(self.side_routes)
         content_layout.addWidget(SectionHeading("Below"))
         content_layout.addWidget(self.below_plane)

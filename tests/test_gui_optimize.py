@@ -915,9 +915,9 @@ def test_side_routes_sit_in_the_same_layer_section(win):
                 for i in range(layout.count())
                 if isinstance(layout.itemAt(i).widget(), SectionHeading)]
     assert [text for _i, text in headings] == [
-        "Inputs", "Geometry", "Same Layer", "Below", "Above", "Pre-driver & Load",
+        "Inputs", "Geometry", "Neighbor Routes", "Below", "Above", "Pre-driver & Load",
         "Supply", "Decoupling Cap Cells"]
-    index = next(i for i, text in headings if text == "Same Layer")
+    index = next(i for i, text in headings if text == "Neighbor Routes")
     assert layout.itemAt(index + 1).widget() is tab.side_routes
 
 

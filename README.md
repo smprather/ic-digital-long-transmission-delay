@@ -1664,10 +1664,10 @@ Save, Save as... and Load... buttons.
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
 input pane is grouped by teal section headings: **Inputs**, **Geometry**,
-**Same Layer**, **Below**, **Above**, **Load** and **Supply**. **Inputs**
+**Neighbor Routes**, **Below**, **Above**, **Load** and **Supply**. **Inputs**
 leads with **Length**, **Vth**, **Family**, **Drive**, **Routing layer**,
 **Max transition** and **N sigma**.
-**Geometry** holds Width, Spacing and Via cuts. **Same Layer** holds
+**Geometry** holds Width, Spacing and Via cuts. **Neighbor Routes** holds
 the inline `Side routes` controls (see [Side routes](#side-routes) below)
 and, on the Solve tab, the track plan drawn to scale. **Below** opens with a **Metal below**
 checkbox and the layer combo on the same row, with **Below density** and
@@ -1954,7 +1954,7 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 All three tabs inline the **Side routes** controls directly in the setup
 panel. The neighbors are always simulated and symmetric: one switching setting
 applies to both sides. In the Solve and Optimize tabs the controls sit in the
-**Same Layer** section; in the Sweep tab they sit just above the parameter
+**Neighbor Routes** section; in the Sweep tab they sit just above the parameter
 table, since that table lists only what a sweep can vary.
 
 - **Shielded** checkbox: grounded shields on both sides at 1x the layer's
@@ -1980,7 +1980,7 @@ or an axis of a Sweep the switching group stays enabled, because the
 `shielded = false` points are solved with it. In the Solve tab the checkbox
 itself decides and the period always applies.
 
-The Solve tab's **Same Layer** section also draws the track plan to scale: the
+The Solve tab's **Neighbor Routes** section also draws the track plan to scale: the
 victim on its track between the two neighbor centerlines (shield rects drawn at
 1x minimum width), with the wire width, the space between the victim and a
 neighbor wire, and that space against the requested minimum space
@@ -2508,7 +2508,7 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   footer **Stop optimization** stops the run, keeping the finished candidates.
 - **Fixed Parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**); via cuts
-  (**Geometry**); the inline side-routes controls (**Same Layer**); **Metal
+  (**Geometry**); the inline side-routes controls (**Neighbor Routes**); **Metal
   below** with the layer below, below density and below scale (**Below**);
   **Metal above** with the layer above, above density and above scale
   (**Above**); end load (**Load**); supply-pin resistance (**Supply**).

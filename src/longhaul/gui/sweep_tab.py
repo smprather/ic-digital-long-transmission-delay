@@ -846,7 +846,7 @@ class SweepTab(QWidget):
         left.addLayout(budget)
         left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
-        left.addWidget(SectionHeading("Same Layer"))
+        left.addWidget(SectionHeading("Neighbor Routes"))
         left.addWidget(self.side_routes)
         left.addWidget(QLabel("Parameters and values"))
         left.addWidget(self.fixed_table)

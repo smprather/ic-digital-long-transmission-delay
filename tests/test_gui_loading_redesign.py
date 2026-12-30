@@ -54,7 +54,7 @@ def _combo_texts(combo):
 def test_solve_sections_and_plane_rows(qtbot, pdk, tmp_path):
     w = _window(qtbot, pdk, tmp_path)
     headings = _headings(w.settings_scroll.widget())
-    wanted = ["Inputs", "Geometry", "Same Layer", "Below", "Above", "Pre-driver & Load", "Supply",
+    wanted = ["Inputs", "Geometry", "Neighbor Routes", "Below", "Above", "Pre-driver & Load", "Supply",
               "Decoupling Cap Cells"]
     assert [headings.index(name) for name in wanted] == sorted(
         headings.index(name) for name in wanted)
@@ -187,7 +187,7 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     headings = _headings(tab.fixed_content)
     # The Solve tab's section order, Inputs to Supply.
-    assert headings[:8] == ["Inputs", "Geometry", "Same Layer", "Below", "Above",
+    assert headings[:8] == ["Inputs", "Geometry", "Neighbor Routes", "Below", "Above",
                             "Pre-driver & Load", "Supply", "Decoupling Cap Cells"]
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
