@@ -299,19 +299,25 @@ def test_staggered_neighbors_shift_right_and_slant_couplings(stagger, shift_um):
         return next(i.x for i in lane_items(scene, "repeater", lane, zoom=False)
                     if i.stage == stage)
 
+    stage_pitch = repeater_x("victim", 2) - repeater_x("victim", 1)
     for stage in (1, 2, 3):
-        assert repeater_x("left", stage) > repeater_x("victim", stage)
-        assert repeater_x("right", stage) > repeater_x("victim", stage)
+        assert repeater_x("left", stage) - repeater_x("victim", stage) == pytest.approx(
+            stagger * stage_pitch, rel=1e-6)
+        assert repeater_x("right", stage) - repeater_x("victim", stage) == pytest.approx(
+            stagger * stage_pitch, rel=1e-6)
 
     slanted = {(i.meta_dict()["between"]): i.meta_dict()["slanted"]
                for i in items(scene, "coupling_link")}
     assert slanted[("left", "victim")] is True
     assert slanted[("victim", "right")] is True
 
-    # Zoom: shifted repeater, slanted Cc caps, and the shifted row labels.
+    # Zoom: shifted repeater matches stagger * stage pitch, slanted Cc caps, and labels.
     zoom_left = lane_items(scene, "repeater", "left", zoom=True)
     zoom_victim = lane_items(scene, "repeater", "victim", zoom=True)
-    assert zoom_left and zoom_victim and zoom_left[0].x > zoom_victim[0].x
+    assert len(zoom_left) >= 1 and len(zoom_victim) >= 2
+    zoom_pitch = zoom_victim[1].x - zoom_victim[0].x
+    assert zoom_left[0].x - zoom_victim[0].x == pytest.approx(
+        stagger * zoom_pitch, rel=1e-6)
     caps = {(i.meta_dict()["between"]): i.meta_dict()["slanted"]
             for i in items(scene, "coupling_cap")
             if i.meta_dict().get("zoom") and "slanted" in i.meta_dict()}

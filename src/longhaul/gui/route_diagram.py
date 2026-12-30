@@ -788,7 +788,11 @@ def build_schematic_scene(
                for idx, name in enumerate(lanes)}
 
     compact_lanes = lane_step < 28.0
-    label_w = max(150.0, min(235.0, width * (0.24 if compact_lanes else 0.21)))
+    has_shifted_neighbor = any(_shift_um(data, s) > 0.0 for s in ("left", "right"))
+    if compact_lanes and has_shifted_neighbor:
+        label_w = max(215.0, min(275.0, width * 0.28))
+    else:
+        label_w = max(150.0, min(235.0, width * (0.24 if compact_lanes else 0.21)))
     route_x0 = pad_x + label_w + 8.0
     route_x1 = width - pad_x - 8.0
 
@@ -832,7 +836,7 @@ def build_schematic_scene(
         if lane_name in ("left", "right"):
             aggr = _neighbor_for(data, lane_name)
             if aggr.mode != "shield" and aggr.stagger > 0.0:
-                return aggr.stagger * slot_w * 0.65
+                return aggr.stagger * slot_w
         return 0.0
 
     def lane_color_role(lane_name: str) -> str:
@@ -981,6 +985,11 @@ def build_schematic_scene(
                         kind="wire", x=x0, y=ly, x2=rx, y2=ly, role=color_role,
                         meta=(("lane", lane_name), ("segment", "lead_in")),
                     ))
+            elif dx > 0.0 and col_idx > 0 and col_bounds[col_idx - 1][0] == "omission":
+                items.append(SceneItem(
+                    kind="wire", x=x0, y=ly, x2=rx, y2=ly, role=color_role,
+                    meta=(("lane", lane_name), ("segment", "post_omission")),
+                ))
 
             rep_meta: tuple[tuple[str, object], ...] = (
                 ("lane", lane_name), ("inverting", data.cell_inverting),
@@ -1284,14 +1293,17 @@ def build_schematic_scene(
     z_xa = z_rep_x + z_tri_total + z_wire_span * via_span_frac
     z_xb = z_end_x - z_wire_span * via_span_frac
     z_cap_drop = max(14.0, min(26.0, z_row_gap * 0.34))
-    z_max_shift = min(z_wire_span * 0.24, 52.0)
+    z_stage_pitch = z_end_x - z_rep_x
+    z_box_right = stage_zoom_x0 + stage_zoom_w - z_pad_x - z_tri_total - 6.0
+    z_max_shift = max(0.0, z_box_right - z_rep_x - z_tri_total - 90.0)
 
     def zoom_shift_px(side: str) -> float:
         aggr = _neighbor_for(data, side)
         if aggr.mode == "shield" or aggr.stagger <= 0.0:
             return 0.0
-        # stagger is in [0, 0.5]; scale to a clear visual offset within the zoom box.
-        return min(z_max_shift, (aggr.stagger / 0.5) * z_max_shift)
+        # Draw the true stage-fraction offset (stagger in [0, 0.5]), clamped
+        # only if needed to leave room for the neighbor's pi model.
+        return min(z_max_shift, aggr.stagger * z_stage_pitch)
 
     r_text = (f"R {_fmt_ohm(data.r_stage_ohm)}" if data.r_stage_ohm is not None else "R")
     cg_half_text = (f"Cg/2 {_fmt_cap(data.cg_stage_f / 2.0)}"
@@ -1372,11 +1384,11 @@ def build_schematic_scene(
         z_dx = 0.0 if is_vic else zoom_shift_px(row_key)
         rep_x = z_rep_x + z_dx
         rep_out = rep_x + z_tri_total
-        end_x = z_end_x + (min(z_dx * 0.5, 16.0) if not is_vic else 0.0)
+        end_x = z_end_x if is_vic else min(z_box_right, z_end_x + z_dx)
         via_down_ohm = data.resolved_via_down_ohm(stage, is_victim=is_vic)
-        xa = z_xa + z_dx
-        right_pad = 36.0 if via_down_ohm is not None else 8.0
-        xb = min(end_x - right_pad, z_xb + z_dx)
+        row_wire_span = max(30.0, end_x - rep_out)
+        xa = rep_out + row_wire_span * via_span_frac
+        xb = end_x - row_wire_span * via_span_frac
         zoom_anchors[row_key] = xa + (xb - xa) * cc_frac
         zoom_far_caps[row_key] = xb
 
@@ -1385,6 +1397,13 @@ def build_schematic_scene(
                 kind="static0_tie", x=rep_x - 14.0, y=ry, x2=rep_x, y2=ry,
                 label="0", role=c_role, stage=stage,
                 meta=(("lane", row_key), ("zoom", True)),
+            ))
+        elif z_dx > 0.0:
+            # Lead-in wire across the staggered offset from the victim's stage start.
+            items.append(SceneItem(
+                kind="wire", x=z_rep_x, y=ry, x2=rep_x, y2=ry,
+                role=c_role, stage=stage,
+                meta=(("lane", row_key), ("zoom", True), ("segment", "stagger_lead_in")),
             ))
 
         # Left repeater of this stage
@@ -1505,21 +1524,27 @@ def build_schematic_scene(
     ):
         x_top = zoom_anchors[top_row]
         x_bot = zoom_anchors[bot_row]
+        slanted = abs(x_top - x_bot) > 0.5
+        # When the upper slanted coupling shifts right toward the victim's
+        # receiver via label, place the Cc text on the left side of the plates.
+        cc_label_left = slanted and top_row == "left" and (x_top + x_bot) / 2.0 > z_xb - 58.0
         items.append(SceneItem(
             kind="coupling_cap",
             x=x_top, y=y_top + 6.0, x2=x_bot, y2=y_bot - 6.0,
             label=cc_text, role="coupling", stage=stage,
             meta=(("between", (top_row, bot_row)),
-                  ("slanted", abs(x_top - x_bot) > 0.5), ("zoom", True)),
+                  ("slanted", slanted), ("label_left", cc_label_left), ("zoom", True)),
         ))
 
     # Secondary (outer) coupling stubs in zoom when that neighbor has an outer aggressor.
     stub_h = max(14.0, min(20.0, z_row_gap * 0.24))
     stub_meta: tuple[tuple[str, object], ...] = (("short_label", "Cc \u00b7 secondary"),)
+    right_stub_meta = stub_meta
     if data.right_has_outer and "right" in zoom_far_caps:
         # The stub under the right lane sits among that lane's ground caps.
         room = zoom_far_caps["right"] - zoom_anchors["right"] - 16.0
         stub_meta = (*stub_meta, ("label_room", room))
+        right_stub_meta = (*stub_meta, ("label_left", room < 78.0))
     if data.left_has_outer:
         lx = zoom_anchors["left"]
         items.append(SceneItem(
@@ -1537,7 +1562,7 @@ def build_schematic_scene(
             x2=rx, y2=min(zoom_y0 + zoom_h - 6.0, z_y_right + stub_h),
             label=f"{cc_text} \u00b7 secondary", role="outer_coupling", stage=stage,
             meta=(("between", ("right", "outer_right")), ("outer_stub", True), ("zoom", True),
-                  *stub_meta),
+                  *right_stub_meta),
         ))
 
     return SchematicScene(
@@ -2070,11 +2095,18 @@ def draw_schematic(
                         and QFontMetrics(f_tiny).horizontalAdvance(text)
                         > cast(float, meta["label_room"])):
                     text = str(meta["short_label"])
-                painter.drawText(
-                    QRectF(cx + plate_half + 5.0, cy - 9.0, 140.0, 18.0),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    text,
-                )
+                if meta.get("label_left"):
+                    painter.drawText(
+                        QRectF(cx - plate_half - 145.0, cy - 9.0, 140.0, 18.0),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                        text,
+                    )
+                else:
+                    painter.drawText(
+                        QRectF(cx + plate_half + 5.0, cy - 9.0, 140.0, 18.0),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        text,
+                    )
 
     # 3. Wires, resistors, ground caps, shield wires, omissions, static0 ties
     for item in scene.items:
@@ -2342,7 +2374,11 @@ def draw_schematic(
                 # Single-line compact label so 5 lanes never overlap in short widgets.
                 painter.setPen(col)
                 painter.setFont(f_main)
-                combined = f"{item.label} \u00b7 {item.sublabel}"
+                combined = fm_main.elidedText(
+                    f"{item.label} \u00b7 {item.sublabel}",
+                    Qt.TextElideMode.ElideRight,
+                    int(max(20.0, item.width)),
+                )
                 text_over_lines(
                     QRectF(item.x, item.y - lh_main / 2.0, item.width + 2.0, lh_main),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
