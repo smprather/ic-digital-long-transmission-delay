@@ -500,12 +500,9 @@ class _Slider(QSlider):
         painter.setBrush(groove)
         painter.drawRoundedRect(QRectF(3.0, y - 2.0, self.width() - 6.0, 4.0), 2.0, 2.0)
         # The pointer faces the ticks painted immediately below this widget.
+        # Keep the groove uniform on both sides of the handle (these are
+        # parameter selectors, not volume/fill controls).
         x = self.tick_x(self.value())
-        if enabled and theme.slider_groove_active != theme.slider_groove:
-            painter.setBrush(QColor(theme.slider_groove_active))
-            width = max(0.0, x - 3.0)
-            if width > 0:
-                painter.drawRoundedRect(QRectF(3.0, y - 2.0, width, 4.0), 2.0, 2.0)
         half, base, shoulder = 7.0, y - 8.0, y + 1.0
         arrow = [QPointF(x, y + 10.0), QPointF(x + half, shoulder),
                  QPointF(x + half, base), QPointF(x - half, base),

@@ -632,7 +632,7 @@ _RACING_COLORS = {
     "tab_hover_fg": "#f1f5ff",
     "slider_handle": "#fdd900",
     "slider_groove": "#34466f",
-    "slider_groove_active": "#8793b0",
+    "slider_groove_active": "#34466f",
     "check_indicator": "#fdd900",
     "focus_ring": "#fdd900",
     "focus_text": "#fdd900",

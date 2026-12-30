@@ -193,6 +193,8 @@ def test_longhaul_tokens_and_stylesheet_are_unchanged():
     assert longhaul.slider_handle == longhaul.accent
     assert longhaul.slider_groove == longhaul.border
     assert longhaul.slider_groove_active == longhaul.border
+    for theme in THEMES.values():
+        assert theme.slider_groove_active == theme.slider_groove
     assert longhaul.check_indicator == longhaul.accent
     assert (longhaul.focus_ring, longhaul.focus_text) == (
         longhaul.accent, longhaul.accent)
