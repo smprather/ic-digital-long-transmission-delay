@@ -2207,23 +2207,21 @@ def draw_schematic(
                     tx = min(max(item.x + 2.0, tx), item.x2 - tw - 2.0)
                 elif side == "down":
                     tx = max(item.x + 2.0, min(item.x2 - tw - 2.0, tx))
-                bottom_y = item.y - 7.0
-                if sub_text:
-                    painter.setFont(f_tiny)
-                    painter.setPen(colors.muted)
-                    painter.drawText(
-                        QRectF(tx, bottom_y - sub_h, tw, sub_h),
-                        Qt.AlignmentFlag.AlignCenter,
-                        sub_text,
-                    )
-                    bottom_y -= sub_h
                 if item.label:
                     painter.setFont(f_small)
                     painter.setPen(colors.ink)
                     painter.drawText(
-                        QRectF(tx, bottom_y - lbl_h, tw, lbl_h),
+                        QRectF(tx, item.y - 6.0 - lbl_h, tw, lbl_h),
                         Qt.AlignmentFlag.AlignCenter,
                         item.label,
+                    )
+                if sub_text:
+                    painter.setFont(f_tiny)
+                    painter.setPen(colors.muted)
+                    painter.drawText(
+                        QRectF(tx, item.y + 7.0, tw, sub_h),
+                        Qt.AlignmentFlag.AlignCenter,
+                        sub_text,
                     )
 
         elif item.kind == "resistor" and item.x2 is not None and item.y2 is not None:
