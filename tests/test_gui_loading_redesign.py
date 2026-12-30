@@ -55,7 +55,7 @@ def test_solve_sections_and_plane_rows(qtbot, pdk, tmp_path):
     w = _window(qtbot, pdk, tmp_path)
     headings = _headings(w.settings_scroll.widget())
     wanted = ["Inputs", "Geometry", "Neighbor Routes", "Below", "Above", "Pre-driver & Load", "Supply",
-              "Decoupling Cap Cells"]
+              "Decoupling Cap"]
     assert [headings.index(name) for name in wanted] == sorted(
         headings.index(name) for name in wanted)
     assert w.below_check.text() == "Metal below"
@@ -188,7 +188,7 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     headings = _headings(tab.fixed_content)
     # The Solve tab's section order, Inputs to Supply.
     assert headings[:8] == ["Inputs", "Geometry", "Neighbor Routes", "Below", "Above",
-                            "Pre-driver & Load", "Supply", "Decoupling Cap Cells"]
+                            "Pre-driver & Load", "Supply", "Decoupling Cap"]
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
     assert tab.side_routes.toolTip() == SIDE_HELP
@@ -385,7 +385,7 @@ def test_shared_setting_labels_and_side_help_are_used(qtbot, pdk, tmp_path):
     labels = {label.text() for label in w.findChildren(QLabel)}
     checks = {check.text() for check in w.findChildren(QCheckBox)}
     assert {"Metal below", "Metal above"} <= checks
-    assert {"Below scale", "Above scale"} <= labels
+    assert {"Density", "Scale"} <= labels
     assert setting_label("below_scale") == "Below scale"
     for tab in (w, w.optimize_tab, w.sweep_tab):
         assert tab.side_routes.toolTip() == SIDE_HELP

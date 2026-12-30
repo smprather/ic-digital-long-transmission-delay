@@ -515,10 +515,10 @@ class MainWindow(QMainWindow):
         self.below_metal_check = self.below_check
         grid.addWidget(self.below_plane, primary.take(), 0, 1, GRID_COLUMNS)
         self.below_density_slider = FloatSlider(
-            setting_label("below_density"), "", cfg.below_density, grid,
+            "Density", "", cfg.below_density, grid,
             primary.take(), editable_max=False, editable_value=False)
         self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
-        self.below_scale_slider = FloatSlider(setting_label("below_scale"), "×",
+        self.below_scale_slider = FloatSlider("Scale", "×",
                                               cfg.below_scale, grid, primary.take())
         self.below_scale_slider.setToolTip(BELOW_SCALE_HELP)
 
@@ -531,10 +531,10 @@ class MainWindow(QMainWindow):
         self.above_metal_check = self.above_check
         grid.addWidget(self.above_plane, primary.take(), 0, 1, GRID_COLUMNS)
         self.above_density_slider = FloatSlider(
-            setting_label("above_density"), "", cfg.above_density, grid,
+            "Density", "", cfg.above_density, grid,
             primary.take(), editable_max=False, editable_value=False)
         self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
-        self.above_scale_slider = FloatSlider(setting_label("above_scale"), "×",
+        self.above_scale_slider = FloatSlider("Scale", "×",
                                               cfg.above_scale, grid, primary.take())
         self.above_scale_slider.setToolTip(ABOVE_SCALE_HELP)
 
@@ -555,7 +555,7 @@ class MainWindow(QMainWindow):
         self._refresh_end_load_label(start.vth)
 
         self._section(primary, "Supply")
-        self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
+        self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "Ω",
                                          cfg.supply_pin_ohms, grid, primary.take(),
                                          editable_value=False)
         self.vdd_boost_slider = FloatSlider(
@@ -567,7 +567,7 @@ class MainWindow(QMainWindow):
         self.vdd_boost_voltage_label.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
         self._labelled_row(primary, "", self.vdd_boost_voltage_label)
         self._update_vdd_boost_voltage()
-        self._section(primary, "Decoupling Cap Cells")
+        self._section(primary, "Decoupling Cap")
         decap_names = catalog.decap_names() if hasattr(catalog, "decap_names") else ()
         decap_max = int(getattr(cfg, "decap_count_max", 0))
         self.decap_combo = QComboBox()
@@ -581,23 +581,23 @@ class MainWindow(QMainWindow):
         self.decap_combo.setToolTip(
             "Decap cell instantiated per stage across the driver's instance-side VDD/VSS rails"
         )
-        self._labelled_row(primary, setting_label("decap_cell"), self.decap_combo)
+        self._labelled_row(primary, "Cell", self.decap_combo)
         self.decap_count_slider = FloatSlider(
-            setting_label("decap_count"), "",
+            "Count / stage", "",
             Range(float(start.decap_count), 0.0, float(max(1, decap_max)), 1.0),
             grid, primary.take(), editable_max=False, editable_value=False)
         self.decap_count_slider.setValue(float(start.decap_count), preserve_exact=True)
         decap_pin_rng = getattr(
             cfg, "decap_pin_ohms", Range(0.0, 0.0, 500.0, 50.0))
         self.decap_pin_slider = FloatSlider(
-            setting_label("decap_pin_ohms"), "ohm", decap_pin_rng,
+            "Series R", "Ω", decap_pin_rng,
             grid, primary.take(), editable_value=False)
         self.decap_pin_slider.setValue(
             float(start.decap_pin_ohms), preserve_exact=True)
         self.decap_pin_slider.setToolTip(
             "VDD and VSS resistance between the driver and each decap cell instance"
         )
-        self.decap_neighbors_check = QCheckBox("Add decaps to neighbor routes too")
+        self.decap_neighbors_check = QCheckBox("Include neighbor routes")
         self.decap_neighbors_check.setChecked(start.decap_neighbors)
         self.decap_neighbors_check.setToolTip(
             "When checked, instantiate decaps on active neighbor and outer stages as well as the victim"
@@ -723,19 +723,16 @@ class MainWindow(QMainWindow):
         self.save_now_button.setEnabled(False)
         self.save_now_button.setToolTip("Load a file or use Save as first")
         self.save_now_button.clicked.connect(self.save_now)
-        self.save_button = QPushButton("Save as...")
+        self.save_button = QPushButton("Save as…")
         self.save_button.clicked.connect(self._save_dialog)
-        self.load_button = QPushButton("Load...")
+        self.load_button = QPushButton("Load…")
         self.load_button.clicked.connect(self._load_dialog)
-        self.netlist_button = QPushButton("View netlist")
-        self.netlist_button.setEnabled(False)
-        self.netlist_button.clicked.connect(self._view_netlist)
-        self.export_schematic_button = QPushButton("Export schematic...")
+        self.export_schematic_button = QPushButton("Export schematic…")
         self.export_schematic_button.setEnabled(False)
         self.export_schematic_button.setToolTip(
             "Export the route schematic as a presentation-ready SVG or PNG.")
         self.export_schematic_button.clicked.connect(self._export_schematic_dialog)
-        self.export_report_button = QPushButton("Export HTML report...")
+        self.export_report_button = QPushButton("Export HTML report…")
         self.export_report_button.setEnabled(False)
         self.export_report_button.setToolTip(
             "Export a self-contained HTML report with inputs, results, waveform, "
@@ -808,7 +805,7 @@ class MainWindow(QMainWindow):
 
         self.bottom_bar = bottom_bar(
             self.save_now_button, self.save_button, self.load_button,
-            (self.copy_text_button, self.copy_json_button, self.netlist_button,
+            (self.copy_text_button, self.copy_json_button,
              self.export_schematic_button, self.export_report_button),
             self.status_label)
         central_column.addLayout(self.bottom_bar)
@@ -2327,9 +2324,10 @@ class MainWindow(QMainWindow):
         has_current = self._accepted is not None and self._accepted_request is not None
         self.copy_text_button.setEnabled(has_current)
         self.copy_json_button.setEnabled(has_current)
-        self.netlist_button.setEnabled(
-            result is not None and result.status == "met" and result.probe is not None
-            and self.jobs.job(SOLVE) is None)
+        if self.netlist_view.pop_out_button is not None:
+            self.netlist_view.pop_out_button.setEnabled(
+                result is not None and result.status == "met"
+                and result.probe is not None and self.jobs.job(SOLVE) is None)
         self.export_schematic_button.setEnabled(self.diagram.data is not None)
         self.export_report_button.setEnabled(
             has_current and self.jobs.job(SOLVE) is None)

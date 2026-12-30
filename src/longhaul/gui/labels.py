@@ -35,9 +35,9 @@ SETTING_UNITS = {
     "max_tran_ns": "ns",
     "width_factor": "× min",
     "spacing_factor": "× min",
-    "supply_pin_ohms": "ohm",
+    "supply_pin_ohms": "Ω",
     "vdd_boost_pct": "%",
-    "decap_pin_ohms": "ohm",
+    "decap_pin_ohms": "Ω",
 }
 
 _LAYER_RULE_LABELS = {
@@ -97,8 +97,8 @@ def vdd_boost_readout(liberty_v: float, boost_pct: float) -> str:
 
 
 def vdd_boost_tooltip(liberty_v: float) -> str:
-    """Explain how VDD boost compensates for supply_pin_ohms IR drop."""
-    return (f"Ideal supply source before supply_pin_ohms IR drop. Liberty tables "
+    """Explain how VDD boost compensates for Supply R IR drop."""
+    return (f"Ideal supply source before Supply R IR drop. Liberty tables "
             f"are characterized with an ideal supply at {liberty_v:g} V "
             "(representing the cell rail after IR drop), so boosting the source "
             f"compensates for series IR drop while Liberty data is read directly at "

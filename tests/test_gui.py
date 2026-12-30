@@ -1017,7 +1017,7 @@ def test_the_waveform_tab_plots_both_windows(qtbot, gui_tech, tmp_path):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     ax = w.wave_axes
     assert len(ax.lines) >= 2
-    assert ax.get_ylabel() == "Victim (V)" and w.side_axes.get_ylabel() == "Side routes (V)"
+    assert ax.get_ylabel() == "Victim (V)" and w.side_axes.get_ylabel() == "Neighbor routes (V)"
     assert w.side_axes.get_xlabel() == "Time (ns)"
     # Node A and node B are told apart by line style as well as by colour.
     assert _lines(ax, "trace:victim:A")[0].get_linestyle() == "--"
@@ -2989,8 +2989,8 @@ def test_save_is_gray_until_a_file_is_loaded_then_overwrites_it(
     w = window(qtbot, gui_tech)
     assert not w.save_now_button.isEnabled()
     assert w.save_now_button.text() == "Save"
-    assert w.save_button.text() == "Save as..."
-    assert w.load_button.text() == "Load..."
+    assert w.save_button.text() == "Save as…"
+    assert w.load_button.text() == "Load…"
     assert w.save_now_button.toolTip() == "Load a file or use Save as first"
     path = _write_solve_file(tmp_path / "solve.toml")
     monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName",
@@ -3137,7 +3137,7 @@ def test_every_tab_has_the_same_bottom_bar(qtbot, gui_tech):
         bar = tab.bottom_bar
         assert isinstance(bar, QHBoxLayout)
         assert [bar.itemAt(i).widget().text() for i in range(3)] == [
-            "Save", "Save as...", "Load..."]
+            "Save", "Save as…", "Load…"]
         assert bar.itemAt(bar.count() - 1).widget() is status
         assert bar.stretch(bar.count() - 1) == 1
 

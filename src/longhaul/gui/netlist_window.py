@@ -72,7 +72,7 @@ class NetlistView(QWidget):
         self.copy_button = QPushButton("Copy")
         self.copy_button.setEnabled(False)
         self.copy_button.clicked.connect(self._copy)
-        self.save_button = QPushButton("Save As...")
+        self.save_button = QPushButton("Save as…")
         self.save_button.setEnabled(False)
         self.save_button.clicked.connect(self._save_as)
         self.pop_out_button: QPushButton | None = None

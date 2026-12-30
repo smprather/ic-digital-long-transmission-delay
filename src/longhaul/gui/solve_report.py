@@ -371,7 +371,7 @@ def _input_groups(
         ("Liberty nominal VDD", f"{pvt.voltage:.4g} V", None),
         ("VDD boost", boost_text, None),
         ("Applied source VDD", f"{vdd_applied:.4g} V", None),
-        ("Supply pin R", f"{route.supply_pin_ohms:g} ohm",
+        ("Supply R", f"{route.supply_pin_ohms:g} Ω",
          "Series resistance per repeater supply rail for self-IR-drop measurement"),
         ("IR drop window", f"{cfg.ir_window_start_pct:g}% – {cfg.ir_window_end_pct:g}%",
          "Output-voltage transition window over which cell-pin VDD drop is sampled"),
@@ -397,7 +397,7 @@ def _input_groups(
             decap_val = str(route.decap_count)
         supply_rows.append(("Decaps / stage", decap_val,
                             "Per-stage decoupling capacitors tied across the instance VDD/VSS rails"))
-        supply_rows.append(("Decap R", f"{route.decap_pin_ohms:g} ohm",
+        supply_rows.append(("Decap R", f"{route.decap_pin_ohms:g} Ω",
                             "VDD/VSS series resistance between the driver and each decap instance"))
         supply_rows.append(("Decap scope",
                             "Victim and neighbors" if route.decap_neighbors else "Victim route only",
@@ -433,7 +433,7 @@ def _input_groups(
     if lpe_sources:
         lpe_text = f"{', '.join(lpe_sources)}; reduce={cfg.reduce_algorithm}"
         lpe_detail = (f"algorithm={cfg.reduce_algorithm}, tau={cfg.reduce_tau:g} s, "
-                      f"max_fill={cfg.reduce_max_fill}, r_threshold={cfg.reduce_r_threshold:g} ohm, "
+                      f"max_fill={cfg.reduce_max_fill}, r_threshold={cfg.reduce_r_threshold:g} Ω, "
                       f"short_body_to_rail={cfg.reduce_short_body_to_rail}")
     else:
         lpe_text = "Schematic netlists (no LPE)"

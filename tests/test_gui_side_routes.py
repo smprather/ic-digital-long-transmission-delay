@@ -179,7 +179,7 @@ def test_the_side_editor_offers_neighbor_timing(qtbot):
         [TIMING_LABELS[t] for t in TIMINGS]
     assert [editor.timing_combo.itemData(i)
             for i in range(editor.timing_combo.count())] == list(TIMINGS)
-    assert "Neighbor timing" in [w.text() for w in editor.findChildren(QLabel)]
+    assert "Timing" in [w.text() for w in editor.findChildren(QLabel)]
     assert editor.timing_combo.toolTip() == (
         "Launched together: every route starts at A at the same time and the "
         "simulation decides where the edges meet. This is the real answer for a "

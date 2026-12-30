@@ -471,7 +471,7 @@ def draw_solve_waveform(
             label._delay_label = delay_labels[edge]
     ax.set_ylabel("Victim (V)")
     side_ax.set_xlabel(f"Time ({x_unit})")
-    side_ax.set_ylabel("Side routes (V)")
+    side_ax.set_ylabel("Neighbor routes (V)")
     fit_legend(figure, style)
     if notes:
         ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",

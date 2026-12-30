@@ -299,7 +299,7 @@ class RangePopup(QFrame):
         layout.addLayout(fields)
         self.shown_label = QLabel(self._shown_text(data))
         layout.addWidget(self.shown_label)
-        self.keep_missing = QCheckBox("keep rows with no value")
+        self.keep_missing = QCheckBox("Keep rows with no value")
         if current is not None:
             self.keep_missing.setChecked(current.keep_missing)
         layout.addWidget(self.keep_missing)

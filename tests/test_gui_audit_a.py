@@ -154,9 +154,9 @@ def test_setting_names_and_section_headings_are_shared(win):
     win.show()
     labels = {label.text() for label in win.findChildren(type(win.summary_label))}
     assert {"Length", "Vth", "Family", "Drive", "Routing layer", "Max transition",
-            "Width", "Spacing", "Below density", "Above density", "Below scale",
-            "Above scale", "Via cuts", "Supply R"} <= labels
-    assert "Cell" not in labels and "Max tran" not in labels
+            "Width", "Spacing", "Density", "Scale", "Via cuts", "Supply R",
+            "Cell", "Count / stage", "Series R"} <= labels
+    assert "Max tran" not in labels
     # The unit sits outside the value box, never inside it.
     assert win.width_slider._readout.text() == "1.0"
     assert win.width_slider._unit_label.text() == "× min"

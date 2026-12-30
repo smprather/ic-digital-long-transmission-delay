@@ -192,8 +192,8 @@ RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every
 MEASUREMENT_COLUMNS = ("Rank", "Stages", "Late variation delay (ps)",
                        "IR drop (%)", "Energy (pJ)", "Area (µm²)", "Objective",
                        "Window (ps)", "Base delay (ps)",
-                       "Delay / length (ps/mm)", "Sigma early (ps)",
-                       "Sigma late (ps)")
+                       "Delay / length (ps/mm)", "Early sigma (ps)",
+                       "Late sigma (ps)")
 _PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor",
                        "spacing_factor", "shielded")
 _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
@@ -460,9 +460,9 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
         _time_column("Window", "window_s", lambda v: v.window_s, views),
         _time_column("Base delay", "delay_base_s", lambda v: v.delay_base_s, views),
         _delay_per_length_column(),
-        _time_column("Sigma early", "sigma_early_s",
+        _time_column("Early sigma", "sigma_early_s",
                      lambda v: v.sigma_early_s, views, heat=False),
-        _time_column("Sigma late", "sigma_late_s",
+        _time_column("Late sigma", "sigma_late_s",
                      lambda v: v.sigma_late_s, views, heat=False),
     ))
     for knob in _TRAILING_KNOB_ORDER:
@@ -1397,16 +1397,16 @@ class OptimizeTab(QWidget):
             "one_above" if supports_planes else "none",
             sentinel_available=True, default="one_above")
         self.below_density_slider = FloatSlider(
-            setting_label("below_density"), "", tech.cfg.below_density,
+            "Density", "", tech.cfg.below_density,
             editable_max=False, editable_value=False)
         self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
         self.above_density_slider = FloatSlider(
-            setting_label("above_density"), "", tech.cfg.above_density,
+            "Density", "", tech.cfg.above_density,
             editable_max=False, editable_value=False)
         self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
         self.via_slider = ChoiceSlider(
             setting_label("via_cuts"), [str(cut) for cut in tech.cfg.via_cut_choices])
-        self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
+        self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "Ω",
                                          tech.cfg.supply_pin_ohms,
                                          editable_value=False)
         self.vdd_boost_slider = FloatSlider(
@@ -1435,19 +1435,19 @@ class OptimizeTab(QWidget):
             "Decap cell instantiated per stage across the driver's instance-side VDD/VSS rails"
         )
         self.decap_count_slider = FloatSlider(
-            setting_label("decap_count"), "",
+            "Count / stage", "",
             Range(float(decap_default_count), 0.0, float(max(1, decap_max)), 1.0),
             editable_max=False, editable_value=False)
         self.decap_count_slider.setValue(float(decap_default_count), preserve_exact=True)
         decap_pin_rng = getattr(
             tech.cfg, "decap_pin_ohms", Range(0.0, 0.0, 500.0, 50.0))
         self.decap_pin_slider = FloatSlider(
-            setting_label("decap_pin_ohms"), "ohm", decap_pin_rng,
+            "Series R", "Ω", decap_pin_rng,
             editable_value=False)
         self.decap_pin_slider.setToolTip(
             "VDD and VSS resistance between the driver and each decap cell instance"
         )
-        self.decap_neighbors_check = QCheckBox("Add decaps to neighbor routes too")
+        self.decap_neighbors_check = QCheckBox("Include neighbor routes")
         self.decap_neighbors_check.setToolTip(
             "When checked, instantiate decaps on active neighbor and outer stages as well as the victim"
         )
@@ -1456,10 +1456,10 @@ class OptimizeTab(QWidget):
             self.decap_pin_slider.setEnabled(False)
             self.decap_neighbors_check.setEnabled(False)
         self.below_scale_slider = FloatSlider(
-            setting_label("below_scale"), "×", tech.cfg.below_scale,
+            "Scale", "×", tech.cfg.below_scale,
             editable_value=False)
         self.above_scale_slider = FloatSlider(
-            setting_label("above_scale"), "×", tech.cfg.above_scale,
+            "Scale", "×", tech.cfg.above_scale,
             editable_value=False)
         self.below_scale_slider.setToolTip(BELOW_SCALE_HELP)
         self.above_scale_slider.setToolTip(ABOVE_SCALE_HELP)
@@ -1535,9 +1535,9 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.supply_slider)
         content_layout.addWidget(self.vdd_boost_slider)
         content_layout.addWidget(self.vdd_boost_voltage_label)
-        content_layout.addWidget(SectionHeading("Decoupling Cap Cells"))
+        content_layout.addWidget(SectionHeading("Decoupling Cap"))
         content_layout.addLayout(labelled_row(
-            setting_label("decap_cell"), self.decap_combo,
+            "Cell", self.decap_combo,
             label_width=fixed_label_w))
         content_layout.addWidget(self.decap_count_slider)
         content_layout.addWidget(self.decap_pin_slider)
@@ -1631,8 +1631,8 @@ class OptimizeTab(QWidget):
         self.save_now_button = QPushButton("Save")
         self.save_now_button.setEnabled(False)
         self.save_now_button.setToolTip("Load a file or use Save as first")
-        self.save_button = QPushButton("Save as...")
-        self.load_button = QPushButton("Load...")
+        self.save_button = QPushButton("Save as…")
+        self.load_button = QPushButton("Load…")
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copy_from_main)
@@ -2502,7 +2502,7 @@ class OptimizeTab(QWidget):
                  f"spacing ×{format_value(base_route.spacing_factor)}",
                  below_txt, above_txt,
                  gui_format.count_noun(fixed["via_cuts"], "cut"),
-                 f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
+                 f"supply {format_value(fixed['supply_pin_ohms'])} Ω",
                  f"side routes {side_desc}",
                  f"pre-driver {fixed['predriver'] or 'default'}",
                  "end load on"]
@@ -2513,7 +2513,7 @@ class OptimizeTab(QWidget):
             decap_label = decap.name if decap is not None else (fixed["decap_cell"] or "auto")
             decap_msg = f"decap {fixed['decap_count']}×{decap_label}"
             if fixed["decap_pin_ohms"] > 0:
-                decap_msg += f" ({format_value(fixed['decap_pin_ohms'])} ohm)"
+                decap_msg += f" ({format_value(fixed['decap_pin_ohms'])} Ω)"
             if fixed["decap_neighbors"]:
                 decap_msg += " on victim + neighbors"
             parts.append(decap_msg)
@@ -4590,8 +4590,8 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("IR drop", "n/a %" if ir_drop is None else f"{ir_drop:.2f} %"),
         ("Base delay", _shown(base, "delay")),
         ("Window", _shown(view.window_s, "window")),
-        ("Sigma early", _shown(view.sigma_early_s, "delay")),
-        ("Sigma late", _shown(view.sigma_late_s, "delay")),
+        ("Early sigma", _shown(view.sigma_early_s, "delay")),
+        ("Late sigma", _shown(view.sigma_late_s, "delay")),
         ("Delay / length",
          f"n/a {delay_per_mm_unit}" if per_mm is None
          else f"{per_mm:.{delay_per_mm_decimals}f} {delay_per_mm_unit}"),
@@ -4626,7 +4626,7 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         (setting_label("predriver"), r.predriver or "default"),
         ("End load", end_load_name or "on"),
         (setting_label("via_cuts"), f"{r.via_cuts}"),
-        (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
+        (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} Ω"),
         (setting_label("length_um"), gui_format.format_route_length(r.length_um)),
     ]
     if r.vdd_boost_pct != 0:
@@ -4635,7 +4635,7 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
     if r.decap_count > 0:
         fixed.append((setting_label("decap_cell"), r.decap_cell or "auto"))
         fixed.append((setting_label("decap_count"), f"{r.decap_count}"))
-        fixed.append((setting_label("decap_pin_ohms"), f"{r.decap_pin_ohms:g} ohm"))
+        fixed.append((setting_label("decap_pin_ohms"), f"{r.decap_pin_ohms:g} Ω"))
         fixed.append((setting_label("decap_neighbors"),
                       "Victim and neighbors" if r.decap_neighbors else "Victim route only"))
     live = measured + [(label, value) for knob, label, value in knobs if knob in free]

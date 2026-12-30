@@ -1665,7 +1665,7 @@ The Racing theme:
 
 **Load…**, **Save** and **Save as…** act on the current tab and use the
 standard Open, Save and Save As shortcuts. Each tab's bottom bar has the same
-Save, Save as... and Load... buttons.
+Save, Save as… and Load… buttons.
 
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
@@ -1798,8 +1798,8 @@ is drawn in two stacked parts, **Overview** on top and **Zoom** below it:
   **no design meets the limit** when no stage count was tried; it never reads
   awaiting after a result has arrived.
 
-**Export schematic...** in the Solve tab's bottom bar (beside Copy text, Copy
-JSON and View netlist; enabled once a schematic is shown) exports the current
+**Export schematic…** in the Solve tab's bottom bar (beside Copy text and Copy
+JSON; enabled once a schematic is shown) exports the current
 schematic — overview plus the currently zoomed stage, with its heading and
 facts line — as a presentation-ready slide. The save dialog offers four
 filters, **SVG — dark theme**, **SVG — light theme**, **PNG — dark theme**
@@ -1811,8 +1811,8 @@ saving** is checked by default, remembers its choice for the rest of the
 session, and launches the exported SVG or PNG in the desktop's default viewer;
 the status bar then reports a clickable `file://` link to the written file.
 
-**Export HTML report...** in the Solve tab's bottom bar (beside Copy text, Copy
-JSON, View netlist and Export schematic...; enabled whenever there is a current
+**Export HTML report…** in the Solve tab's bottom bar (beside Copy text, Copy
+JSON and Export schematic…; enabled whenever there is a current
 result and no solve is running) writes a single self-contained offline HTML
 report. The Save As dialog offers two filters, **HTML report — dark theme
 (*.html)** and **HTML report — light theme (*.html)**, choosing the report's
@@ -1899,25 +1899,25 @@ Per-stage measurements are no longer a chart: they stay in the result data, in
 `probe.stage_delay_rise_s`, `probe.stage_delay_fall_s`) and in the CLI exports.
 
 **Copy text** and **Copy JSON** put the current result's text rendering and its
-JSON on the clipboard. **Save**, **Save as...** and **Load...** write and read
+JSON on the clipboard. **Save**, **Save as…** and **Load…** write and read
 the Solve file (see [Solve file](#solve-file)): every route field the tab shows,
 Max transition, sigma and the neighbor settings as entered. **Save**
 writes the tab's current file, overwriting it without asking, and is grayed out
-until there is one (from Load, Save as..., or a file opened with the window).
-**Save as...** writes to a chosen file and makes it current; **Load...** reads
+until there is one (from Load, Save as…, or a file opened with the window).
+**Save as…** writes to a chosen file and makes it current; **Load…** reads
 a file and makes it current. The Sweep and Optimize tabs use the same three
 buttons and rules. **File > Reload config** reopens each tab's current file,
 including a file loaded or saved as in the tab.
 
-**View netlist**, enabled once a solve meets its limit, opens a non-modal
-window with the top-level SPICE deck(s) the solved design's chosen probe
-simulates, rebuilt through the active simulator's
-own deck builder with the include/lib paths a real run uses (not read from the
-probe cache, whose farm staging paths may be gone). The deck explains
-itself: comments give the route, corner, input ramp and stop time, what each
-block of elements is, and what every measurement means. The window is titled
-with the solved design — not the current controls — and shows the simulator,
-edge and probe key under the text; **Save As...** writes the
+The **SPICE Netlist** tab (beside Results and Waveforms) shows the top-level
+SPICE deck(s) the solved design's chosen probe simulates, rebuilt through the
+active simulator's own deck builder with the include/lib paths a real run uses
+(not read from the probe cache, whose farm staging paths may be gone). The deck
+explains itself: comments give the route, corner, input ramp and stop time, what
+each block of elements is, and what every measurement means. **Pop out**
+(enabled once a solve meets its limit) opens the same view in a non-modal window
+titled with the solved design — not the current controls — and shows the
+simulator, edge and probe key under the text; **Save as…** writes the
 visible deck byte for byte. The stop time in a rebuilt deck is the cycle's
 fixed stop (the quiet window plus two periods). If the technology has changed since the solve (a
 reloaded config, or a result loaded from elsewhere), the window still shows the
@@ -1949,8 +1949,8 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   or pick it beside **Enlarge**, to open it enlarged in its own window; the
   Enlarge picker is disabled with the placeholder **Plot** until plots exist.
 - The run is recorded under the run directory's `sweeps` folder, like the CLI.
-- **Save**, **Save as...** and **Load...** write and read a sweep file;
-  **Export...** copies `points.csv` and `sweep.toml` and writes a PNG per output
+- **Save**, **Save as…** and **Load…** write and read a sweep file;
+  **Export…** copies `points.csv` and `sweep.toml` and writes a PNG per output
   and `index.html`.
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
@@ -1969,7 +1969,7 @@ table, since that table lists only what a sweep can vary.
   (visible, greyed out), never hidden; only the period still applies.
 - **Neighbor switching group** (disabled when shielded): **Mode** (`same`,
   `opposite` or `static0`), **Phase lag** (degrees, 0 to 180), **Stagger**
-  (0 to 0.5 of a stage), and **Neighbor timing** (`launched` or `aligned`).
+  (0 to 0.5 of a stage), and **Timing** (`launched` or `aligned`).
   Switching neighbors also get an outer route; aligned timing re-triggers each
   neighbor and outer-route repeater from a copy of the victim's same-stage
   signal (inverted for opposite polarity) and needs phase and stagger at 0 on
@@ -2634,7 +2634,7 @@ A wider search over family, drive, width and routing layer fills the scatter plo
 - **N sigma** is in the fixed parameters group and applies to this study; it is
   saved in the problem file, re-derives from cached probe sigmas, and is not an
   optimizer knob. The Solve and Sweep tabs each have their own N sigma control.
-- **Save**, **Save as...** and **Load...** write and read the problem file.
+- **Save**, **Save as…** and **Load…** write and read the problem file.
 
 Each results-table header except **Rank** has a small funnel. Clicking it opens
 a filter for that column: a checklist with row counts for a discrete column

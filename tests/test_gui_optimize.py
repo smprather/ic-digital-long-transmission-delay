@@ -640,7 +640,7 @@ def test_hover_text_lists_every_live_parameter(win):
     view = scored_view(problem, [a_row(tab._route())], {"delay": 2e-9})[0]
     card = hover_card(view, problem, True, ("Late variation delay", "Energy"))
     text = card.text()
-    for field in ("Late variation delay", "Base delay", "Window", "Sigma early", "Sigma late",
+    for field in ("Late variation delay", "Base delay", "Window", "Early sigma", "Late sigma",
                   "Energy", "Area", "Stages", "Max transition", "Width", "Spacing",
                   "Below / above", "Vth", "Supply R", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
@@ -918,7 +918,7 @@ def test_side_routes_sit_in_the_same_layer_section(win):
                 if isinstance(layout.itemAt(i).widget(), SectionHeading)]
     assert [text for _i, text in headings] == [
         "Inputs", "Geometry", "Neighbor Routes", "Below", "Above", "Pre-driver & Load",
-        "Supply", "Decoupling Cap Cells"]
+        "Supply", "Decoupling Cap"]
     index = next(i for i, text in headings if text == "Neighbor Routes")
     assert layout.itemAt(index + 1).widget() is tab.side_routes
 
@@ -1768,8 +1768,8 @@ def _plot_window(qtbot, pdk, tmp_path, free=()):
 def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
-    assert {"Stages", "Base delay (ns)", "Late variation delay (ns)", "Window (ps)", "Sigma early (ps)",
-            "Sigma late (ps)", "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)", "Objective"} <= options
+    assert {"Stages", "Base delay (ns)", "Late variation delay (ns)", "Window (ps)", "Early sigma (ps)",
+            "Late sigma (ps)", "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)", "Objective"} <= options
     assert "Routing layer" not in options  # categorical columns are not axes
 
     tab.x_combo.setCurrentText("Delay / length (ps/mm)")
@@ -3200,8 +3200,8 @@ def test_save_is_gray_until_a_file_is_loaded_then_overwrites_it(
     win.main_tabs.setCurrentIndex(2)
     assert not tab.save_now_button.isEnabled()
     assert tab.save_now_button.text() == "Save"
-    assert tab.save_button.text() == "Save as..."
-    assert tab.load_button.text() == "Load..."
+    assert tab.save_button.text() == "Save as…"
+    assert tab.load_button.text() == "Load…"
     assert tab.save_now_button.toolTip() == "Load a file or use Save as first"
     path = _write_problem(tmp_path / "opt.toml")
     monkeypatch.setattr(optimize_tab_module.QFileDialog, "getOpenFileName",
@@ -3451,7 +3451,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
         "Rank", "Stages", "Late variation delay", "IR drop", "Energy",
         "Area", "Signal pitch", "Cell area / mm", "Route area / mm",
         "Objective", "Window", "Base delay", "Delay / length",
-        "Sigma early", "Sigma late",
+        "Early sigma", "Late sigma",
     ]
 
     tab.below_combo.setCurrentText("one_below")
@@ -3468,7 +3468,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
         "Stages", "Late variation delay", "IR drop", "Energy", "Area",
         "Signal pitch", "Cell area / mm", "Route area / mm",
         "Objective", "Window", "Base delay", "Delay / length",
-        "Sigma early", "Sigma late", "Max transition", "Vth",
+        "Early sigma", "Late sigma", "Max transition", "Vth",
     ]
 
     window = tab.window()

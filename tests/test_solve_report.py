@@ -258,7 +258,7 @@ def test_met_solve_report_sections_inputs_results_svgs_and_netlist(qapp, pdk, tm
     assert "launched" in inputs_html
     assert "20 ns" in inputs_html
     assert "+5 %" in inputs_html
-    assert "5 ohm" in inputs_html
+    assert "5 Ω" in inputs_html
     assert "3 σ" in inputs_html
     assert "ran 2.5 ps" in inputs_html
     assert built.key[:12] in inputs_html
@@ -578,7 +578,7 @@ def test_export_report_button_enabled_state(qtbot, pdk, tmp_path):
         return canned(route, max_tran_ns, state["status"])
 
     w = _window(qtbot, tech, solve_fn)
-    assert w.export_report_button.text() == "Export HTML report..."
+    assert w.export_report_button.text() == "Export HTML report…"
     assert not w.export_report_button.isEnabled()  # before solve
 
     w.run_button.click()

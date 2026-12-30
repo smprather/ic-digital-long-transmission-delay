@@ -88,7 +88,7 @@ class ReduceSettingsPage(QWidget):
         self.r_threshold_edit.setToolTip(
             "Maximum series resistor value in ohms collapsed by merge"
         )
-        form.addRow("R threshold (ohm)", self.r_threshold_edit)
+        form.addRow("R threshold (Ω)", self.r_threshold_edit)
 
         self.short_body_check = QCheckBox("Short body/bulk terminals to matching rail")
         self.short_body_check.setToolTip(
@@ -513,7 +513,7 @@ class ConfigDialog(QDialog):
         self.mesh_edit.setToolTip(
             'Sets path.mesh in config.toml: "auto" sizes pieces from the coarse '
             "measured worst transition, or enter a maximum piece length in um")
-        search_form.addRow("Wire mesh (auto or max um)", self.mesh_edit)
+        search_form.addRow("Wire mesh (auto or max µm)", self.mesh_edit)
         self.tran_step_divisor_edit = QLineEdit(
             f"{cfg.tran_step_divisor.default:g}", search_page)
         divisor_note = ""
@@ -524,7 +524,7 @@ class ConfigDialog(QDialog):
         self.tran_step_divisor_edit.setToolTip(
             "Sets solve.tran_step_divisor in config.toml (step = coarse worst "
             "transition / divisor, > 1)" + divisor_note)
-        search_form.addRow("Tran step divisor", self.tran_step_divisor_edit)
+        search_form.addRow("Transition step divisor", self.tran_step_divisor_edit)
         self.mesh_rc_fraction_edit = QLineEdit(
             f"{cfg.mesh_rc_fraction.default:g}", search_page)
         fraction_note = ""
@@ -540,12 +540,12 @@ class ConfigDialog(QDialog):
             str(cfg.max_tran_range_ns[0]), search_page)
         self.max_tran_range_low_edit.setToolTip(
             "Sets the low bound of solve.max_tran_range_ns in config.toml")
-        search_form.addRow("Max-transition range low (ns)", self.max_tran_range_low_edit)
+        search_form.addRow("Max transition range low (ns)", self.max_tran_range_low_edit)
         self.max_tran_range_high_edit = QLineEdit(
             str(cfg.max_tran_range_ns[1]), search_page)
         self.max_tran_range_high_edit.setToolTip(
             "Sets the high bound of solve.max_tran_range_ns in config.toml")
-        search_form.addRow("Max-transition range high (ns)", self.max_tran_range_high_edit)
+        search_form.addRow("Max transition range high (ns)", self.max_tran_range_high_edit)
         search_layout.addLayout(search_form)
         search_hint = QLabel(
             "Maximum stage counts per round of the aimed search. Use 1 for sequential "

@@ -324,7 +324,7 @@ class SideRoutesEditor(QWidget):
         for timing in TIMINGS:
             self.timing_combo.addItem(TIMING_LABELS[timing], timing)
         self.timing_combo.currentIndexChanged.connect(lambda _i: self._timing_changed())
-        timing_label = QLabel("Neighbor timing", self)
+        timing_label = QLabel("Timing", self)
         timing_label.setBuddy(self.timing_combo)
         shared_grid.addWidget(timing_label, 0, 0)
         shared_grid.addWidget(self.timing_combo, 0, 1)

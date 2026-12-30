@@ -1900,8 +1900,8 @@ def test_save_is_gray_until_a_file_is_loaded_then_overwrites_it(
     win.main_tabs.setCurrentIndex(1)
     assert not tab.save_now_button.isEnabled()
     assert tab.save_now_button.text() == "Save"
-    assert tab.save_button.text() == "Save as..."
-    assert tab.load_button.text() == "Load..."
+    assert tab.save_button.text() == "Save as…"
+    assert tab.load_button.text() == "Load…"
     assert tab.save_now_button.toolTip() == "Load a file or use Save as first"
     path = _write_sweep(tmp_path / "sweep.toml")
     _load_via_dialog(tab, monkeypatch, path)

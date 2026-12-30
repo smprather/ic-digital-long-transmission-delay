@@ -56,38 +56,38 @@ def test_view_netlist_is_enabled_only_for_a_met_solve(qtbot, pdk, tmp_path):
         return canned(route, max_tran_ns, state["status"])
 
     w = _window(qtbot, tech, solve_fn)
-    assert w.netlist_button.text() == "View netlist"
-    assert not w.netlist_button.isEnabled()  # before any solve
+    assert w.netlist_view.pop_out_button.text() == "Pop out"
+    assert not w.netlist_view.pop_out_button.isEnabled()  # before any solve
 
     w.run_button.click()
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=5000)
-    assert w.netlist_button.isEnabled()
+    assert w.netlist_view.pop_out_button.isEnabled()
 
     state["block"] = True
     w.run_button.click()
     qtbot.waitUntil(started.is_set, timeout=5000)
-    assert w.solve_state == "running" and not w.netlist_button.isEnabled()
+    assert w.solve_state == "running" and not w.netlist_view.pop_out_button.isEnabled()
     state["block"] = False
     release.set()
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=5000)
-    assert w.netlist_button.isEnabled()
+    assert w.netlist_view.pop_out_button.isEnabled()
 
     for status in ("cannot_meet", "failed", "cancelled"):
         state["status"] = status
         w.run_button.click()
         qtbot.waitUntil(lambda expected=status: w.solve_state == expected, timeout=5000)
-        assert not w.netlist_button.isEnabled(), status
+        assert not w.netlist_view.pop_out_button.isEnabled(), status
 
     path = tmp_path / "load.toml"
     path.write_text("[solve]\nlength_um = 2000.0\n")
     state["status"] = "met"
     w.load_from(path)
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=5000)
-    assert w.netlist_button.isEnabled()
+    assert w.netlist_view.pop_out_button.isEnabled()
     state["status"] = "failed"
     w.load_from(path)
     qtbot.waitUntil(lambda: w.solve_state == "failed", timeout=5000)
-    assert not w.netlist_button.isEnabled()
+    assert not w.netlist_view.pop_out_button.isEnabled()
 
 
 def test_the_window_shows_the_rebuilt_cycle_deck(qtbot, pdk, tmp_path):
@@ -95,8 +95,8 @@ def test_the_window_shows_the_rebuilt_cycle_deck(qtbot, pdk, tmp_path):
     records = {}
     w = _window(qtbot, tech, _met_solver(records))
     result, request = _solve(w, qtbot)
-    assert w.netlist_button.isEnabled()
-    w.netlist_button.click()
+    assert w.netlist_view.pop_out_button.isEnabled()
+    w.netlist_view.pop_out_button.click()
     assert len(w.netlist_windows) == 1
     window = w.netlist_windows[0]
     assert isinstance(window, NetlistWindow)
@@ -132,7 +132,7 @@ def test_a_restorer_solve_shows_the_restorer_deck(qtbot, pdk, tmp_path):
     result, request = _solve(w, qtbot)
     assert result.polarity_fix == "restorer"
     assert result.probe.end_kind == "restorer"
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
     window = w.netlist_windows[0]
     built = records["built"]
     end_load = probe_decks(tech, request.route, result.probe.n_stages,
@@ -151,7 +151,7 @@ def test_every_route_shows_one_cycle_tab(qtbot, pdk, tmp_path):
     records = {}
     w = _window(qtbot, tech, _met_solver(records))
     result, _request = _solve(w, qtbot)
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
     window = w.netlist_windows[0]
     built = records["built"]
     assert list(built.decks) == ["cycle"]
@@ -171,7 +171,7 @@ def test_save_as_writes_the_visible_deck_exactly(qtbot, pdk, tmp_path, monkeypat
     w.length_edit.setText("2000")
     _, request = _solve(w, qtbot)
     assert request.route.length_um == 2000.0
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
     window = w.netlist_windows[0]
     assert "2000 µm" in window.windowTitle()
     calls = []
@@ -207,7 +207,7 @@ def test_the_window_shows_the_solved_design_after_the_controls_change(
     w.length_edit.setText("2000")
     w.length_edit.blockSignals(False)
     assert w.route().length_um == 2000.0
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
     window = w.netlist_windows[0]
     assert f"{solved_length:g} µm" in window.windowTitle()
     assert window.text("cycle") == records["built"].decks["cycle"].text
@@ -225,7 +225,7 @@ def test_a_changed_technology_shows_the_key_warning(qtbot, pdk, tmp_path, monkey
                            end_kind=result.probe.end_kind,
                            max_tran_ns=request.max_tran_ns)
     assert expected.key != old_key
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
     window = w.netlist_windows[0]
     note = window.note_label.text()
     assert "fixed stop window" in note
@@ -241,7 +241,7 @@ def test_a_changed_technology_shows_the_key_warning(qtbot, pdk, tmp_path, monkey
         raise ConfigError("stale inputs")
 
     monkeypatch.setattr("longhaul.gui.main_window.probe_decks", boom)
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
     assert len(w.netlist_windows) == existing
     assert "cannot rebuild the netlist: stale inputs" in w.status_label.text()
     window.close()
@@ -252,8 +252,8 @@ def test_two_windows_stay_open_and_the_main_window_stays_usable(
     tech = fake_tech(pdk, tmp_path)
     w = _window(qtbot, tech, _met_solver())
     _solve(w, qtbot)
-    w.netlist_button.click()
-    w.netlist_button.click()
+    w.netlist_view.pop_out_button.click()
+    w.netlist_view.pop_out_button.click()
     assert len(w.netlist_windows) == 2
     first, second = w.netlist_windows
     assert first is not second and first.isVisible() and second.isVisible()

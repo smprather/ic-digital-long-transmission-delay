@@ -75,6 +75,7 @@ def unit_text(text: str) -> str:
     """Replace ASCII unit tokens with their GUI symbols."""
     text = re.sub(r"\bum2\b", "µm²", text)
     text = re.sub(r"\bum\b", "µm", text)
+    text = re.sub(r"\b([qryzafpnumkMGTPEZYRQ]?)ohm\b", r"\1Ω", text)
     text = text.replace("x min", "× min")
     text = re.sub(r"(?<=\d)x ideal\b", " × ideal", text)
     text = re.sub(r"\bx (?=[0-9])", "×", text)
