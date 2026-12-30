@@ -223,3 +223,65 @@ def test_plan_view_only_when_asked(qtbot):
     with_plan = SideRoutesEditor(plan=True)
     qtbot.addWidget(with_plan)
     assert isinstance(with_plan.plan_view, TrackPlanView)
+
+
+def test_plan_view_paints_dashed_track_lines_on_top_of_wires(qtbot):
+    from PyQt6.QtGui import QColor, QImage
+    from PyQt6.QtWidgets import QApplication
+
+    from longhaul.gui.theme import current_theme, install_theme
+    from longhaul.model import TrackGeometry
+
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    prev_theme = current_theme().name
+    try:
+        install_theme(app, "racing")
+        view = TrackPlanView()
+        qtbot.addWidget(view)
+        view.resize(360, 230)
+        geom = TrackGeometry(
+            layer="Metal4", direction="horizontal", pitch_um=0.48, offset_um=0.0,
+            width_um=0.20, min_space_um=0.21, tracks=2, space_um=0.76,
+        )
+        view.set_geometry(geom)
+        img = QImage(view.size(), QImage.Format.Format_ARGB32)
+        img.fill(QColor(current_theme().window))
+        view.render(img)
+
+        expected_red = QColor(current_theme().tab_selected_border)
+        left_rect, victim_rect, _right_rect = view.wire_rects()
+        y_top = int(left_rect.top()) + 1
+        y_bot = int(left_rect.bottom()) - 1
+        def _is_red(color: QColor) -> bool:
+            return (abs(color.red() - expected_red.red()) <= 12
+                    and abs(color.green() - expected_red.green()) <= 12
+                    and abs(color.blue() - expected_red.blue()) <= 12)
+
+        for x in view.track_xs():
+            xi = round(x)
+            # Sample down the track line: must have both red dashes (at least 2px
+            # wide) AND gaps so it is dashed rather than solid, and visible on
+            # top of the yellow victim, navy neighbors, and empty skipped tracks.
+            red_ys = [
+                y for y in range(y_top, y_bot)
+                if _is_red(img.pixelColor(xi, y))
+            ]
+            non_red_ys = [
+                y for y in range(y_top, y_bot)
+                if not _is_red(img.pixelColor(xi, y))
+            ]
+            assert len(red_ys) >= 10, f"missing red track dashes at x={xi}"
+            assert len(non_red_ys) >= 10, f"track line at x={xi} is not dashed"
+            # Verify >= 2 px line width on a dash pixel.
+            mid_dash_y = red_ys[len(red_ys) // 2]
+            band = [_is_red(img.pixelColor(xi + dx, mid_dash_y))
+                    for dx in (-1, 0, 1)]
+            assert sum(band) >= 2
+        # Never extends above or below the wire band (no text collision).
+        above_y = int(left_rect.top()) - 3
+        below_y = int(left_rect.bottom()) + 3
+        assert img.pixelColor(round(victim_rect.center().x()), above_y) != expected_red
+        assert img.pixelColor(round(victim_rect.center().x()), below_y) != expected_red
+    finally:
+        install_theme(app, prev_theme)

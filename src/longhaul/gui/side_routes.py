@@ -146,18 +146,29 @@ class TrackPlanView(QWidget):
         theme = current_theme()
         left_rect, victim_rect, right_rect = self.wire_rects()
         xs = self.track_xs()
-        # Track centerlines, dashed, behind the wires.
-        pen = QPen(QColor(theme.border))
-        pen.setStyle(Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        for x in xs:
-            painter.drawLine(QPointF(x, left_rect.top()), QPointF(x, left_rect.bottom()))
         # The three wires at their true widths.
         painter.setPen(QPen(QColor(theme.border)))
         for rect, fill in ((left_rect, theme.selection), (victim_rect, theme.accent),
                            (right_rect, theme.selection)):
             painter.setBrush(QColor(fill))
             painter.drawRect(rect)
+        # Routing track centerlines painted on top of the wire band (bounded to
+        # the wire height so they never collide with labels/dimensions above or
+        # below). Racing uses its red accent; other themes fall back to a
+        # contrasting red that reads clearly over both victim and neighbor fills.
+        track_color = (
+            theme.tab_selected_border
+            if theme.tab_selected_border != theme.accent
+            else theme.plot.failed
+        )
+        pen = QPen(QColor(track_color))
+        pen.setWidthF(2.0)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        pen.setDashPattern([3.0, 2.0])
+        painter.setPen(pen)
+        for x in xs:
+            rx = float(round(x))
+            painter.drawLine(QPointF(rx, left_rect.top()), QPointF(rx, left_rect.bottom()))
         palette = self.palette()
         ink = QPen(palette.color(QPalette.ColorRole.WindowText))
         muted_color = palette.color(QPalette.ColorRole.PlaceholderText)
