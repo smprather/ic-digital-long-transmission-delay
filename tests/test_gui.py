@@ -2235,7 +2235,7 @@ def test_gui_opens_on_the_preloaded_studies(launch):
         return (spec.name, spec.x.param, study.name, study.jobs)
 
     assert loaded() == ("preloaded", "length_um", "preloaded", None)
-    assert w.main_tabs.currentWidget() is w.optimize_tab  # the last study loaded
+    assert w.main_tabs.currentIndex() == 0  # always starts on Solve
     # Opening the tabs again must not copy the Solve route over the files.
     for tab in (w.sweep_tab, w.optimize_tab):
         w.main_tabs.setCurrentIndex(0)
@@ -2246,7 +2246,7 @@ def test_gui_opens_on_the_preloaded_studies(launch):
 def test_gui_opens_on_a_preloaded_sweep_alone(launch):
     assert launch.run("--sweep", launch.write("s.toml", PRELOAD_SWEEP)) == 0
     (w,) = launch.windows
-    assert w.main_tabs.currentWidget() is w.sweep_tab
+    assert w.main_tabs.currentIndex() == 0
     assert w.sweep_tab.spec().name == "preloaded"
 
 

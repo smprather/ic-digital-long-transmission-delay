@@ -876,8 +876,8 @@ class MainWindow(QMainWindow):
                 problem_path: Path | None = None) -> None:
         """Load a Solve file first, then open the Sweep and Optimize tabs on
         these studies as a user would: a tab's first opening copies the Solve
-        route, then the study loads over it. The window is left on the last
-        tab loaded. A study its tab refuses raises PlanError or RouteError."""
+        route, then the study loads over it. Leaves the Solve tab selected.
+        A study its tab refuses raises PlanError or RouteError."""
         if solve is not None:
             self.set_solve_file(solve)
         if solve_path is not None:
@@ -892,6 +892,7 @@ class MainWindow(QMainWindow):
             self.optimize_tab.set_problem(problem)
         if problem_path is not None:
             self.optimize_tab._set_current_path(problem_path)
+        self.main_tabs.setCurrentIndex(0)
 
     def _update_cache_from_label(self) -> None:
         report = getattr(self.session, "cache_from_report", None)
