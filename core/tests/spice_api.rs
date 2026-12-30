@@ -1,5 +1,6 @@
 use open_eda_file_tools_core::spice::{
-    Dialect, FileReference, ReferenceKind, parse_text, scan_dependencies,
+    Dialect, FileReference, ReferenceKind, TokenKind, highlight_tokens, parse_text,
+    scan_dependencies,
 };
 
 #[test]
@@ -475,4 +476,36 @@ fn control_outputs_other_dialects_and_missing_pre_osdi_path() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn highlight_tokens_are_sorted_non_overlapping_and_match_file_api() {
+    let text = "* café\n\
+                .subckt inv a y w=1u\n\
+                M1 y a 0 0 nch w=1u l=0.1u ; inline\n\
+                .ends inv\n\
+                .control\n\
+                pre_osdi \"models/bsim.osdi\"\n\
+                endc\n";
+    let file = parse_text(text, Some(Dialect::Ngspice)).unwrap();
+    let direct = highlight_tokens(text, Some(Dialect::Ngspice));
+    assert_eq!(file.highlight_tokens(), direct);
+    for pair in direct.windows(2) {
+        assert!(pair[0].end <= pair[1].start, "overlap: {pair:?}");
+    }
+    let pairs: Vec<(&str, TokenKind)> = direct
+        .iter()
+        .map(|t| (&text[t.start..t.end], t.kind))
+        .collect();
+    assert!(pairs.contains(&("* café", TokenKind::Comment)));
+    assert!(pairs.contains(&(".subckt", TokenKind::Keyword)));
+    assert!(pairs.contains(&("inv", TokenKind::Type)));
+    assert!(pairs.contains(&("M1", TokenKind::Function)));
+    assert!(pairs.contains(&("a", TokenKind::Variable)));
+    assert!(pairs.contains(&("w", TokenKind::Property)));
+    assert!(pairs.contains(&("1u", TokenKind::Number)));
+    assert!(pairs.contains(&("; inline", TokenKind::Comment)));
+    assert!(pairs.contains(&("pre_osdi", TokenKind::Keyword)));
+    assert!(pairs.contains(&("\"models/bsim.osdi\"", TokenKind::String)));
+    assert!(pairs.contains(&("endc", TokenKind::Keyword)));
 }

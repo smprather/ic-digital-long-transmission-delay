@@ -680,7 +680,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-eda-file-tools-core"
-version = "2026.12.29"
+version = "2026.12.30"
 dependencies = [
  "blake3",
  "flate2",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "open-eda-file-tools-native"
-version = "2026.12.29"
+version = "2026.12.30"
 dependencies = [
  "arrow",
  "flate2",

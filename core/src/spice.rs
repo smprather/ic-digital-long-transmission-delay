@@ -24,6 +24,7 @@ mod references;
 mod scan;
 pub use references::{FileReference, ReferenceKind};
 pub use scan::{DependencyScan, hash_bytes, hash_file, scan_dependencies};
+pub use spice_netlist_syntax::highlight::{HighlightToken, TokenKind};
 
 /// SPICE dialect of a netlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +169,23 @@ impl SpiceFile {
     pub fn source(&self) -> &str {
         self.source.as_str()
     }
+
+    /// Sorted, non-overlapping syntax-highlighting spans (UTF-8 byte offsets
+    /// into [`Self::source`]) using this file's resolved dialect.
+    #[must_use]
+    pub fn highlight_tokens(&self) -> Vec<HighlightToken> {
+        highlight_tokens(self.source(), Some(self.dialect))
+    }
+}
+
+/// Classify SPICE/Spectre source text into sorted, non-overlapping
+/// syntax-highlighting spans (UTF-8 byte offsets into `text`).
+///
+/// When `dialect` is `None`, the fallback dialect is detected automatically.
+/// `simulator lang=` headers switch dialect per section.
+#[must_use]
+pub fn highlight_tokens(text: &str, dialect: Option<Dialect>) -> Vec<HighlightToken> {
+    spice_netlist_syntax::highlight::highlight_tokens(text, dialect.map(Dialect::to_kind))
 }
 
 impl SubcktData {

@@ -3,7 +3,7 @@ members = ["core", "crates/spice-netlist-syntax"]
 resolver = "3"
 
 [workspace.package]
-version = "2026.12.29"
+version = "2026.12.30"
 edition = "2024"
 
 [package]

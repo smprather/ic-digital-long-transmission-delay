@@ -1050,6 +1050,9 @@ sub = netlist.subckt(name: str) -> spice_tools.Subckt   # ASCII case-insensitive
 netlist.instances() -> list[spice_tools.Instance]       # top-level only
 netlist.directives() -> list[spice_tools.Directive]     # top-level only
 netlist.references() -> list[spice_tools.FileReference] # direct inputs/search dirs in line order (line, kind, path, section)
+netlist.highlight_tokens() -> list[spice_tools.HighlightToken] # sorted, non-overlapping (start, end, kind) char spans over netlist.source
+tokens = spice_tools.highlight_tokens(text: str, dialect: str = "auto") -> list[spice_tools.HighlightToken]
+# kind: "variable" | "type" | "function" | "keyword" | "property" | "string" | "number" | "comment" | "operator"
 
 # Simulator command parser & recursive input fingerprinting:
 cmd = spice_tools.parse_command(argv: Sequence[str] | str, *, simulator: str | None = None) -> spice_tools.Command

@@ -23,6 +23,7 @@ from liberty_tools._native import SpiceFile as _NativeSpiceFile
 from liberty_tools._native import SpiceInstance as _NativeInstance
 from liberty_tools._native import SpiceParam as _NativeParam
 from liberty_tools._native import SpiceSubckt as _NativeSubckt
+from liberty_tools._native import highlight_spice_tokens as _highlight_spice_tokens
 from liberty_tools._native import parse_spice as _parse_spice
 
 from .command import Argument, Command, UnknownFileOption, parse_command
@@ -37,6 +38,7 @@ __all__ = [
     "Directive",
     "FileReference",
     "FingerprintError",
+    "HighlightToken",
     "Instance",
     "Param",
     "SpiceFile",
@@ -46,6 +48,7 @@ __all__ = [
     "fingerprint",
     "fingerprint_manifest",
     "get_version",
+    "highlight_tokens",
     "parse",
     "parse_command",
 ]
@@ -251,6 +254,20 @@ class FileReference(NamedTuple):
     section: str | None
 
 
+class HighlightToken(NamedTuple):
+    """One syntax-highlighting token span over decoded source text.
+
+    ``start`` and ``end`` are 0-based Python string character offsets
+    (``text[tok.start:tok.end]``). ``kind`` is one of ``"variable"``,
+    ``"type"``, ``"function"``, ``"keyword"``, ``"property"``, ``"string"``,
+    ``"number"``, ``"comment"``, or ``"operator"``.
+    """
+
+    start: int
+    end: int
+    kind: str
+
+
 class SpiceFile:
     """One parsed SPICE-family file: the structural model."""
 
@@ -283,6 +300,10 @@ class SpiceFile:
         """Direct references including subcircuit bodies, without opening files."""
         return [FileReference(*entry) for entry in self._native.references()]
 
+    def highlight_tokens(self) -> list[HighlightToken]:
+        """Sorted, non-overlapping syntax-highlighting spans over ``self.source``."""
+        return [HighlightToken(*entry) for entry in self._native.highlight_tokens()]
+
     def subckts(self) -> list[Subckt]:
         """Every ``.subckt``/``subckt`` declaration, in file order (duplicates kept)."""
         return [Subckt(sub) for sub in self._native.subckts()]
@@ -311,6 +332,26 @@ class SpiceFile:
 
     def __repr__(self) -> str:
         return f"SpiceFile(dialect={self.dialect!r}, title={self.title!r})"
+
+
+def highlight_tokens(text: str, dialect: str = "auto") -> list[HighlightToken]:
+    """Classify SPICE/Spectre text into sorted, non-overlapping highlight spans.
+
+    Args:
+        text: Decoded SPICE or Spectre netlist text (a full file or snippet).
+        dialect: ``"auto"`` (detect), ``"hspice"``, ``"ngspice"``,
+            ``"spectre"``, or ``"ltspice"`` (aliases ``hsp``/``ng``/``lt``/``specter``).
+
+    Returns:
+        ``list[HighlightToken]`` with 0-based Python character offsets
+        ``(start, end, kind)`` such that ``text[tok.start:tok.end]`` is the
+        exact token substring. Raises ``ValueError`` for an unknown dialect.
+    """
+    native_dialect = None if _ascii_lower(dialect) == "auto" else dialect
+    return [
+        HighlightToken(*entry)
+        for entry in _highlight_spice_tokens(text, native_dialect)
+    ]
 
 
 def parse(path: _StrPath, dialect: str = "auto") -> SpiceFile:
