@@ -1034,7 +1034,7 @@ def build_schematic_scene(
                     kind="wire", x=r_out, y=ly, x2=bx, y2=ly, role="victim",
                 ))
                 items.append(SceneItem(
-                    kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
+                    kind="node_b", x=bx, y=ly, label="B",
                     role="victim",
                 ))
                 fx = bx + 38.0
@@ -1053,7 +1053,7 @@ def build_schematic_scene(
                     kind="wire", x=ex, y=ly, x2=bx, y2=ly, role="victim",
                 ))
                 items.append(SceneItem(
-                    kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
+                    kind="node_b", x=bx, y=ly, label="B",
                     role="victim",
                 ))
                 lx_end = bx + 42.0
@@ -1072,7 +1072,7 @@ def build_schematic_scene(
                     kind="wire", x=ex, y=ly, x2=bx, y2=ly, role="victim",
                 ))
                 items.append(SceneItem(
-                    kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
+                    kind="node_b", x=bx, y=ly, label="B",
                     role="victim",
                 ))
         elif (lane_name in ("left", "right")
@@ -1470,7 +1470,7 @@ def build_schematic_scene(
             elif data.end_kind == "end_load":
                 b_x = end_x + 8.0
                 items.append(SceneItem(
-                    kind="node_b", x=b_x, y=ry, label="B", sublabel="Delay target",
+                    kind="node_b", x=b_x, y=ry, label="B",
                     role="victim", meta=(("zoom", True),),
                 ))
                 el_x = b_x + 36.0
@@ -1486,7 +1486,7 @@ def build_schematic_scene(
                 ))
             else:
                 items.append(SceneItem(
-                    kind="node_b", x=end_x + 8.0, y=ry, label="B", sublabel="Delay target",
+                    kind="node_b", x=end_x + 8.0, y=ry, label="B",
                     role="victim", meta=(("zoom", True),),
                 ))
         else:
@@ -2955,7 +2955,7 @@ class RouteDiagramWidget(QWidget):
             message = _STATE_MESSAGES.get(self._state, "awaiting a result \u2026")
             self.setAccessibleName(f"Route schematic: {message.rstrip(' \u2026')}")
             self.setAccessibleDescription(message)
-            self.setToolTip("" if self._state == "awaiting" else message)
+            self.setToolTip("")
             return
         if self._state == "best_attempt":
             word = "best attempt"
@@ -2971,7 +2971,7 @@ class RouteDiagramWidget(QWidget):
         if self._state not in ("current", "best_attempt"):
             description += " This is the previous result, not the current inputs."
         self.setAccessibleDescription(description)
-        self.setToolTip(description)
+        self.setToolTip("")
 
     # -- painting -----------------------------------------------------------------
 
