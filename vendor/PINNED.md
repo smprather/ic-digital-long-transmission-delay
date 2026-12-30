@@ -38,10 +38,10 @@ source is here so the wheels can be rebuilt offline (its own `vendor/cargo`
 holds every crate) and read without GitHub access.
 
 - **Upstream:** https://github.com/smprather/open-eda-file-tools
-- **Commit vendored:** `fab41e4a349b0638617a66b45b70d419063379f2`, tag
-  `v2026.12.29` ("release: 2026.12.29"), the commit the two vendored wheels
-  were built from. Vendored tree hash
-  `6a95439691a3690641c91db028f9148e7181f0e9`, the same as the tag's tree, so
+- **Commit vendored:** `1efc4f14b1f683170dadf262f76c8a3b2190717e`, tag
+  `v2026.12.30` ("release: 2026.12.30 — shared SPICE/Spectre highlight_tokens
+  API"), the commit the two vendored wheels were built from. Vendored tree hash
+  `47af7b9b9db0401860ba7d095f9b1cb596f8b84c`, the same as the tag's tree, so
   the copy is byte-for-byte upstream.
 - **First vendored:** 2026-12-19 with `git subtree add --squash`, so the
   subtree carries one squashed commit per update rather than upstream history.
@@ -123,23 +123,23 @@ never need GitHub access or a Rust toolchain at install time (`pyproject.toml`
 configures `[tool.uv] find-links = ["vendor/wheels"]`, and the sdist includes
 `/vendor`, less the file-tools source).
 
-## `open-eda-file-tools` (`2026.12.29`)
+## `open-eda-file-tools` (`2026.12.30`)
 
 - **Upstream:** https://github.com/smprather/open-eda-file-tools
-- **Tag / Release:** `v2026.12.29` (`fab41e4`, the source vendored above),
+- **Tag / Release:** `v2026.12.30` (`1efc4f1`, the source vendored above),
   EL8 (`manylinux_2_28_x86_64`) wheels (imports at most `GLIBC_2.28`), identical to the release assets
-  attached to `v2026.12.29`:
-  - `open_eda_file_tools-2026.12.29-cp314-cp314-manylinux_2_28_x86_64.whl`
-    sha256: `36ccae76cfdf0465b86e28a1bd9f45ecb72d6e6fc67fbef417a4d26ab4b90300`
-  - `open_eda_file_tools-2026.12.29-cp315-cp315-manylinux_2_28_x86_64.whl`
-    sha256: `921f7da45731f936f1326c4085847f1f0893a18ffe3ace7ebaf83bbf0bf867c9`
-- **Why this pin:** `spice_tools.fingerprint()` / `fingerprint_manifest()` for
-  section-aware recursive SPICE input closures and BLAKE3 hashing, including
-  symlink parent-directory preservation (#68), ngspice `pre_osdi` and bare
-  `endc` (#69), and `path_aliases` for portable cross-run cache keys (#70).
-  Earlier pins: `2026.12.19` for Spectre-syntax subckt definitions (#67),
-  `2026.12.17` for the Liberty memory work (#53-#57: `input_info` sizing,
-  `memory="auto"` streaming, the `index_dir` cell-range index).
+  attached to `v2026.12.30`:
+  - `open_eda_file_tools-2026.12.30-cp314-cp314-manylinux_2_28_x86_64.whl`
+    sha256: `a16daab0214fbda3a4ba7b19d67786524b697af091adbaac806b57f1bf3a5c38`
+  - `open_eda_file_tools-2026.12.30-cp315-cp315-manylinux_2_28_x86_64.whl`
+    sha256: `052ccd3529fb1c2166a60559d42ae27536f5b91cee44337f6e76d2310552c287`
+- **Why this pin:** `spice_tools.highlight_tokens()` / `HighlightToken` for
+  syntax highlighting SPICE and Spectre decks in the GUI SPICE Netlist tab.
+  Earlier pins: `2026.12.29` for `spice_tools.fingerprint()` /
+  `fingerprint_manifest()` (#68-#70), `2026.12.19` for Spectre-syntax subckt
+  definitions (#67), `2026.12.17` for the Liberty memory work (#53-#57:
+  `input_info` sizing, `memory="auto"` streaming, the `index_dir` cell-range
+  index).
 
 ## `lsf-emulator` (`0.4.0`)
 
