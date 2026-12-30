@@ -301,7 +301,7 @@ def _input_groups(
         wire_rows.append((
             "Spacing",
             f"{gui_format.format_multiplier(route.spacing_factor)} ({geom.space_um:.4g} µm, {snap})",
-            f"Requested min space {geom.min_space_um:.4g} µm; track-snapped space {geom.space_um:.4g} µm",
+            f"Requested min-space {geom.min_space_um:.4g} µm; track-snapped space {geom.space_um:.4g} µm",
         ))
         skip_note = (f", {geom.skipped} track(s) skipped" if geom.skipped else "")
         wire_rows.append(("Track pitch", f"{geom.pitch_um:.4g} µm{skip_note}", None))

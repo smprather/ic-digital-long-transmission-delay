@@ -286,8 +286,8 @@ uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
 log: /path/to/longhaul/runs/<run-id>/logs/solve.log
 status: met
 geometry:
-  Requested min space: 0.18 um
-  Actual space: 0.26 um
+  Requested min-space: 0.18 um
+  Actual min-space: 0.26 um
   Track pitch: 0.4 um
 timing:
   Worst nominal delay: 4.86 ns
@@ -630,7 +630,7 @@ The victim sits centered on a routing track, and each neighbor sits on the
 nearest tech-LEF track on its side (pitch `P` across the layer's preferred
 direction) whose space meets the rule with unequal widths:
 `k * P - (W_victim + W_neighbor) / 2 >= S`; equal widths reduce to today's
-`k * P - W >= S`. The actual space is the snapped track space, which may be
+`k * P - W >= S`. The actual min-space is the snapped track space, which may be
 larger; an exact fit counts as meeting it. Extraction uses the actual snapped
 space and draws each neighbor at its own width (`neighbor_width_um`);
 a custom wire-RC backend receives `neighbor_width_um` and a backend that

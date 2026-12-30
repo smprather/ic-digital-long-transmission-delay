@@ -410,7 +410,7 @@ def test_summary_prints_the_geometry_for_met_and_cannot_meet(result, pdk, capsys
     from longhaul.model import track_geometry
 
     geometry = track_geometry(pdk.stack, result.route)
-    block = ("geometry:\n  Requested min space: 0.210 um\n  Actual space: 0.280 um\n"
+    block = ("geometry:\n  Requested min-space: 0.210 um\n  Actual min-space: 0.280 um\n"
              "  Signal pitch: 0.480 um/bit\n  Track pitch: 0.480 um\n")
     _print_summary(replace(result, geometry=geometry))
     assert block in capsys.readouterr().out
