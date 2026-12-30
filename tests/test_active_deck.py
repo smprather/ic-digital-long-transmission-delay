@@ -173,8 +173,9 @@ def test_outer_route_copies_the_victim_end(pdk):
     lines = _outer_cell_lines(restored, "l")
     assert any(p[0] == "XlxR" and p[1] == "vddn" or p[0] == "RvplxR" and p[1] == "vddn"
                for p in lines)
-    fanout = next(line for line in restored.elements if line.split()[0] == "XlxF")
-    assert fanout.split()[-1].startswith("m=")
+    fanout = [line for line in restored.elements if line.split()[0].startswith("XlxF_")]
+    assert len(fanout) == pdk.cfg.restore_fanout
+    assert all(not line.split()[-1].startswith("m=") for line in fanout)
     assert any(p[0] == "RvplxF" and p[1] == "vddn" for p in lines)
     assert not any("vdd_r" in p or "vddl_r" in p for p in lines)
 

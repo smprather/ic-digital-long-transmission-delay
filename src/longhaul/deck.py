@@ -429,7 +429,7 @@ def _end_section_comment(end: EndSpec) -> list[str]:
     elif end.kind == "restorer":
         text = (f"Restorer XR ({_end_cell_name(end)}) on the route rail restores the "
                 f"polarity; delay and the last transition are read at its output ro. "
-                f"Its fanout load XF (m={end.fanout}) sits on the load rail.")
+                f"Its fanout load XF_1..XF_{end.fanout} ({end.fanout} copies) sits on the load rail.")
     else:
         text = "Open end: the last span ends in nothing."
     return _wrap_comment(text)
@@ -796,7 +796,9 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
     the route's charge can be integrated on its own. When `decap_ohms > 0`, each
     of the `decap_count` decap instances sits behind `decap_ohms` on VDD and VSS
     from `(vp, vg)`; as `N` identical parallel branches, that equals `decap_ohms / N`
-    on each rail in series with the `m=N` decap subckt.
+    on each rail in series with `N` parallel decap instances. Multiplied subcircuit
+    calls are expanded explicitly rather than using `m=`, because ngspice-47 overwrites
+    inner `m=` values on merged PDK MOS subcircuits instead of multiplying them.
     """
     lines = []
     if supply_ohms > 0:
@@ -807,10 +809,11 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
     else:
         vp, vg = rail, "0"
     nodes = port_nodes(cell, inp, out, vp, vg)
-    line = f"X{tag} " + " ".join(nodes) + f" {cell.name}"
-    if m is not None:
-        line += f" m={m}"
-    lines.append(line)
+    if m is not None and m > 1:
+        for i in range(1, m + 1):
+            lines.append(f"X{tag}_{i} " + " ".join(nodes) + f" {cell.name}")
+    else:
+        lines.append(f"X{tag} " + " ".join(nodes) + f" {cell.name}")
     if decap is not None and decap_count > 0:
         if decap_ohms > 0:
             vdp, vdg = f"vdp{tag}", f"vdg{tag}"
@@ -820,10 +823,11 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
         else:
             vdp, vdg = vp, vg
         d_nodes = decap_port_nodes(decap, vdp, vdg)
-        d_line = f"Xd{tag} " + " ".join(d_nodes) + f" {decap.name}"
         if decap_count > 1:
-            d_line += f" m={decap_count}"
-        lines.append(d_line)
+            for i in range(1, decap_count + 1):
+                lines.append(f"Xd{tag}_{i} " + " ".join(d_nodes) + f" {decap.name}")
+        else:
+            lines.append(f"Xd{tag} " + " ".join(d_nodes) + f" {decap.name}")
     return lines
 
 

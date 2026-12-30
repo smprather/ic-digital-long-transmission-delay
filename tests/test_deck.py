@@ -347,8 +347,9 @@ def test_restorer_structure(ctx):
     # The restorer is a route cell: it draws from the route rail.
     assert re.search(r"^XR .* sg13cmos5l_inv_2$", t, re.M)
     assert re.search(r"^RvpR vdd_r vpR ", t, re.M)
-    # Its fanout load belongs to the receiver: one instance with m=, on the load rail.
-    assert re.search(r"^XF .* sg13cmos5l_inv_2 m=3$", t, re.M)
+    # Its fanout load belongs to the receiver: explicit parallel copies, on the load rail.
+    for i in range(1, 4):
+        assert re.search(rf"^XF_{i} .* sg13cmos5l_inv_2$", t, re.M)
     assert re.search(r"^RvpF vddl_r vpF ", t, re.M)
     assert "XL" not in t
     # The delay target and the last transition are read at the restorer output.
@@ -940,10 +941,12 @@ def test_a_six_port_restorer_and_its_fanout_tie_taps_to_their_rails(pdk, tmp_pat
     deck = _six_deck(pdk, tmp_path, r, 1, kind="restorer")
     x1 = _x(deck, "1")  # inv_4 unchanged: Y A VDD VSS
     assert x1[3:5] == ["vp1", "vg1"] and x1[2] == "in"
-    xr, xf = _x(deck, "R"), _x(deck, "F")
+    xr = _x(deck, "R")
     assert xr[1] == xr[6] == "vgR" and xr[3] == xr[5] == "vpR" and xr[2] == "ro"
-    assert xf[1] == xf[6] == "vgF" and xf[3] == xf[5] == "vpF" and xf[4] == "ro"
-    assert xf[2] == "eo" and xf[-2:] == ["sg13cmos5l_inv_2", "m=3"]
+    for i in range(1, 4):
+        xf = _x(deck, f"F_{i}")
+        assert xf[1] == xf[6] == "vgF" and xf[3] == xf[5] == "vpF" and xf[4] == "ro"
+        assert xf[2] == "eo" and xf[-1] == "sg13cmos5l_inv_2"
 
 
 def test_zero_supply_ohms_ties_taps_to_the_rail_nodes(pdk, tmp_path):
@@ -1458,7 +1461,9 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     d0 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_direct,
                     ctx.wire(r_direct), 2, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     lines0 = d0.text.splitlines()
-    assert "Xd1 vp1 vg1 sg13cmos5l_decap_4 m=3" in lines0
+    for i in range(1, 4):
+        assert f"Xd1_{i} vp1 vg1 sg13cmos5l_decap_4" in lines0
+    assert not any(" m=3" in line for line in lines0 if line.startswith("Xd1"))
     assert not any(line.startswith("Rvdp1 ") for line in lines0)
 
     r_ser = ctx.route(
@@ -1468,16 +1473,17 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     lines1 = d1.text.splitlines()
     assert "Rvdp1 vp1 vdp1 20" in lines1
     assert "Rvdg1 vdg1 vg1 20" in lines1
-    assert "Xd1 vdp1 vdg1 sg13cmos5l_decap_4 m=3" in lines1
+    for i in range(1, 4):
+        assert f"Xd1_{i} vdp1 vdg1 sg13cmos5l_decap_4" in lines1
     assert not any(line.startswith(("Xdl", "Xdr")) for line in lines1)
 
     r_nbr = replace(r_ser, decap_neighbors=True)
     d2 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_nbr,
                     ctx.wire(r_nbr), 2, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     lines2 = d2.text.splitlines()
-    assert any(line.startswith("Xdl1 ") for line in lines2)
-    assert any(line.startswith("Xdr1 ") for line in lines2)
-    assert any(line.startswith("Xdlx1 ") for line in lines2)
+    assert any(line.startswith("Xdl1_") for line in lines2)
+    assert any(line.startswith("Xdr1_") for line in lines2)
+    assert any(line.startswith("Xdlx1_") for line in lines2)
 
     # N=1 omits m= multiplier and keeps raw decap_pin_ohms; supply_pin_ohms=0 ties directly.
     r_one = ctx.route(
