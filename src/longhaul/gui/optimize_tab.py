@@ -1332,7 +1332,7 @@ class OptimizeTab(QWidget):
         self.decap_pin_slider.setToolTip(
             "VDD and VSS resistance between the driver and each decap cell instance"
         )
-        self.decap_neighbors_check = QCheckBox("Connect decaps to neighbor routes")
+        self.decap_neighbors_check = QCheckBox("Add decaps to neighbor routes too")
         self.decap_neighbors_check.setToolTip(
             "When checked, instantiate decaps on active neighbor and outer stages as well as the victim"
         )
