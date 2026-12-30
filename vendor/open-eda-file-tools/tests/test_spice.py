@@ -719,3 +719,59 @@ R1 in out 1k
         (4, "leaf", "asmhemt.osdi", None),
         (4, "leaf", "extra.osdi", None),
     ]
+
+
+def test_highlight_tokens_spice_spectre_and_multibyte(tmp_path):
+    text = (
+        "* café µm\n"
+        ".subckt inv a y w=1u\n"
+        "M1 y a 0 0 nch w=1u l=0.1u ; µs\n"
+        ".ends inv\n"
+        ".control\n"
+        'pre_osdi "models/bsim.osdi"\n'
+        "endc\n"
+    )
+    tokens = spice_tools.highlight_tokens(text, dialect="ngspice")
+    for prev, curr in zip(tokens, tokens[1:]):
+        assert prev.end <= curr.start
+    sliced = [(text[t.start : t.end], t.kind) for t in tokens]
+    assert ("* café µm", "comment") in sliced
+    assert (".subckt", "keyword") in sliced
+    assert ("inv", "type") in sliced
+    assert ("M1", "function") in sliced
+    assert ("a", "variable") in sliced
+    assert ("w", "property") in sliced
+    assert ("1u", "number") in sliced
+    assert ("; µs", "comment") in sliced
+    assert ("pre_osdi", "keyword") in sliced
+    assert ('"models/bsim.osdi"', "string") in sliced
+    assert ("endc", "keyword") in sliced
+
+    path = _write(tmp_path, "deck.cir", text)
+    netlist = spice_tools.parse(path)
+    assert netlist.highlight_tokens() == tokens
+
+    spectre_text = (
+        '// spectre\n'
+        'include "m.scs" section=tt\n'
+        'inline subckt BUF (A Y) w=1u\n'
+        '  M1 (Y A 0 0) nch w=w\n'
+        'ends BUF\n'
+        'RunFast tran stop=20n\n'
+    )
+    scs_path = _write(tmp_path, "deck.scs", spectre_text)
+    scs = spice_tools.parse(scs_path)
+    scs_sliced = [(scs.source[t.start : t.end], t.kind) for t in scs.highlight_tokens()]
+    assert ("include", "keyword") in scs_sliced
+    assert ('"m.scs"', "string") in scs_sliced
+    assert ("section", "property") in scs_sliced
+    assert ("inline", "keyword") in scs_sliced
+    assert ("subckt", "keyword") in scs_sliced
+    assert ("BUF", "type") in scs_sliced
+    assert ("A", "variable") in scs_sliced
+    assert ("RunFast", "function") in scs_sliced
+    assert ("tran", "keyword") in scs_sliced
+    assert ("20n", "number") in scs_sliced
+
+    with pytest.raises(ValueError, match="unknown SPICE dialect"):
+        spice_tools.highlight_tokens("R1 a b 1k\n", dialect="bogus")

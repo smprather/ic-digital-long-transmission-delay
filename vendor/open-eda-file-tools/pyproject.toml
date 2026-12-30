@@ -1,6 +1,6 @@
 [project]
 name = "open-eda-file-tools"
-version = "2026.12.29"
+version = "2026.12.30"
 description = "Fast Rust-backed Liberty, LEF, DEF, and SPICE parsers and CLI tools"
 readme = "README.md"
 requires-python = ">=3.14"

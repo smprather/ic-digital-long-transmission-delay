@@ -192,6 +192,10 @@ impl SpiceFile {
         reference_rows(self.0.references())
     }
 
+    fn highlight_tokens(&self) -> Vec<HighlightRow> {
+        highlight_rows(self.0.source(), self.0.highlight_tokens())
+    }
+
     #[getter]
     fn source(&self) -> &str {
         self.0.source()
@@ -252,12 +256,41 @@ fn core_error_to_py(err: open_eda_file_tools_core::Error) -> PyErr {
 }
 
 type ReferenceRow = (usize, String, String, Option<String>);
+type HighlightRow = (usize, usize, &'static str);
 type ScanResult = (
     String,
     Option<String>,
     Vec<ReferenceRow>,
     Vec<(usize, usize, String)>,
 );
+
+fn highlight_rows(text: &str, tokens: Vec<spice::HighlightToken>) -> Vec<HighlightRow> {
+    if text.is_ascii() {
+        return tokens
+            .into_iter()
+            .map(|tok| (tok.start, tok.end, tok.kind.as_str()))
+            .collect();
+    }
+    let mut rows = Vec::with_capacity(tokens.len());
+    let mut chars = text.char_indices().peekable();
+    let mut char_idx = 0usize;
+    let mut byte_to_char = |target_byte: usize| -> usize {
+        while let Some(&(byte_pos, _)) = chars.peek() {
+            if byte_pos >= target_byte {
+                return char_idx;
+            }
+            chars.next();
+            char_idx += 1;
+        }
+        char_idx
+    };
+    for tok in tokens {
+        let start = byte_to_char(tok.start);
+        let end = byte_to_char(tok.end);
+        rows.push((start, end, tok.kind.as_str()));
+    }
+    rows
+}
 
 fn reference_rows(items: Vec<spice::FileReference>) -> Vec<ReferenceRow> {
     items
@@ -311,6 +344,25 @@ fn _spice_hash(data: &[u8]) -> String {
 }
 
 #[pyfunction]
+#[pyo3(signature = (text, dialect=None))]
+fn highlight_spice_tokens(
+    py: Python<'_>,
+    text: &str,
+    dialect: Option<&str>,
+) -> PyResult<Vec<HighlightRow>> {
+    let dialect = match dialect {
+        None => None,
+        Some(value) if value.eq_ignore_ascii_case("auto") => None,
+        Some(value) => Some(
+            Dialect::parse(value)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown SPICE dialect {value:?}")))?,
+        ),
+    };
+    let tokens = py.detach(|| spice::highlight_tokens(text, dialect));
+    Ok(highlight_rows(text, tokens))
+}
+
+#[pyfunction]
 #[pyo3(signature = (path, dialect=None))]
 fn parse_spice(py: Python<'_>, path: PathBuf, dialect: Option<&str>) -> PyResult<SpiceFile> {
     let dialect = match dialect {
@@ -335,6 +387,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_spice_scan, m)?)?;
     m.add_function(wrap_pyfunction!(_spice_hash, m)?)?;
     m.add_function(wrap_pyfunction!(_spice_hash_file, m)?)?;
+    m.add_function(wrap_pyfunction!(highlight_spice_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(parse_spice, m)?)?;
     Ok(())
 }

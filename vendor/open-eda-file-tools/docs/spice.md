@@ -34,6 +34,8 @@ netlist.subckt("inv")       # ASCII case-insensitive; last wins; KeyError if abs
 netlist.instances()         # top-level instances only
 netlist.directives()        # top-level dot-cards and native controls
 netlist.references()        # direct inputs and search directories, in line order
+netlist.highlight_tokens()  # sorted, non-overlapping HighlightToken(start, end, kind)
+spice_tools.highlight_tokens(text, dialect="auto")  # highlight arbitrary SPICE/Spectre text
 ```
 
 `Subckt` exposes `name`, `ports`, `params`, `ends_name`, and `line`, plus
@@ -123,6 +125,23 @@ The example above yields `process models.scs` with section `tt`, then
 Each call inspects one parsed file. The section on an include records the
 requested corner. References from all sections in a library file are visible.
 Use `fingerprint_manifest` to expand these dependencies recursively.
+
+### Syntax-highlighting token spans
+
+`spice_tools.highlight_tokens(text, dialect="auto")` and
+`netlist.highlight_tokens()` return sorted, non-overlapping
+`HighlightToken(start, end, kind)` spans using 0-based Python character offsets
+into the decoded string (`text[tok.start:tok.end]`). Classification comes from
+the shared `crates/spice-netlist-syntax` crate (the same dialect- and
+arity-aware token model used by `spice-netlist-ls`'s LSP semantic tokens),
+leaving color palettes and HTML/ANSI/TUI rendering to the caller.
+
+`kind` is one of `"variable"` (nets/ports), `"type"` (subckt/model names,
+unquoted args), `"function"` (instance names, named Spectre labels),
+`"keyword"` (directives, Spectre keywords, `.control` verbs/`endc`),
+`"property"` (parameter keys), `"string"` (quoted paths/strings, `{expr}`),
+`"number"` (numeric/suffixed values), `"comment"`, or `"operator"` (`=`, `(`,
+`)`, `+`, `\`).
 
 ## Spectre subcircuits, continuations, and mixed sections
 

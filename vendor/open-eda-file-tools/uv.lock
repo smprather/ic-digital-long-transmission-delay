@@ -681,7 +681,7 @@ wheels = [
 
 [[package]]
 name = "open-eda-file-tools"
-version = "2026.12.29"
+version = "2026.12.30"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
