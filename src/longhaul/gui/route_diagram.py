@@ -1398,7 +1398,10 @@ def build_schematic_scene(
         row_wire_span = max(30.0, end_x - rep_out)
         xa = rep_out + row_wire_span * via_span_frac
         xb = end_x - row_wire_span * via_span_frac
-        zoom_anchors[row_key] = xa + (xb - xa) * cc_frac
+        anchor_x = xa + (xb - xa) * cc_frac
+        if not is_vic and z_dx > 0.0 and z_xb - 10.0 > xa + 6.0:
+            anchor_x = min(anchor_x, z_xb - 10.0)
+        zoom_anchors[row_key] = anchor_x
         zoom_far_caps[row_key] = xb
 
         if mode == "static0" and stage == 1:
@@ -1534,9 +1537,15 @@ def build_schematic_scene(
         x_top = zoom_anchors[top_row]
         x_bot = zoom_anchors[bot_row]
         slanted = abs(x_top - x_bot) > 0.5
-        # When a slanted coupling shifts right toward the victim's receiver
-        # via labels, place the Cc text on the left side of the plates.
-        cc_label_left = slanted and (x_top + x_bot) / 2.0 > z_xb - 58.0
+        cx_cc = (x_top + x_bot) / 2.0
+        # Above the victim wire, the right side is clear until Rvia (z_xb).
+        # Below the victim wire, the right-hand Cg/2 label sits left of z_xb,
+        # while the area left of Cc (under R) is open.
+        if top_row == "left":
+            cc_label_left = slanted and cx_cc > z_xb - 72.0
+        else:
+            cc_label_left = (data.cg_stage_f is not None and cx_cc > z_xb - 145.0) or (
+                slanted and cx_cc > z_xb - 72.0)
         items.append(SceneItem(
             kind="coupling_cap",
             x=x_top, y=y_top + 6.0, x2=x_bot, y2=y_bot - 6.0,
