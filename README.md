@@ -2685,8 +2685,9 @@ page edits `spice.deck_timeout_min` (per-deck simulator timeout in minutes,
 `0` = no timeout), enables LSF and edits every submission option, including
 `pilot_idle_min`, `pilot_host`, `pilot_port` and `pilot_pending_limit_min`. Use
 `execution.local_max_jobs` to cap simultaneous local simulator launches
-independently of the farm cap. Set it to `0` for automatic scheduling. A
-positive limit lets independent local Sweep points run concurrently.
+independently of the farm cap. Set it to `0` for automatic scheduling (uses
+the host's available worker slots, running independent Sweep points
+concurrently); set it to `1` to run local Sweep points one at a time.
 
 ```toml
 [execution.lsf]

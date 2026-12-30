@@ -16,11 +16,15 @@ from longhaul.transient import SimulationOutput
 
 
 def test_routes_run_in_plan_order_tightest_limit_first(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
     plan, calls = small_plan(pdk), []
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = dc_replace(tech.cfg, local_max_jobs=1)
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
         calls.append((route, max_tran_ns, sweep_id))
         return canned_result(route, max_tran_ns, sweep_id=sweep_id)
-    got = list(run_sweep(fake_tech(pdk, tmp_path), plan, "s1", solve_fn=fake))
+    got = list(run_sweep(tech, plan, "s1", solve_fn=fake))
     assert [(c[0], c[1]) for c in calls] == [
         (r.route, p.max_tran_ns) for r in plan.routes for p in r.points]
     assert calls[0][1] == 0.3 and calls[1][1] == 0.5
@@ -58,21 +62,29 @@ def test_sweep_stays_local_without_execution_settings(pdk, tmp_path):
 
 
 def test_cancel_stops_before_the_next_solve(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
     token, calls = CancelToken(), []
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = dc_replace(tech.cfg, local_max_jobs=1)
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
         calls.append(route)
         if len(calls) == 2:
             token.cancel()
         return canned_result(route, max_tran_ns)
-    got = list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", cancel=token,
+    got = list(run_sweep(tech, small_plan(pdk), "s", cancel=token,
                          solve_fn=fake))
     assert len(got) == 2 and len(calls) == 2
 
 
 def test_a_cancelled_result_is_kept_and_ends_the_run(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = dc_replace(tech.cfg, local_max_jobs=1)
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
         return canned_result(route, max_tran_ns, status="cancelled")
-    got = list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", solve_fn=fake))
+    got = list(run_sweep(tech, small_plan(pdk), "s", solve_fn=fake))
     assert [g.status for g in got] == ["cancelled"]
 
 
@@ -82,8 +94,9 @@ def test_a_raising_solve_is_a_failed_point_and_the_run_goes_on(pdk, tmp_path):
             raise RouteError("drive: nope")
         return canned_result(route, max_tran_ns)
     got = list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", solve_fn=fake))
-    assert [g.status for g in got] == ["failed"] * 6 + ["met"] * 6
-    assert got[0].error == "drive: nope"
+    assert sorted(g.status for g in got) == ["failed"] * 6 + ["met"] * 6
+    failed = [g for g in got if g.status == "failed"]
+    assert all(g.error == "drive: nope" for g in failed)
 
 
 def record(tech, route, limit_ns, probe_keys=(), **changes):
@@ -460,7 +473,10 @@ def test_width_sweep_crosses_a_track_boundary(pdk, tmp_path):
         return solve_route(tech_, route, limit, cancel=cancel, progress=progress,
                            sweep_id=sweep_id, simulate_fn=fake_sim)
 
-    points = list(run_sweep(tech, plan, "s-going", solve_fn=through_real_solve))
+    points = sorted(
+        run_sweep(tech, plan, "s-going", solve_fn=through_real_solve),
+        key=lambda pt: pt.route.width_factor,
+    )
     tracks = []
     for pt in points:
         result = pt.result
@@ -496,7 +512,10 @@ def _abort_tech(pdk, tmp_path):
 
 
 def test_abort_on_failure_stops_a_sequential_sweep(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
     tech, plan = _abort_tech(pdk, tmp_path), _four_point_plan(pdk)
+    tech.cfg = dc_replace(tech.cfg, local_max_jobs=1)
     calls = []
 
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
@@ -600,6 +619,7 @@ def test_a_tolerated_probe_failure_aborts_the_sweep(pdk, tmp_path):
     from dataclasses import replace as dc_replace
 
     tech, plan = _abort_tech(pdk, tmp_path), _four_point_plan(pdk)
+    tech.cfg = dc_replace(tech.cfg, local_max_jobs=1)
     calls = []
 
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
@@ -734,3 +754,34 @@ def test_farm_sweep_splits_the_farm_cap_across_points(pdk, tmp_path):
     assert len(got) == 3
     assert [batch for batch, _executor in calls] == [2, 2, 2]
     assert all(executor is farm for _batch, executor in calls)
+
+
+def test_local_auto_sweep_runs_points_concurrently_up_to_workers(pdk, tmp_path):
+    from dataclasses import replace
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, local_max_jobs=0)
+    tech.workers = 5
+    plan = _points_plan(pdk, [1000.0, 2000.0, 3000.0, 4000.0, 5000.0])
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    all_started = threading.Event()
+    batches = []
+
+    def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             batch=None, **extra):
+        with lock:
+            batches.append(batch)
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            if state["active"] >= 5:
+                all_started.set()
+        assert all_started.wait(5), "all 5 auto-local points never overlapped"
+        with lock:
+            state["active"] -= 1
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    got = list(run_sweep(tech, plan, "local-auto", solve_fn=fake))
+    assert len(got) == 5
+    assert state["peak"] == 5
+    assert batches == [1, 1, 1, 1, 1]

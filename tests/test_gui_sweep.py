@@ -455,10 +455,10 @@ def test_running_status_counts_active_simulations(qtbot, pdk, tmp_path):
         assert started.wait(5)
         qtbot.waitUntil(
             lambda: w.sweep_tab.status_label.text() == (
-                "running: 0 of 6 points · 1/2 simulations"),
+                "running: 0 of 6 points · 2/2 simulations"),
             timeout=5000)
         job = w.jobs.job("sweep")
-        assert job is not None and job.progress == "0 of 6 points · 1/2 simulations"
+        assert job is not None and job.progress == "0 of 6 points · 2/2 simulations"
     finally:
         release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
@@ -1857,7 +1857,7 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
 
 def test_abort_on_failure_shows_the_status(qtbot, pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, abort_on_failure=True)
+    tech.cfg = replace(tech.cfg, abort_on_failure=True, local_max_jobs=1)
     seen = []
 
     def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,

@@ -682,6 +682,7 @@ def test_an_out_dir_that_holds_a_sweep_is_refused(fake_cli):
 
 
 def test_ctrl_c_cancels_and_keeps_the_partial_results(fake_cli, monkeypatch, capsys):
+    fake_cli.tech.cfg = replace(fake_cli.tech.cfg, local_max_jobs=1)
     seen = []
 
     def interrupting(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
@@ -950,7 +951,7 @@ def test_cli_summary_lists_rc(result, capsys):
 
 
 def test_an_aborted_sweep_exits_1_and_names_the_point(fake_cli, monkeypatch, capsys):
-    fake_cli.tech.cfg = replace(fake_cli.tech.cfg, abort_on_failure=True)
+    fake_cli.tech.cfg = replace(fake_cli.tech.cfg, abort_on_failure=True, local_max_jobs=1)
     seen = []
 
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,

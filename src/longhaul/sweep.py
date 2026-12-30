@@ -817,9 +817,11 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
     and every solve inside it inherits that one. Closing the generator closes
     an executor the run created.
 
-    A farm executor (`allows_concurrent_points`) or an explicit local job limit
-    above one enables concurrent points. The shared compute budget limits the
-    actual simulator launches. Automatic local sweeps visit points one at a time.
+    A farm executor (`allows_concurrent_points`) or a multi-slot local run
+    (`local_max_jobs > 1`, or `local_max_jobs = 0` with `tech.workers > 1`)
+    enables concurrent points. The shared compute budget limits the actual
+    simulator launches. Single-slot local sweeps (`local_max_jobs = 1` or a
+    single worker) visit points one at a time.
     """
     owned = executor is None
     executor = run_executor(tech) if owned else executor
@@ -843,9 +845,16 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         return (point_result.result.status == "failed"
                 or bool(point_result.result.failed))
 
-    # The run's local cap is explicit; a farm executor supplies its own cap and
-    # allows points to overlap. Concurrent points split the slots in flight.
-    local_cap = getattr(tech.cfg, "local_max_jobs", 0) if executor is None else 0
+    # Local sweeps run points concurrently up to local_max_jobs (or tech.workers
+    # when local_max_jobs == 0); a farm executor supplies its own cap.
+    # Concurrent points split the slots in flight while ComputeBudget caps total
+    # simultaneous simulator launches.
+    if executor is None:
+        configured_cap = getattr(tech.cfg, "local_max_jobs", 0) or 0
+        local_cap = (configured_cap if configured_cap > 0
+                     else max(1, int(getattr(tech, "workers", 1) or 1)))
+    else:
+        local_cap = 0
     farm_concurrent = getattr(executor, "allows_concurrent_points", False)
     concurrent = len(points) > 1 and (local_cap > 1 or farm_concurrent)
     cap = local_cap or getattr(executor, "max_jobs", None)
