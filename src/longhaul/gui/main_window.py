@@ -644,6 +644,10 @@ class MainWindow(QMainWindow):
         self.study_log_label.setWordWrap(True)
         self.study_log_label.setVisible(False)
         self.summary_metrics = _SummaryMetrics()
+        self.results_footnote = QLabel("All measurements are for a single bit.")
+        self.results_footnote.setProperty("role", "muted")
+        self.results_footnote.setWordWrap(True)
+        self.results_footnote.setTextFormat(Qt.TextFormat.PlainText)
         self.diagram = RouteDiagramWidget()
         self._schematic_dialog: SchematicDialog | None = None
         self.diagram_heading = QLabel()
@@ -744,6 +748,7 @@ class MainWindow(QMainWindow):
         results_column.addWidget(self.study_log_label)
         results_column.addWidget(self.summary_metrics)
         results_column.addWidget(scroll, 1)
+        results_column.addWidget(self.results_footnote)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(results, "Results")

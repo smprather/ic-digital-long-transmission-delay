@@ -1042,6 +1042,7 @@ def build_solve_report_html(
         f'        <span class="section-meta">{_esc(status_label)}</span>\n'
         "      </div>\n"
         f'      {_results_section_html(result, selected_stage=effective_stage)}\n'
+        '      <p class="section-meta">All measurements are for a single bit.</p>\n'
         "    </section>\n"
         '    <section class="section" id="waveform">\n'
         '      <div class="section-header">\n'
