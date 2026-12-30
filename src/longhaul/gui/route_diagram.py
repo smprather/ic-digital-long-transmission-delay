@@ -1315,7 +1315,7 @@ def build_schematic_scene(
         return min(z_max_shift, aggr.stagger * z_stage_pitch)
 
     r_text = (f"R {_fmt_ohm(data.r_stage_ohm)}" if data.r_stage_ohm is not None else "R")
-    cg_half_text = (f"Cg/2 {_fmt_cap(data.cg_stage_f / 2.0)}"
+    cg_half_text = (f"Cg/2\n{_fmt_cap(data.cg_stage_f / 2.0)}"
                     if data.cg_stage_f is not None else "Cg/2")
     cc_text = (f"Cc {_fmt_cap(data.cc_side_stage_f)}"
                if data.cc_side_stage_f is not None else "Cc")
@@ -2266,7 +2266,20 @@ def draw_schematic(
             if item.label:
                 painter.setFont(f_small)
                 painter.setPen(colors.ink)
-                if meta.get("label_left"):
+                lines = item.label.splitlines()
+                if len(lines) > 1:
+                    fm_s = QFontMetrics(f_small)
+                    lh = fm_s.height() - 1.0
+                    align_h = (Qt.AlignmentFlag.AlignRight if meta.get("label_left")
+                               else Qt.AlignmentFlag.AlignLeft)
+                    tx = item.x - 103.0 if meta.get("label_left") else item.x + 8.0
+                    for idx, line in enumerate(lines):
+                        painter.drawText(
+                            QRectF(tx, item.y + 2.0 + idx * lh, 96.0, lh + 2.0),
+                            Qt.AlignmentFlag.AlignTop | align_h,
+                            line,
+                        )
+                elif meta.get("label_left"):
                     painter.drawText(
                         QRectF(item.x - 104.0, (item.y + item.y2) / 2.0 - 7.0, 96.0, 15.0),
                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
