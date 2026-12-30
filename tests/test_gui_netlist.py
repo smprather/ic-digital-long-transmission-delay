@@ -269,3 +269,83 @@ def test_two_windows_stay_open_and_the_main_window_stays_usable(
 
     w.close()
     assert not second.isVisible()
+
+
+def test_solve_tabs_include_waveforms_and_embedded_spice_netlist(qtbot, pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    records = {}
+    w = _window(qtbot, tech, _met_solver(records))
+    assert [w.tabs.tabText(i) for i in range(w.tabs.count())] == [
+        "Results", "Waveforms", "SPICE Netlist"]
+
+    # Before any solve, switching to SPICE Netlist shows the empty placeholder.
+    w.tabs.setCurrentWidget(w.netlist_view)
+    assert not w.netlist_view.save_button.isEnabled()
+    assert not w.netlist_view.copy_button.isEnabled()
+    assert "Run a solve" in w.netlist_view.empty_label.text()
+
+    # Once solved while visible, the embedded tab populates with the rebuilt deck.
+    _solve(w, qtbot)
+    built = records["built"]
+    assert w.netlist_view.save_button.isEnabled()
+    assert w.netlist_view.copy_button.isEnabled()
+    assert w.netlist_view.text("cycle") == built.decks["cycle"].text
+    assert built.key[:12] in w.netlist_view.info_label.text()
+
+
+def test_spice_syntax_highlighter_maps_all_nine_semantic_roles_with_aa_contrast(qapp):
+    from PyQt6.QtGui import QColor, QTextDocument
+
+    from longhaul.gui.netlist_highlight import (
+        DARK_SYNTAX_PALETTE,
+        LIGHT_SYNTAX_PALETTE,
+        TOKEN_ROLES,
+        SpiceSyntaxHighlighter,
+        TokenSpan,
+        spans_from_line_tokens,
+    )
+    from longhaul.gui.theme import THEMES, contrast_ratio
+
+    assert TOKEN_ROLES == (
+        "variable", "type", "function", "keyword", "property",
+        "string", "number", "comment", "operator",
+    )
+    for name in ("longhaul", "racing"):
+        theme = THEMES[name]
+        for role in TOKEN_ROLES:
+            colour = DARK_SYNTAX_PALETTE.color_for(role)
+            assert colour is not None
+            assert contrast_ratio(colour, theme.base) >= 4.5, (name, role, colour)
+    for role in TOKEN_ROLES:
+        colour = LIGHT_SYNTAX_PALETTE.color_for(role)
+        assert colour is not None
+        assert contrast_ratio(colour, "#ffffff") >= 4.5, (role, colour)
+
+    sample = '* hdr\n.include "m.sp"\nX1 in out buf_4 w=1u\n'
+    spans = [
+        TokenSpan(0, 5, "comment"),
+        TokenSpan(6, 8, "keyword"),
+        TokenSpan(15, 6, "string"),
+        TokenSpan(22, 2, "function"),
+        TokenSpan(25, 2, "variable"),
+        TokenSpan(32, 5, "type"),
+        TokenSpan(38, 1, "property"),
+        TokenSpan(39, 1, "operator"),
+        TokenSpan(40, 2, "number"),
+    ]
+    doc = QTextDocument(sample)
+    hl = SpiceSyntaxHighlighter(doc, theme=THEMES["longhaul"])
+    hl.set_tokens(sample, spans)
+
+    block0 = doc.findBlockByNumber(0)
+    fmt0 = block0.layout().formats()
+    assert any(r.format.foreground().color() == QColor(DARK_SYNTAX_PALETTE.comment)
+               and r.format.fontItalic() for r in fmt0)
+    block2 = doc.findBlockByNumber(2)
+    colours2 = {r.format.foreground().color().name() for r in block2.layout().formats()}
+    for role in ("function", "variable", "type", "property", "operator", "number"):
+        assert DARK_SYNTAX_PALETTE.color_for(role).lower() in colours2
+
+    # 1-based line/col helper converts cleanly too.
+    converted = spans_from_line_tokens(sample, [(2, 1, 8, "keyword"), (3, 1, 2, "function")])
+    assert converted == [TokenSpan(6, 8, "keyword"), TokenSpan(22, 2, "function")]

@@ -991,7 +991,7 @@ def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False,
 def test_the_results_tabs_are_named(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     assert [w.tabs.tabText(i) for i in range(w.tabs.count())] == [
-        "Results", "End-of-line waveform"]
+        "Results", "Waveforms", "SPICE Netlist"]
 
 
 def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):

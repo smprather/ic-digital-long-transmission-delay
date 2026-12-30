@@ -82,7 +82,7 @@ from longhaul.gui.jobs import (
 from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tooltip
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
-from longhaul.gui.netlist_window import NetlistWindow
+from longhaul.gui.netlist_window import NetlistView, NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import (
     RouteDiagramData,
@@ -351,6 +351,7 @@ class MainWindow(QMainWindow):
         self._theme_actions: dict[str, QAction] = {}
         self._theme_group: QActionGroup | None = None
         self.netlist_windows: list[NetlistWindow] = []
+        self._netlist_dirty = True
         self._reload_panel: LoadProgressPanel | None = None
         self._reload_progress: QtLoadProgress | None = None
         self.cache_from_label: QLabel | None = None
@@ -750,9 +751,11 @@ class MainWindow(QMainWindow):
         results_column.addWidget(scroll, 1)
         results_column.addWidget(self.results_footnote)
 
+        self.netlist_view = NetlistView()
         self.tabs = QTabWidget()
         self.tabs.addTab(results, "Results")
-        self.tabs.addTab(self.wave_canvas, "End-of-line waveform")
+        self.tabs.addTab(self.wave_canvas, "Waveforms")
+        self.tabs.addTab(self.netlist_view, "SPICE Netlist")
         self.tabs.currentChanged.connect(self._on_wave_tab_changed)
         # The results are the point of the tab: keep them a readable height even when
         # the window is short, and let the control block scroll instead of squeezing
@@ -2140,11 +2143,14 @@ class MainWindow(QMainWindow):
                else (None, self._empty_note()))
         if key != self._drawn:
             self._drawn = key
+            self._netlist_dirty = True
             if result is not None:
                 self._build_panel(result)
                 self._draw_waveform(result, self._accepted_tech or self.tech)
             else:
                 self._blank_results(self._empty_note())
+            if self.tabs.currentWidget() is self.netlist_view:
+                self._refresh_netlist_tab()
         self._render_diagram()
         self.result_label.setText(self._text_for(request, result)
                                   if result is not None else "")
@@ -2362,6 +2368,51 @@ class MainWindow(QMainWindow):
         if self.tabs.currentWidget() is self.wave_canvas:
             # Deferred one tick so the layout has sized the canvas first.
             QTimer.singleShot(0, self._redraw_wave)
+        elif self.tabs.currentWidget() is self.netlist_view and self._netlist_dirty:
+            self._refresh_netlist_tab()
+
+    def _build_accepted_decks(self):
+        """Rebuild the top-level decks for the accepted met solve, or None."""
+        result = self._accepted
+        request = self._accepted_request
+        if (result is None or request is None or result.status != "met"
+                or result.probe is None):
+            return None
+        tech = self._accepted_tech or self.tech
+        coarse_tran_s = (dict(result.fast_seed.tran_worst_s)
+                         if result.fast_seed is not None
+                         and result.fast_seed.tran_worst_s else None)
+        built = probe_decks(
+            tech, request.route, result.probe.n_stages,
+            end_kind=result.probe.end_kind,
+            max_tran_ns=request.max_tran_ns,
+            coarse_tran_s=coarse_tran_s)
+        return result, request, built
+
+    def _refresh_netlist_tab(self) -> None:
+        self._netlist_dirty = False
+        result = self._accepted
+        request = self._accepted_request
+        if result is None or request is None:
+            self.netlist_view.set_empty("Run a solve to view the SPICE netlist.")
+            return
+        if result.status != "met" or result.probe is None:
+            self.netlist_view.set_empty(
+                f"No SPICE netlist available (solve status: {result.status}).")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            built_tuple = self._build_accepted_decks()
+        except Exception as exc:  # noqa: BLE001 - any rebuild failure is reported
+            self.netlist_view.set_empty(f"Cannot rebuild the netlist: {exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if built_tuple is None:
+            self.netlist_view.set_empty("Run a solve to view the SPICE netlist.")
+            return
+        res, req, built = built_tuple
+        self.netlist_view.set_probe(res, req.route, built)
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self.wave_canvas and self._wave_dirty and event.type() in (
@@ -2688,27 +2739,17 @@ class MainWindow(QMainWindow):
             self.netlist_windows.remove(window)
 
     def _view_netlist(self) -> None:
-        result = self._accepted
-        request = self._accepted_request
-        if (result is None or request is None or result.status != "met"
-                or result.probe is None):
-            return
-        tech = self._accepted_tech or self.tech
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            coarse_tran_s = (dict(result.fast_seed.tran_worst_s)
-                             if result.fast_seed is not None
-                             and result.fast_seed.tran_worst_s else None)
-            built = probe_decks(
-                tech, request.route, result.probe.n_stages,
-                end_kind=result.probe.end_kind,
-                max_tran_ns=request.max_tran_ns,
-                coarse_tran_s=coarse_tran_s)
+            built_tuple = self._build_accepted_decks()
         except Exception as exc:  # noqa: BLE001 - any rebuild failure is reported
             self._set_status(f"cannot rebuild the netlist: {exc}")
             return
         finally:
             QApplication.restoreOverrideCursor()
+        if built_tuple is None:
+            return
+        result, request, built = built_tuple
         window = NetlistWindow(result, request.route, built, self)
         self.netlist_windows.append(window)
         window.destroyed.connect(
