@@ -625,9 +625,9 @@ def by_name(name: str) -> Output:
 # A probe's energies are the victim rail's window charge, leakage included,
 # so the panel and the CLI say so.
 _CYCLE_LABELS = {
-    "energy_rise_j": "Victim E(0->1), incl. leakage",
-    "energy_fall_j": "Victim E(1->0), incl. leakage",
-    "energy_cycle_j": "Victim supply energy / cycle, incl. leakage",
+    "energy_rise_j": "E(0->1), incl. leakage",
+    "energy_fall_j": "E(1->0), incl. leakage",
+    "energy_cycle_j": "Energy / cycle, incl. leakage",
 }
 
 

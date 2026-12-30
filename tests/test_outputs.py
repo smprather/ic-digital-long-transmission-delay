@@ -66,11 +66,11 @@ def test_groups():
 def test_probe_energy_labels(result):
     # Every probe is a cycle-window measurement, leakage included.
     assert outputs.label(outputs.by_name("energy_rise_j"), result) == \
-        "Victim E(0->1), incl. leakage"
+        "E(0->1), incl. leakage"
     assert outputs.label(outputs.by_name("energy_fall_j"), result) == \
-        "Victim E(1->0), incl. leakage"
+        "E(1->0), incl. leakage"
     assert outputs.label(outputs.by_name("energy_cycle_j"), result) == \
-        "Victim supply energy / cycle, incl. leakage"
+        "Energy / cycle, incl. leakage"
     # Without a probe the registry labels stand, and other names are untouched.
     no_probe = replace(result, probe=None)
     assert outputs.label(outputs.by_name("energy_rise_j"), no_probe) == "E(0->1)"
