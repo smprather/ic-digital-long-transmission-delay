@@ -229,6 +229,19 @@ def _end_cell(tech, result):
     return None
 
 
+def _predriver_cell(tech, route):
+    """The resolved pre-driver cell for `route`, or None if unavailable."""
+    resolver = getattr(tech.catalog, "resolve_predriver", None)
+    if resolver is None:
+        return None
+    return resolver(
+        getattr(route, "predriver", "") or getattr(tech.cfg, "predriver", ""),
+        route.vth,
+        tech.cfg.end_load_family,
+        tech.cfg.end_load_drive,
+    )
+
+
 def _aria_label(result, cell, end_cell, n: int, span: float, route) -> str:
     probe = result.probe
     stage_word = "stage" if n == 1 else "stages"
@@ -339,6 +352,8 @@ class RouteDiagramData:
     stage_length_um: float = 0.0
     cell_name: str = ""
     cell_inverting: bool = False
+    predriver_cell_name: str | None = None
+    predriver_inverting: bool = False
     end_cell_name: str | None = None
     end_cell_inverting: bool = False
     end_fanout: int = 1
@@ -440,6 +455,7 @@ class RouteDiagramData:
                                      "stage", stage))
             parts.append(DiagramSpan("route", route.layer, span))
         end_cell = _end_cell(tech, result)
+        predriver_cell = _predriver_cell(tech, route)
         notes: list[str] = []
         if probe.end_kind == "restorer" and end_cell is not None:
             parts.append(DiagramCell(end_cell.name, end_cell.inverting, "Restorer",
@@ -474,12 +490,15 @@ class RouteDiagramData:
                  else f"{route.below_layer} ({route.below_density:g}) below")
         above = ("no layer above" if route.above_layer == "none"
                  else f"{route.above_layer} ({route.above_density:g}) above")
-        facts = (
+        facts_list = [
             f"{route.layer} \u00b7 {_um(span)} / span",
             f"{width:.2f} \u00b5m width \u00b7 {spacing:.2f} \u00b5m spacing",
             " \u00b7 ".join([below, above,
                              "1 via cut" if cuts == 1 else f"{cuts} via cuts"]),
-        )
+        ]
+        if predriver_cell is not None:
+            facts_list.append(f"pre-driver {predriver_cell.name}")
+        facts = tuple(facts_list)
         r_stage, via_r, cg_stage, cg_split, cc_side_stage, cc_side_route = _extract_rc(result)
         delays, irs, default_stage, default_reason = _extract_stage_metrics(probe, n)
         rf = getattr(result, "facts", None)
@@ -493,6 +512,8 @@ class RouteDiagramData:
             aria_label=_aria_label(result, cell, end_cell, n, span, route),
             layer=route.layer, stage_length_um=span,
             cell_name=cell.name, cell_inverting=cell.inverting,
+            predriver_cell_name=None if predriver_cell is None else predriver_cell.name,
+            predriver_inverting=False if predriver_cell is None else predriver_cell.inverting,
             end_cell_name=None if end_cell is None else end_cell.name,
             end_cell_inverting=False if end_cell is None else end_cell.inverting,
             end_fanout=probe.end_fanout,
@@ -541,12 +562,16 @@ class RouteDiagramData:
                  else f"{route.below_layer} ({route.below_density:g}) below")
         above = ("no layer above" if route.above_layer == "none"
                  else f"{route.above_layer} ({route.above_density:g}) above")
-        facts = (
+        predriver_cell = _predriver_cell(tech, route)
+        facts_list = [
             f"{route.layer} \u00b7 {_um(span)} / span",
             f"{width:.2f} \u00b5m width \u00b7 {spacing:.2f} \u00b5m spacing",
             " \u00b7 ".join([below, above,
                              "1 via cut" if cuts == 1 else f"{cuts} via cuts"]),
-        )
+        ]
+        if predriver_cell is not None:
+            facts_list.append(f"pre-driver {predriver_cell.name}")
+        facts = tuple(facts_list)
         stage_word = "stage" if n == 1 else "stages"
         aria = (f"Best attempt: input A drives {n} {cell.name} {stage_word} over "
                 f"{route.length_um:.4g} micrometers of {route.layer}.")
@@ -562,6 +587,8 @@ class RouteDiagramData:
             aria_label=aria,
             layer=route.layer, stage_length_um=span,
             cell_name=cell.name, cell_inverting=cell.inverting,
+            predriver_cell_name=None if predriver_cell is None else predriver_cell.name,
+            predriver_inverting=False if predriver_cell is None else predriver_cell.inverting,
             sides=route.sides,
             shielded=route.shielded,
             r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
@@ -765,7 +792,8 @@ def build_schematic_scene(
     route_x0 = pad_x + label_w + 8.0
     route_x1 = width - pad_x - 8.0
 
-    a_w = 24.0
+    has_predriver = bool(data.predriver_cell_name)
+    a_w = 56.0 if has_predriver else 24.0
     if data.end_kind == "restorer":
         end_w = 142.0
     elif data.end_kind == "end_load":
@@ -795,6 +823,10 @@ def build_schematic_scene(
     tri_h = max(8.0, min(13.0, lane_step * 0.62))
     bubble_r = 2.4 if data.cell_inverting else 0.0
     tri_total = tri_w + (2 * bubble_r + 1.0 if data.cell_inverting else 0.0)
+    pd_bubble_r = 2.4 if data.predriver_inverting else 0.0
+    pd_tri_total = tri_w + (2 * pd_bubble_r + 1.0 if data.predriver_inverting else 0.0)
+    pd_x = route_x0 + 8.0
+    pd_out = pd_x + pd_tri_total
 
     def lane_stagger_px(lane_name: str) -> float:
         if lane_name in ("left", "right"):
@@ -866,15 +898,57 @@ def build_schematic_scene(
         dx = lane_stagger_px(lane_name)
         first_stage_drawn = False
 
-        # Victim A node before Stage 1
+        # Victim pre-driver + node A before Stage 1
         if lane_name == "victim":
-            ax = route_x0 + a_w * 0.42
+            if has_predriver:
+                items.append(SceneItem(
+                    kind="wire", x=route_x0, y=ly, x2=pd_x, y2=ly, role="victim",
+                    meta=(("lane", "victim"), ("segment", "pre_input")),
+                ))
+                pd_meta: tuple[tuple[str, object], ...] = (
+                    ("cell_role", "predriver"),
+                    ("lane", "victim"),
+                    ("inverting", data.predriver_inverting),
+                    ("cell_name", data.predriver_cell_name or ""),
+                )
+                if lane_step < 26.0:
+                    pd_meta = (*pd_meta, ("label_y", ov_lanes_bottom - 1.0))
+                else:
+                    pd_meta = (*pd_meta, ("label_above", True))
+                items.append(SceneItem(
+                    kind="end_cell", x=pd_x, y=ly, width=tri_w, height=tri_h,
+                    label="Pre", role="victim", meta=pd_meta,
+                ))
+                ax = pd_out + 10.0
+                items.append(SceneItem(
+                    kind="wire", x=pd_out, y=ly, x2=ax, y2=ly, role="victim",
+                    meta=(("lane", "victim"), ("segment", "predriver_out")),
+                ))
+            else:
+                ax = route_x0 + a_w * 0.42
             items.append(SceneItem(
                 kind="node_a", x=ax, y=ly, label="A", sublabel="Input", role="victim",
             ))
             items.append(SceneItem(
                 kind="wire", x=ax, y=ly, x2=stages_x0, y2=ly, role="victim",
                 meta=(("lane", "victim"), ("segment", "input")),
+            ))
+        elif (has_predriver and lane_name in ("left", "right")
+              and data.sides.timing == "launched" and mode in ("same", "opposite")):
+            items.append(SceneItem(
+                kind="wire", x=route_x0, y=ly, x2=pd_x, y2=ly, role=color_role,
+                meta=(("lane", lane_name), ("segment", "pre_input")),
+            ))
+            items.append(SceneItem(
+                kind="end_cell", x=pd_x, y=ly, width=tri_w, height=tri_h,
+                label="", role=color_role,
+                meta=(("cell_role", "predriver"), ("lane", lane_name),
+                      ("inverting", data.predriver_inverting),
+                      ("cell_name", data.predriver_cell_name or "")),
+            ))
+            items.append(SceneItem(
+                kind="wire", x=pd_out, y=ly, x2=stages_x0, y2=ly, role=color_role,
+                meta=(("lane", lane_name), ("segment", "predriver_out")),
             ))
 
         for col_idx, (col_kind, payload, x0, x1) in enumerate(col_bounds):
@@ -1001,6 +1075,22 @@ def build_schematic_scene(
                     kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
                     role="victim",
                 ))
+        elif (lane_name in ("left", "right")
+              and mode in ("same", "opposite", "static0")
+              and data.end_kind in ("end_load", "restorer")
+              and data.end_cell_name):
+            n_el_x = stages_x1 + 18.0
+            items.append(SceneItem(
+                kind="wire", x=stages_x1, y=ly, x2=n_el_x, y2=ly, role=color_role,
+                meta=(("lane", lane_name), ("segment", "end_load")),
+            ))
+            items.append(SceneItem(
+                kind="end_cell", x=n_el_x, y=ly, width=tri_w, height=tri_h,
+                label="", role=color_role,
+                meta=(("cell_role", "end_load"), ("lane", lane_name),
+                      ("inverting", data.end_cell_inverting),
+                      ("cell_name", data.end_cell_name)),
+            ))
 
     # Overview dotted coupling links between adjacent lanes (no solder dots!).
     gap_v = max(2.5, lane_step * 0.14)
@@ -2186,7 +2276,9 @@ def draw_schematic(
                 painter.setFont(f_end)
                 painter.setPen(colors.muted)
                 lh = QFontMetrics(f_end).height() + 2.0
-                if meta.get("label_above"):
+                if meta.get("label_y") is not None:
+                    ly_txt = float(meta["label_y"])
+                elif meta.get("label_above"):
                     clearance = float(meta.get("label_clearance") or 0.0)
                     above_top = max(item.height / 2.0, clearance)
                     ly_txt = item.y - above_top - lh - 2.0

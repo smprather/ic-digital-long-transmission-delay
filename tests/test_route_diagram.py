@@ -387,7 +387,8 @@ def test_restorer_and_fanout_end_structure():
 
     end_cells = {(i.meta_dict().get("cell_role")): i
                  for i in items(scene, "end_cell")
-                 if not i.meta_dict().get("zoom")}
+                 if not i.meta_dict().get("zoom")
+                 and i.role == "victim"}
     assert set(end_cells) == {"restorer", "fanout"}
     assert end_cells["fanout"].label == "×3"
     assert end_cells["fanout"].meta_dict()["fanout"] == 3
@@ -406,10 +407,45 @@ def test_end_load_end_structure():
 
     end_loads = [i for i in items(scene, "end_cell")
                  if i.meta_dict().get("cell_role") == "end_load"
-                 and not i.meta_dict().get("zoom")]
+                 and not i.meta_dict().get("zoom")
+                 and i.role == "victim"]
     assert end_loads and end_loads[0].label == "End load"
     node_b = next(i for i in items(scene, "node_b") if i.label == "B")
     assert node_b.x < end_loads[0].x  # B sits before the load it measures up to
+
+
+def test_predrivers_and_neighbor_end_loads_are_drawn(pdk):
+    result = make_result(pdk, 4, end_kind="end_load", end_cell=CELL, length_um=2000.0)
+    result = dataclasses.replace(
+        result, route=dataclasses.replace(result.route, predriver="sg13cmos5l_inv_2"))
+    data = RouteDiagramData.from_result(pdk, result)
+    assert data is not None
+    assert data.predriver_cell_name == "sg13cmos5l_inv_2"
+    assert data.predriver_inverting is True
+    assert "pre-driver sg13cmos5l_inv_2" in data.facts
+    scene = scene_for(data)
+    preds = [i for i in items(scene, "end_cell")
+             if i.meta_dict().get("cell_role") == "predriver"]
+    assert {i.meta_dict().get("lane") for i in preds} == {"left", "victim", "right"}
+    assert all(i.meta_dict().get("inverting") is True for i in preds)
+    victim_pre = next(i for i in preds if i.meta_dict().get("lane") == "victim")
+    node_a = next(i for i in items(scene, "node_a") if i.label == "A")
+    assert victim_pre.x < node_a.x
+    neighbor_loads = [i for i in items(scene, "end_cell")
+                      if i.meta_dict().get("cell_role") == "end_load"
+                      and i.meta_dict().get("lane") in ("left", "right")]
+    assert {i.meta_dict().get("lane") for i in neighbor_loads} == {"left", "right"}
+
+    # Shielded route has only the victim pre-driver and no neighbor end loads.
+    shield_res = dataclasses.replace(
+        result, route=dataclasses.replace(result.route, shielded=True))
+    shield_scene = scene_for(RouteDiagramData.from_result(pdk, shield_res))
+    shield_preds = [i for i in items(shield_scene, "end_cell")
+                    if i.meta_dict().get("cell_role") == "predriver"]
+    assert {i.meta_dict().get("lane") for i in shield_preds} == {"victim"}
+    assert not [i for i in items(shield_scene, "end_cell")
+                if i.meta_dict().get("cell_role") == "end_load"
+                and i.meta_dict().get("lane") in ("left", "right")]
 
 
 def test_open_end_has_no_end_cell():

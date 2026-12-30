@@ -1682,7 +1682,8 @@ def test_route_diagram_end_load_boundary(pdk):
     assert data.facts == (
         "Metal4 · 416.7 µm / span",
         "0.20 µm width · 0.28 µm spacing",
-        "Metal3 (0.3) below · TopMetal1 (0.3) above · 1 via cut")
+        "Metal3 (0.3) below · TopMetal1 (0.3) above · 1 via cut",
+        "pre-driver sg13cmos5l_buf_4")
     assert data.title == "5000 µm route"
     assert data.subtitle == "12 stages"
     assert data.notes == ()
