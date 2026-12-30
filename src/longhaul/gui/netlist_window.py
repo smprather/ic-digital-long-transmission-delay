@@ -17,7 +17,11 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.gui import format as gui_format
-from longhaul.gui.netlist_highlight import SpiceSyntaxHighlighter, TokenizeFn
+from longhaul.gui.netlist_highlight import (
+    SpiceSyntaxHighlighter,
+    TokenizeFn,
+    dialect_for_simulator,
+)
 from longhaul.gui.theme import mono_font
 from longhaul.model import RouteInputs
 from longhaul.probe import ProbeDecks
@@ -124,7 +128,11 @@ class NetlistView(QWidget):
             assert doc is not None
             highlighter = SpiceSyntaxHighlighter(doc)
             editor.setPlainText(deck.text)
-            highlighter.set_source(deck.text, tokenizer=self._tokenizer)
+            highlighter.set_source(
+                deck.text,
+                dialect=dialect_for_simulator(built.simulator_name),
+                tokenizer=self._tokenizer,
+            )
             self._highlighters.append(highlighter)
             self.tabs.addTab(editor, edge)
         self.tabs.blockSignals(False)

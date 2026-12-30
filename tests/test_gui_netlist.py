@@ -349,3 +349,35 @@ def test_spice_syntax_highlighter_maps_all_nine_semantic_roles_with_aa_contrast(
     # 1-based line/col helper converts cleanly too.
     converted = spans_from_line_tokens(sample, [(2, 1, 8, "keyword"), (3, 1, 2, "function")])
     assert converted == [TokenSpan(6, 8, "keyword"), TokenSpan(22, 2, "function")]
+
+
+def test_tokenize_spice_netlist_consumes_oeft_highlight_tokens(monkeypatch):
+    from types import SimpleNamespace
+
+    import spice_tools
+
+    from longhaul.gui.netlist_highlight import (
+        TokenSpan,
+        dialect_for_simulator,
+        tokenize_spice_netlist,
+    )
+
+    assert dialect_for_simulator("ngspice") == "ngspice"
+    assert dialect_for_simulator("Spectre") == "spectre"
+    assert dialect_for_simulator("custom") == "auto"
+
+    seen = []
+
+    def fake_highlight(text, *, dialect="auto"):
+        seen.append((text, dialect))
+        return [
+            SimpleNamespace(start=0, end=5, kind="comment"),
+            SimpleNamespace(start=6, end=14, kind="keyword"),
+            SimpleNamespace(start=15, end=15, kind="operator"),  # empty ignored
+            SimpleNamespace(start=16, end=20, kind="unknown_kind"),  # unmapped ignored
+        ]
+
+    monkeypatch.setattr(spice_tools, "highlight_tokens", fake_highlight, raising=False)
+    spans = tokenize_spice_netlist('* hdr\n.include "m.sp"', dialect="ngspice")
+    assert seen == [('* hdr\n.include "m.sp"', "ngspice")]
+    assert spans == [TokenSpan(0, 5, "comment"), TokenSpan(6, 8, "keyword")]

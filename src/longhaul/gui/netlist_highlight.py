@@ -42,7 +42,7 @@ class TokenSpan:
     role: str
 
 
-TokenizeFn = Callable[[str], Sequence[TokenSpan]]
+TokenizeFn = Callable[[str, str], Sequence[TokenSpan]]
 
 
 @dataclass(frozen=True)
@@ -114,9 +114,9 @@ def build_char_formats(palette: SyntaxPalette) -> dict[str, QTextCharFormat]:
     return formats
 
 
-# Placeholder mapping from open-eda-file-tools (`spice_tools`) token kinds to
-# `TOKEN_ROLES`. Populated once the oeft tokenizer API lands.
-OEFT_TOKEN_MAP: dict[str, str] = {}
+# Identity mapping for open-eda-file-tools `spice_tools.highlight_tokens`,
+# whose `HighlightToken.kind` strings already use the nine `TOKEN_ROLES`.
+OEFT_TOKEN_MAP: dict[str, str] = {role: role for role in TOKEN_ROLES}
 
 
 def map_oeft_token(kind: str) -> str | None:
@@ -125,6 +125,14 @@ def map_oeft_token(kind: str) -> str | None:
     if role is None:
         role = OEFT_TOKEN_MAP.get(kind.lower())
     return role if role in TOKEN_ROLES else None
+
+
+def dialect_for_simulator(simulator_name: str | None) -> str:
+    """Map a Longhaul simulator backend name onto a `spice_tools` dialect."""
+    name = (simulator_name or "").strip().lower()
+    if name in ("ngspice", "spectre", "hspice", "ltspice"):
+        return name
+    return "auto"
 
 
 def spans_from_line_tokens(
@@ -148,14 +156,28 @@ def spans_from_line_tokens(
     return spans
 
 
-def tokenize_spice_netlist(text: str) -> list[TokenSpan]:
-    """Tokenize a SPICE netlist via `open-eda-file-tools` when available.
+def tokenize_spice_netlist(text: str, dialect: str = "auto") -> list[TokenSpan]:
+    """Tokenize a SPICE/Spectre netlist via `spice_tools.highlight_tokens`.
 
-    Returns an empty list until the `oeft` tokenized-parse API is wired in,
-    keeping the viewer functional with plain text in the meantime.
+    Falls back cleanly to an empty list when running against an older
+    `open-eda-file-tools` build that predates `highlight_tokens`.
     """
-    _ = text
-    return []
+    if not text:
+        return []
+    try:
+        import spice_tools
+    except ImportError:
+        return []
+    highlight = getattr(spice_tools, "highlight_tokens", None)
+    if highlight is None:
+        return []
+    spans: list[TokenSpan] = []
+    for tok in highlight(text, dialect=dialect):
+        role = map_oeft_token(tok.kind)
+        length = tok.end - tok.start
+        if role is not None and length > 0:
+            spans.append(TokenSpan(start=tok.start, length=length, role=role))
+    return spans
 
 
 def _index_spans_by_line(
@@ -213,10 +235,16 @@ class SpiceSyntaxHighlighter(QSyntaxHighlighter):
         self._by_line = _index_spans_by_line(text, spans)
         self.rehighlight()
 
-    def set_source(self, text: str, tokenizer: TokenizeFn | None = None) -> None:
+    def set_source(
+        self,
+        text: str,
+        *,
+        dialect: str = "auto",
+        tokenizer: TokenizeFn | None = None,
+    ) -> None:
         """Tokenize `text` with `tokenizer` (default: `tokenize_spice_netlist`)."""
         fn = tokenizer if tokenizer is not None else tokenize_spice_netlist
-        self.set_tokens(text, fn(text))
+        self.set_tokens(text, fn(text, dialect))
 
     def refresh_theme(self, theme: Theme | None = None) -> None:
         """Recompute character formats for the current theme and rehighlight."""
