@@ -2431,10 +2431,15 @@ def draw_schematic(
                 )
                 painter.setPen(colors.muted)
                 painter.setFont(f_tiny)
-                text_over_lines(
-                    QRectF(item.x, item.y + 1.0, item.width + 22.0, lh_sub),
-                    Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+                sub_text = fm_sub.elidedText(
                     item.sublabel,
+                    Qt.TextElideMode.ElideRight,
+                    int(max(20.0, item.width)),
+                )
+                text_over_lines(
+                    QRectF(item.x, item.y + 1.0, item.width + 2.0, lh_sub),
+                    Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+                    sub_text,
                 )
             else:
                 painter.setPen(col)

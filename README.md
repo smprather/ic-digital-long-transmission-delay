@@ -310,12 +310,13 @@ structure:
   Stages: 8
   Stage length: 375 um
   Cells: 8
-  Area: 116 um2
-  Area / mm: 38.7 um2/mm
+  Total cell area: 116 um2
+  Cell area / mm: 38.7 um2/mm
+  Route area / mm: 480 um2/mm
 energy:
-  Victim E(0->1), incl. leakage: 2.32 pJ
-  Victim E(1->0), incl. leakage: 167 fJ
-  Victim supply energy / cycle, incl. leakage: 2.49 pJ
+  E(0->1), incl. leakage: 2.32 pJ
+  E(1->0), incl. leakage: 167 fJ
+  Energy / cycle, incl. leakage: 2.49 pJ
   Power / frequency: 2.49 mW/GHz
   Energy / mm: 830 fJ/mm
   Energy vs ideal: 1.13x ideal

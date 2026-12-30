@@ -415,3 +415,20 @@ def test_live_oeft_highlight_tokens_colors_built_netlist_tab(qtbot, pdk, tmp_pat
         dialect="spectre",
     )
     assert {"comment", "keyword", "type", "number"}.issubset({s.role for s in spectre_spans})
+
+    # Embedded NetlistView also provides a Pop out button and refreshes on theme switch.
+    assert w.netlist_view.pop_out_button is not None
+    assert w.netlist_view.pop_out_button.isEnabled()
+    w.netlist_view.pop_out_button.click()
+    assert len(w.netlist_windows) == 1
+    popout = w.netlist_windows[0]
+
+    calls = []
+    orig_view = w.netlist_view.refresh_theme
+    orig_pop = popout.view.refresh_theme
+    w.netlist_view.refresh_theme = lambda: (calls.append("tab"), orig_view())
+    popout.view.refresh_theme = lambda: (calls.append("popout"), orig_pop())
+    w._on_theme_action("racing")
+    assert calls == ["tab", "popout"]
+    w._on_theme_action("longhaul")
+    popout.close()

@@ -96,7 +96,7 @@ class EndSpec:
 
     kind: str  # "open", "end_load" or "restorer"
     cell: Cell | None = None
-    fanout: int = 1  # restorer load copies, written as one instance with m=
+    fanout: int = 1  # restorer load copies (expanded as explicit parallel instances)
 
 
 @dataclass(frozen=True)

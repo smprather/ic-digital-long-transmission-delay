@@ -42,7 +42,8 @@ class NetlistView(QWidget):
     """Reusable read-only SPICE deck viewer, one tab per edge, with highlighting."""
 
     def __init__(self, parent: QWidget | None = None, *,
-                 tokenizer: TokenizeFn | None = None) -> None:
+                 tokenizer: TokenizeFn | None = None,
+                 on_pop_out=None) -> None:
         super().__init__(parent)
         self._tokenizer = tokenizer
         self._result: SolveResult | None = None
@@ -74,9 +75,17 @@ class NetlistView(QWidget):
         self.save_button = QPushButton("Save As...")
         self.save_button.setEnabled(False)
         self.save_button.clicked.connect(self._save_as)
+        self.pop_out_button: QPushButton | None = None
+        if callable(on_pop_out):
+            self.pop_out_button = QPushButton("Pop out")
+            self.pop_out_button.setEnabled(False)
+            self.pop_out_button.setToolTip("Open this netlist in a separate window")
+            self.pop_out_button.clicked.connect(on_pop_out)
 
         self.button_row = QHBoxLayout()
         self.button_row.addStretch(1)
+        if self.pop_out_button is not None:
+            self.button_row.addWidget(self.pop_out_button)
         self.button_row.addWidget(self.copy_button)
         self.button_row.addWidget(self.save_button)
 
@@ -104,6 +113,8 @@ class NetlistView(QWidget):
         self.note_label.setText("")
         self.copy_button.setEnabled(False)
         self.save_button.setEnabled(False)
+        if self.pop_out_button is not None:
+            self.pop_out_button.setEnabled(False)
 
     def set_probe(self, result: SolveResult, route: RouteInputs,
                   built: ProbeDecks) -> None:
@@ -154,6 +165,8 @@ class NetlistView(QWidget):
         self._set_note()
         self.copy_button.setEnabled(bool(self._edges))
         self.save_button.setEnabled(bool(self._edges))
+        if self.pop_out_button is not None:
+            self.pop_out_button.setEnabled(bool(self._edges))
         self._update_info()
 
     def refresh_theme(self) -> None:

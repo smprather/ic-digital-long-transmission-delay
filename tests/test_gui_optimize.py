@@ -371,8 +371,10 @@ def test_size_by_nothing_draws_every_dot_the_same_size(qtbot, pdk, tmp_path):
 def test_size_by_offers_only_physical_magnitudes(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path, free=("drive", "width_factor"))
     items = [tab.size_combo.itemData(i) for i in range(tab.size_combo.count())]
-    assert items == ["Nothing", "Area (µm²)", "Energy (pJ)", "Late variation delay (ns)",
-                     "Base delay (ns)", "Window (ps)", "IR drop (%)", "Drive", "Width (× min)"]
+    assert items == ["Nothing", "Area (µm²)", "Cell area / mm (µm²/mm)",
+                     "Route area / mm (µm²/mm)", "Energy (pJ)",
+                     "Late variation delay (ns)", "Base delay (ns)",
+                     "Window (ps)", "IR drop (%)", "Drive", "Width (× min)"]
     assert tab.size_combo.currentData() == "Nothing"
 
 
@@ -3447,7 +3449,8 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
     assert initial_headers[0] == "Rank"
     assert [h.split(" (", 1)[0] for h in initial_headers] == [
         "Rank", "Stages", "Late variation delay", "IR drop", "Energy",
-        "Area", "Signal pitch", "Objective", "Window", "Base delay", "Delay / length",
+        "Area", "Signal pitch", "Cell area / mm", "Route area / mm",
+        "Objective", "Window", "Base delay", "Delay / length",
         "Sigma early", "Sigma late",
     ]
 
@@ -3463,7 +3466,8 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
     assert [h.split(" (", 1)[0] for h in headers] == [
         "Rank", "Family", "Drive", "Routing layer", "Width",
         "Stages", "Late variation delay", "IR drop", "Energy", "Area",
-        "Signal pitch", "Objective", "Window", "Base delay", "Delay / length",
+        "Signal pitch", "Cell area / mm", "Route area / mm",
+        "Objective", "Window", "Base delay", "Delay / length",
         "Sigma early", "Sigma late", "Max transition", "Vth",
     ]
 
@@ -4476,6 +4480,16 @@ def test_save_and_load_preserves_table_and_graph_view_configuration(qtbot, pdk, 
     assert tab2.symbol_combo.currentData() == "Family"
     assert tab2.log_x.isChecked() is True
     assert tab2.log_y.isChecked() is False
+
+    # Sidebar shows resolved end-load cell name, table exposes route/cell area/mm,
+    # and time-column filters remap cleanly across ns <-> ps unit switches.
+    assert tab2.end_load_label.text() == "sg13cmos5l_buf_4"
+    spec_keys = {c.key for c in tab2._specs()}
+    assert {"cell_area_per_mm_um2", "route_area_per_mm_um2"} <= spec_keys
+    tab2._column_filters["Late variation delay (ns)"] = FilterRange(lo=0.5, hi=2.0)
+    assert tab2._prune_filters({"Late variation delay (ps)", "Energy (pJ)"}) is True
+    assert "Late variation delay (ns)" not in tab2._column_filters
+    assert tab2._column_filters["Late variation delay (ps)"] == FilterRange(lo=500.0, hi=2000.0)
 
     w2.close()
     w1.close()

@@ -1259,3 +1259,19 @@ def test_schematic_has_no_label_or_symbol_collisions(qapp, width, height, mode, 
             )
             hits = _schematic_collisions(data, width, height)
             assert not hits, f"{width}x{height} N={n} {mode} stag={stagger} {end_kind}: {hits}"
+
+
+def test_schematic_long_pdk_cell_names_elide_without_colliding(qapp):
+    data = dataclasses.replace(
+        make_data(3, mode="opposite", stagger=0.25, end_kind="end_load",
+                  end_cell_name="sky130_fd_sc_hd__buf_4", stage_length_um=333.3,
+                  default_stage=2),
+        cell_name="sky130_fd_sc_hd__buf_16",
+        predriver_cell_name="sky130_fd_sc_hd__buf_4",
+        r_stage_ohm=42.0, via_up_ohm=60.0, via_down_ohm=60.0, via_cuts=1,
+        pin_layer="Metal1", cg_stage_f=7.72e-15, cc_side_stage_f=67.3e-15,
+        cc_side_route_f=202e-15, vdd_v=1.08, supply_pin_ohms=70.0,
+        decap_cell="sky130_fd_sc_hd__decap_12", decap_count=4,
+    )
+    hits = _schematic_collisions(data, 920, 380)
+    assert not hits, hits

@@ -14,7 +14,7 @@ from longhaul.optimize import apply as apply_knob
 OPTIMIZE_COLUMN_IDS = (
     "family", "drive", "layer", "width_factor", "spacing_factor", "shielded",
     "n_stages", "delay_late_s", "ir_drop_pct", "energy_cycle_j", "area_um2",
-    "um_per_bit",
+    "um_per_bit", "cell_area_per_mm_um2", "route_area_per_mm_um2",
     "objective", "window_s", "delay_base_s", "delay_per_um_s",
     "sigma_early_s", "sigma_late_s",
     "max_tran_ns", "vth",

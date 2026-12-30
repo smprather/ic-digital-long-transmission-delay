@@ -308,8 +308,20 @@ _SYMBOL_NOTHING = "Nothing"
 #: plus drive strength and route width when those knobs are free. Discrete
 #: knobs (Vth, family, layer), stage counts, variation spreads and the
 #: dimensionless objective do not belong here; they already have colour and axes.
-_SIZE_MENUS = ("Area", "Energy", "Late variation delay", "Base delay", "Window",
+_SIZE_MENUS = ("Area", "Cell area / mm", "Route area / mm", "Energy",
+               "Late variation delay", "Base delay", "Window",
                "IR drop", "Drive", "Width")
+
+
+def _cell_area_per_mm(view: ScoredCandidate) -> float | None:
+    if view.area_um2 is None or view.route.length_um <= 0:
+        return None
+    return view.area_um2 / (view.route.length_um / 1000.0)
+
+
+def _route_area_per_mm(view: ScoredCandidate) -> float | None:
+    pitch = view.metric("um_per_bit")
+    return None if pitch is None else pitch * 1000.0
 
 
 def _time_column(base: str, key: str, getter, views, *, heat: bool = True,
@@ -402,6 +414,14 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
                 lambda v: (v.metric("um_per_bit") or 0.0),
                 lambda v: v.metric("um_per_bit"),
                 heat=True, lower_better=True, key="um_per_bit"),
+        _Column("Cell area / mm (µm²/mm)",
+                lambda v: "" if _cell_area_per_mm(v) is None else f"{_cell_area_per_mm(v):.4g}",
+                _cell_area_per_mm, _cell_area_per_mm,
+                heat=True, lower_better=True, key="cell_area_per_mm_um2"),
+        _Column("Route area / mm (µm²/mm)",
+                lambda v: "" if _route_area_per_mm(v) is None else f"{_route_area_per_mm(v):.4g}",
+                _route_area_per_mm, _route_area_per_mm,
+                heat=True, lower_better=True, key="route_area_per_mm_um2"),
         _Column("Objective", lambda v: "" if v.score is None else score_text(v.score),
                 lambda v: v.score, lambda v: v.score, heat=True, lower_better=True,
                 key="objective"),
@@ -1417,6 +1437,11 @@ class OptimizeTab(QWidget):
         content_layout.addLayout(labelled_row(
             setting_label("predriver"), self.predriver_combo,
             label_width=fixed_label_w))
+        self.end_load_label = QLabel("")
+        self.end_load_label.setProperty("role", "muted")
+        self._refresh_end_load_label()
+        content_layout.addLayout(labelled_row(
+            "End load", self.end_load_label, label_width=fixed_label_w))
         content_layout.addWidget(SectionHeading("Supply"))
         content_layout.addWidget(self.supply_slider)
         content_layout.addWidget(self.vdd_boost_slider)
@@ -2477,9 +2502,31 @@ class OptimizeTab(QWidget):
         self._sync_fixed_editors()
         self._show_base()
         self._validate_draft()
+        self._refresh_end_load_label()
         self._set_sigma(problem.sigma if problem.sigma is not None
                         else self.tech.cfg.variation_sigma)
         self._apply_view_spec(problem)
+
+    def _resolved_end_load_name(self, vth: str | None = None) -> str:
+        cfg = self.tech.cfg
+        target_vth = vth
+        if not target_vth:
+            vth_row = self.knobs.get("vth")
+            if vth_row is not None and not vth_row.free():
+                target_vth = vth_row.locked_text()
+        if not target_vth:
+            vths = self.tech.catalog.vths()
+            target_vth = vths[0] if vths else ""
+        try:
+            return self.tech.catalog.boundary_cell(
+                target_vth, cfg.end_load_family, cfg.end_load_drive).name
+        except (ConfigError, KeyError):
+            return f"{cfg.end_load_family}_{cfg.end_load_drive}"
+
+    def _refresh_end_load_label(self) -> None:
+        label = getattr(self, "end_load_label", None)
+        if label is not None:
+            label.setText(self._resolved_end_load_name())
 
     def _view_spec(self) -> ViewSpec:
         """Capture the table and graph view settings for saving into `optimize.toml`."""
@@ -3351,11 +3398,45 @@ class OptimizeTab(QWidget):
         popup.show()
 
     def _prune_filters(self, headers: set[str]) -> bool:
-        removed = [header for header in self._column_filters if header not in headers]
-        if not removed:
+        # Remap time-column filters seamlessly when display units switch (ns <-> ps).
+        by_base: dict[str, tuple[str, str]] = {}
+        for h in headers:
+            if h.endswith(" (ns)"):
+                by_base[h[:-5]] = (h, "ns")
+            elif h.endswith(" (ps)"):
+                by_base[h[:-5]] = (h, "ps")
+
+        changed = False
+        remapped: dict[str, ColumnFilter] = {}
+        for header, cf in list(self._column_filters.items()):
+            if header in headers:
+                remapped[header] = cf
+                continue
+            target = None
+            scale = 1.0
+            if header.endswith(" (ns)") and header[:-5] in by_base:
+                new_h, new_u = by_base[header[:-5]]
+                if new_u == "ps":
+                    target, scale = new_h, 1000.0
+            elif header.endswith(" (ps)") and header[:-5] in by_base:
+                new_h, new_u = by_base[header[:-5]]
+                if new_u == "ns":
+                    target, scale = new_h, 1e-3
+            if target is not None:
+                changed = True
+                if isinstance(cf, FilterRange):
+                    remapped[target] = FilterRange(
+                        lo=None if cf.lo is None else cf.lo * scale,
+                        hi=None if cf.hi is None else cf.hi * scale,
+                        keep_missing=cf.keep_missing,
+                    )
+                else:
+                    remapped[target] = cf
+            else:
+                changed = True
+        if not changed:
             return False
-        for header in removed:
-            del self._column_filters[header]
+        self._column_filters = remapped
         self._sync_filter_controls()
         return True
 
@@ -3793,8 +3874,11 @@ class OptimizeTab(QWidget):
         xcol, ycol, _ = self._plot_columns()
         is_best = (self.shown_best is not None
                    and view.identity == self.shown_best.identity)
-        return hover_card(view, self._scoring_problem(), is_best,
-                          (xcol.menu, ycol.menu)).html()
+        return hover_card(
+            view, self._scoring_problem(), is_best,
+            (xcol.menu, ycol.menu),
+            end_load_name=self._resolved_end_load_name(view.route.vth),
+        ).html()
 
     def _apply_row(self, row: int, column: int) -> None:
         item = self.results.item(row, column) or self.results.item(row, 0)
@@ -4318,7 +4402,8 @@ class HoverCard:
 
 
 def hover_card(view: ScoredCandidate, problem, is_best: bool,
-               plotted: tuple[str, ...] = ()) -> HoverCard:
+               plotted: tuple[str, ...] = (), *,
+               end_load_name: str | None = None) -> HoverCard:
     """The hover card for one design, with the axes named in `plotted` (menu
     names, such as "Energy") first.
 
@@ -4367,7 +4452,7 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
     fixed = [
         ("Below / above", f"{below_desc} / {above_desc}"),
         (setting_label("predriver"), r.predriver or "default"),
-        ("End load", "on"),
+        ("End load", end_load_name or "on"),
         (setting_label("via_cuts"), f"{r.via_cuts}"),
         (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
         (setting_label("length_um"), gui_format.format_si(r.length_um, "um")),

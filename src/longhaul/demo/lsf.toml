@@ -313,8 +313,8 @@ drive = 4
 #   "auto"     - evaluate both and keep the lower delay
 #   "even"     - the smallest passing even stage count above the odd one
 #   "restorer" - a restorer cell at point B
-# The restorer replaces the end load and drives `restore_fanout` copies of
-# itself, written as one instance with m=. Its output transition must also meet
+# The restorer replaces the end load and drives `restore_fanout` parallel
+# copies of itself. Its output transition must also meet
 # the max transition; when it does not, the fix is not used and the result
 # carries a warning naming [polarity]. Buffer routes ignore this section.
 [polarity]

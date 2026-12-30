@@ -23,7 +23,7 @@ NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "supply_pin_ohms", "vdd_boost_pct", "decap_pin_ohms",
            "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
-               "via_cuts", "decap_cell", "decap_count",
+               "via_cuts", "predriver", "decap_cell", "decap_count",
                "decap_neighbors", "shielded")
 PARAMS = NUMERIC + CATEGORICAL
 

@@ -273,3 +273,32 @@ def test_sweep_old_sides_different_and_one_sided_shield_fail():
     with pytest.raises(PlanError, match="one-sided shield"):
         parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}},
                      "sides": {"left": {"mode": "shield"}, "right": {"mode": "same"}}})
+
+
+def test_predriver_is_supported_in_sweep_fixed_and_axis(pdk):
+    from longhaul.sweep import full_values, plan_sweep
+
+    spec = parse_sweep({
+        "sweep": {
+            "x": {"param": "predriver", "values": ["sg13cmos5l_buf_4", "sg13cmos5l_inv_2"]},
+            "outputs": ["delay_late_s"],
+            "fixed": {"length_um": 2000.0},
+        }
+    })
+    assert spec.x.param == "predriver"
+    assert spec.x.values == ("sg13cmos5l_buf_4", "sg13cmos5l_inv_2")
+    assert "sg13cmos5l_inv_2" in full_values("predriver", pdk.cfg, pdk.catalog, pdk.stack)
+
+    plan = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert [pt.route.predriver for pt in plan.routes] == [
+        "sg13cmos5l_buf_4", "sg13cmos5l_inv_2"]
+
+    fixed_spec = parse_sweep({
+        "sweep": {
+            "x": {"param": "length_um", "values": [1000.0, 2000.0]},
+            "outputs": ["delay_late_s"],
+            "fixed": {"predriver": "sg13cmos5l_inv_2"},
+        }
+    })
+    fixed_plan = plan_sweep(fixed_spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert all(pt.route.predriver == "sg13cmos5l_inv_2" for pt in fixed_plan.routes)

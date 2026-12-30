@@ -24,7 +24,7 @@ from longhaul.sides import (
 from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 from longhaul.sweep_spec import PARAMS, _coerce, _scalar, _table
 
-SOLVE_PARAMS = (*PARAMS, "predriver")
+SOLVE_PARAMS = PARAMS
 
 
 def _coerce_solve(key: str, value: Any, where: str) -> Any:

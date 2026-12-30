@@ -751,7 +751,7 @@ class MainWindow(QMainWindow):
         results_column.addWidget(scroll, 1)
         results_column.addWidget(self.results_footnote)
 
-        self.netlist_view = NetlistView()
+        self.netlist_view = NetlistView(on_pop_out=self._view_netlist)
         self.tabs = QTabWidget()
         self.tabs.addTab(results, "Results")
         self.tabs.addTab(self.wave_canvas, "Waveforms")
@@ -1290,6 +1290,9 @@ class MainWindow(QMainWindow):
             app = QApplication.instance()
             if isinstance(app, QApplication):
                 install_theme(app, name)
+            self.netlist_view.refresh_theme()
+            for win in self.netlist_windows:
+                win.view.refresh_theme()
             self._sync_theme_actions()
             return
         if not self._confirm_busy_for_reload():

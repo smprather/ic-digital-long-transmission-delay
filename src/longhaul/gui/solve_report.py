@@ -783,6 +783,13 @@ def _netlist_section_html(
             msg = "No SPICE netlist included."
         return f'<div class="empty-box">{_esc(msg)}</div>'
 
+    from longhaul.gui.netlist_highlight import (
+        TOKEN_ROLES,
+        _index_spans_by_line,
+        dialect_for_simulator,
+        tokenize_spice_netlist,
+    )
+
     edge = "cycle" if "cycle" in decks.decks else next(iter(decks.decks))
     deck_text = decks.decks[edge].text
     line_count = len(deck_text.splitlines())
@@ -791,13 +798,25 @@ def _netlist_section_html(
                 else f"{byte_count} B")
     sp_filename = f"{_stem_base(result)}_{edge}.sp"
 
-    payload = {
+    role_index = {role: idx for idx, role in enumerate(TOKEN_ROLES)}
+    spans = tokenize_spice_netlist(
+        deck_text, dialect=dialect_for_simulator(decks.simulator_name))
+    by_line = _index_spans_by_line(deck_text, spans)
+    line_tokens: list[list[list[int]]] = [
+        [[col, length, role_index[role]] for col, length, role in by_line.get(i, ())]
+        for i in range(line_count)
+    ] if spans else []
+
+    payload: dict[str, Any] = {
         "text": deck_text,
         "filename": sp_filename,
         "edge": edge,
         "simulator": decks.simulator_name,
         "key": decks.key,
     }
+    if line_tokens:
+        payload["token_roles"] = list(TOKEN_ROLES)
+        payload["line_tokens"] = line_tokens
 
     notes: list[str] = [f'<div class="nl-note">{_esc(STOP_TIME_NOTE)}</div>']
     if result.probe is not None and decks.key != result.probe.key:

@@ -231,6 +231,34 @@
     return out || " ";
   }
 
+  function highlightFromTokens(line, entries, roles) {
+    if (!entries || entries.length === 0) {
+      return escapeHtml(line) || " ";
+    }
+    var out = "";
+    var cursor = 0;
+    for (var i = 0; i < entries.length; i++) {
+      var col = entries[i][0];
+      var len = entries[i][1];
+      var role = roles[entries[i][2]];
+      var end = Math.min(line.length, col + len);
+      if (col < cursor || end <= col) continue;
+      if (col > cursor) {
+        out += escapeHtml(line.slice(cursor, col));
+      }
+      if (role) {
+        out += '<span class="sp-' + role + '">' + escapeHtml(line.slice(col, end)) + "</span>";
+      } else {
+        out += escapeHtml(line.slice(col, end));
+      }
+      cursor = end;
+    }
+    if (cursor < line.length) {
+      out += escapeHtml(line.slice(cursor));
+    }
+    return out || " ";
+  }
+
   /* ---- Section outline parser ---- */
 
   function extractSections(lines) {
@@ -427,6 +455,9 @@
     var rowRefs = new Array(lines.length);
     var baseHtmls = new Array(lines.length);
 
+    var tokenRoles = Array.isArray(payload.token_roles) ? payload.token_roles : null;
+    var lineTokens = Array.isArray(payload.line_tokens) ? payload.line_tokens : null;
+
     for (var i = 0; i < lines.length; i++) {
       var tr = document.createElement("tr");
       tr.className = "nl-row";
@@ -438,7 +469,9 @@
 
       var tdCode = document.createElement("td");
       tdCode.className = "nl-code";
-      var html = highlightSpiceLine(lines[i]);
+      var html = (tokenRoles && lineTokens && i < lineTokens.length)
+        ? highlightFromTokens(lines[i], lineTokens[i], tokenRoles)
+        : highlightSpiceLine(lines[i]);
       baseHtmls[i] = html;
       tdCode.innerHTML = html;
 

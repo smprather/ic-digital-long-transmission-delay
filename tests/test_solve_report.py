@@ -371,6 +371,12 @@ def test_netlist_script_tag_escaping_and_roundtrip(qapp, pdk, tmp_path):
     # And the embedded JSON must still parse cleanly back to the exact text.
     decoded = json.loads(raw_json)
     assert decoded["text"] == tricky_text
+    assert decoded["token_roles"] == [
+        "variable", "type", "function", "keyword", "property",
+        "string", "number", "comment", "operator",
+    ]
+    assert isinstance(decoded["line_tokens"], list)
+    assert any(decoded["line_tokens"])
 
 
 def test_technology_changed_key_mismatch_warning(qapp, pdk, tmp_path):

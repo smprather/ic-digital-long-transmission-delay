@@ -27,13 +27,18 @@
   --ok-soft: rgba(115, 234, 211, 0.14);
 
   /* SPICE syntax highlighting (dark) */
-  --sp-comment: #7f97b5;
+  --sp-comment: #8aa2bf;
   --sp-directive: #c699ff;
   --sp-element: #73ead3;
-  --sp-keyword: #62d9f4;
+  --sp-keyword: #c699ff;
   --sp-param: #f4c474;
   --sp-number: #ff9b79;
   --sp-string: #b6d980;
+  --sp-variable: #93b8ff;
+  --sp-type: #62d9f4;
+  --sp-function: #73ead3;
+  --sp-property: #f4c474;
+  --sp-operator: #c2d0e2;
   --sp-match-bg: rgba(244, 196, 116, 0.32);
   --sp-match-active-bg: #f4c474;
   --sp-match-active-ink: #101826;
@@ -65,13 +70,18 @@
   --ok-soft: rgba(11, 122, 107, 0.11);
 
   /* SPICE syntax highlighting (light) */
-  --sp-comment: #64748b;
-  --sp-directive: #6d28d9;
+  --sp-comment: #475569;
+  --sp-directive: #6b21a8;
   --sp-element: #0b7a6b;
-  --sp-keyword: #1d4ed8;
-  --sp-param: #b45309;
-  --sp-number: #c2410c;
-  --sp-string: #15803d;
+  --sp-keyword: #6b21a8;
+  --sp-param: #9a3412;
+  --sp-number: #b45309;
+  --sp-string: #3f6212;
+  --sp-variable: #1e40af;
+  --sp-type: #0e7490;
+  --sp-function: #0b7a6b;
+  --sp-property: #9a3412;
+  --sp-operator: #334155;
   --sp-match-bg: rgba(234, 179, 8, 0.34);
   --sp-match-active-bg: #d97706;
   --sp-match-active-ink: #ffffff;
@@ -818,6 +828,11 @@ code, pre, .mono {
 .sp-param { color: var(--sp-param); }
 .sp-number { color: var(--sp-number); }
 .sp-string { color: var(--sp-string); }
+.sp-variable { color: var(--sp-variable); }
+.sp-type { color: var(--sp-type); }
+.sp-function { color: var(--sp-function); }
+.sp-property { color: var(--sp-property); }
+.sp-operator { color: var(--sp-operator); }
 
 mark.nl-hit {
   background: var(--sp-match-bg);
@@ -899,13 +914,18 @@ mark.nl-hit.nl-hit-active {
     --error-soft: rgba(197, 48, 48, 0.10);
     --ok: #0b7a6b;
     --ok-soft: rgba(11, 122, 107, 0.11);
-    --sp-comment: #64748b;
-    --sp-directive: #6d28d9;
+    --sp-comment: #475569;
+    --sp-directive: #6b21a8;
     --sp-element: #0b7a6b;
-    --sp-keyword: #1d4ed8;
-    --sp-param: #b45309;
-    --sp-number: #c2410c;
-    --sp-string: #15803d;
+    --sp-keyword: #6b21a8;
+    --sp-param: #9a3412;
+    --sp-number: #b45309;
+    --sp-string: #3f6212;
+    --sp-variable: #1e40af;
+    --sp-type: #0e7490;
+    --sp-function: #0b7a6b;
+    --sp-property: #9a3412;
+    --sp-operator: #334155;
     --sp-match-bg: rgba(234, 179, 8, 0.34);
     --sp-match-active-bg: #d97706;
     --sp-match-active-ink: #ffffff;
