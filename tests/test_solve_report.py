@@ -255,6 +255,7 @@ def test_met_solve_report_sections_inputs_results_svgs_and_netlist(qapp, pdk, tm
     assert "4000 µm" in inputs_html or "4 mm" in inputs_html
     assert inputs_html.count("opposite, phase 15°, stagger 0.5 (+500 µm)") == 2
     assert "Signal pitch" in inputs_html and "µm/bit" in inputs_html
+    assert "Tracks / bit" in inputs_html
     assert "launched" in inputs_html
     assert "20 ns" in inputs_html
     assert "+5 %" in inputs_html
@@ -819,6 +820,7 @@ def test_shielded_solve_report_shows_both_sides_the_same_and_signal_pitch(qapp, 
     # Shielded text includes shield mode and grounded-shield detail on both sides.
     assert inputs_html.count("Grounded shield wire with periodic taps") == 2
     assert "Signal pitch" in inputs_html and "µm/bit" in inputs_html
+    assert "Tracks / bit" in inputs_html
     assert "20 ns" in inputs_html
     # The schematic shows shield wires on both neighbor lanes.
     schem_html = _extract_section(doc, "schematic")

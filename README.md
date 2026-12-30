@@ -641,9 +641,11 @@ directly. Otherwise Longhaul queries it again at the shield width.
 
 The output `um_per_bit` ("Signal pitch", `um/bit`) is the routing width one
 bit consumes: unshielded `k * P`; shielded `2 * k_shield * P` (sig | shield |
-sig | shield, each shield shared by two bits). Wider spacing/width raises `k`;
-an upper layer's larger LEF pitch raises `P`; shielding doubles it. Via cuts do
-not change `um_per_bit`. A layer with no preferred direction, or no positive
+sig | shield, each shield shared by two bits), and `tracks_per_bit` ("Tracks /
+bit") is the corresponding track count (`k` unshielded, `2 * k_shield`
+shielded). Wider spacing/width raises `k`;
+an upper layer's larger LEF pitch raises `P`; shielding doubles both. Via cuts do
+not change `um_per_bit` or `tracks_per_bit`. A layer with no preferred direction, or no positive
 pitch across its routes, is refused naming the layer.
 
 Every other `[rc]` key — `magicrc`, `magic_tech`, `magic_style`, `corner`,
@@ -2093,7 +2095,7 @@ Different left/right settings or a one-sided shield are refused naming the
 difference and the new form. In Sweep files `shielded` and
 `spacing_factor` may also be axes, group-by parameters, or fixed values:
 `shielded` is two-valued (`false`/`true`) and `spacing_factor` samples its
-number grid. Outputs may list `um_per_bit` ("Signal pitch", `um/bit`).
+number grid. Outputs may list `um_per_bit` ("Signal pitch", `um/bit`) and `tracks_per_bit` ("Tracks / bit").
 
 Each same- or opposite-polarity neighbor also gets an outer route beyond
 it: a copy of the victim chain (same stimulus, repeater placement and end)
@@ -2468,8 +2470,9 @@ writes the non-dominated eligible designs over delay, window, energy, area and
 signal pitch as `pareto.csv` (rows without geometry use 0 for the signal-pitch
 axis, keeping older four-metric tables equivalent). With Matplotlib installed
 it also writes `pareto.png`. The GUI marks those rows in bold. Results tables
-and exports include the `Spacing (× min)`, `Shielded` and `Signal pitch (µm/bit)`
-columns (column picker ids `spacing_factor`, `shielded`, `um_per_bit`).
+and exports include the `Spacing (× min)`, `Shielded`, `Signal pitch (µm/bit)`
+and `Tracks / bit` columns (column picker ids `spacing_factor`, `shielded`,
+`um_per_bit`, `tracks_per_bit`).
 
 ### The run directory
 
@@ -2974,11 +2977,11 @@ The names are:
 |---|---|
 | timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
 | variation | `delay_base_s`, `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s`, `critical_edge` |
-| structure | `n_stages`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
+| structure | `n_stages`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2`, `route_area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
 | supply | `vdd_v`, `cell_vdd_min_v`, `ir_drop_pct`, `ir_drop_v`, `ir_drop_rise_pct`, `ir_drop_fall_pct`, `ir_drop_stage`, `ir_drop_edge` |
 | rc | `c_raw_total_f`, `c_total_f`, `c_raw_stage_f`, `c_stage_f`, `c_couple_stage_f`, `c_below_stage_f`, `c_above_stage_f`, `c_sub_stage_f`, `c_ground_stage_f`, `load_stage_f`, `r_stage_ohm`, `via_r_stage_ohm` |
-| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `min_space_um`, `space_um`, `um_per_bit`, `track_pitch_um` |
+| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `min_space_um`, `space_um`, `um_per_bit`, `tracks_per_bit`, `track_pitch_um` |
 | polarity | `polarity_fix`, `polarity_alt_delay_s` |
 
 Sweep files written before the rename may still list `gap_um` or `min_gap_um`

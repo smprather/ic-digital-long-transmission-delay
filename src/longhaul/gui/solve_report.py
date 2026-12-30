@@ -311,6 +311,10 @@ def _input_groups(
                 ("Shielded: 2 × k × pitch (shield shared by two bits)"
                  if route.shielded else "k × pitch (one victim per bit)")))
         wire_rows.append((
+            "Tracks / bit", str(geom.tracks_per_bit),
+            ("Shielded: 2 × k tracks per bit (shield shared by two bits)"
+             if route.shielded else "k tracks per bit (one victim per bit)")))
+        wire_rows.append((
             "Shielded", "yes (minimum-width ground shield on both sides)"
             if route.shielded else "no", None))
     elif spacing_um is not None:

@@ -135,17 +135,20 @@ def test_shielded_track_geometry_by_hand(
     assert g.width_um == pytest.approx(width)
     assert g.min_space_um == pytest.approx(min_space)
     assert g.tracks == k
+    assert g.tracks_per_bit == 2 * k
     assert g.space_um == pytest.approx(space)
     assert g.um_per_bit == pytest.approx(um_bit)
+    assert g.tracks_per_bit * g.pitch_um == pytest.approx(g.um_per_bit)
 
 
 def test_um_per_bit_hand_calculations(pdk):
     m4 = track_geometry(pdk.stack, _route(pdk, "Metal4", 1.0, 1.0))
-    assert m4.tracks == 1 and m4.um_per_bit == pytest.approx(0.48)
+    assert m4.tracks == 1 and m4.tracks_per_bit == 1 and m4.um_per_bit == pytest.approx(0.48)
     wide = track_geometry(pdk.stack, _route(pdk, "Metal4", 2.0, 1.0))
-    assert wide.tracks == 2 and wide.um_per_bit == pytest.approx(0.96)
+    assert wide.tracks == 2 and wide.tracks_per_bit == 2 and wide.um_per_bit == pytest.approx(0.96)
     shield = track_geometry(pdk.stack, replace(_route(pdk, "Metal4", 1.0, 1.0),
                                                shielded=True))
+    assert shield.tracks == 1 and shield.tracks_per_bit == 2
     assert shield.um_per_bit == pytest.approx(2 * 1 * 0.48)
 
 

@@ -24,17 +24,17 @@ MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
                    "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2",
                    "ir_drop_pct")
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
-                                "space_um", "track_pitch_um", "um_per_bit")
+                                "space_um", "track_pitch_um", "um_per_bit", "tracks_per_bit")
                + MEASURE_COLUMNS
                + ("wave", "seconds", "simulated", "cached", "finish_order"))
 CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
-                                "space_um", "track_pitch_um", "um_per_bit")
+                                "space_um", "track_pitch_um", "um_per_bit", "tracks_per_bit")
                + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
                   "rejections", "wave", "seconds", "simulated", "cached",
                   "finish_order"))
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
-                                   "space_um", "track_pitch_um", "um_per_bit",
+                                   "space_um", "track_pitch_um", "um_per_bit", "tracks_per_bit",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
                                    "window_s", "sigma_early_s", "sigma_late_s",
                                    "energy_cycle_j", "area_um2", "ir_drop_pct",
@@ -71,6 +71,7 @@ def _raw_document(row: CandidateRow) -> dict:
                status=row.status, reason=row.reason,
                n_stages=row.n_stages, space_um=row.space_um,
                track_pitch_um=row.track_pitch_um, um_per_bit=row.um_per_bit,
+               tracks_per_bit=row.tracks_per_bit,
                delay_worst_s=row.delay_worst_s,
                delay_base_s=row.delay_base_s, delay_late_s=row.delay_late_s,
                window_s=row.window_s,
@@ -164,6 +165,7 @@ def best_document(candidate, problem: Problem, stopped: str | None = None) -> di
         "status": candidate.status,
         "n_stages": candidate.n_stages,
         "um_per_bit": getattr(candidate, "um_per_bit", None),
+        "tracks_per_bit": getattr(candidate, "tracks_per_bit", None),
         "delay_worst_s": candidate.delay_worst_s,
         "delay_base_s": getattr(candidate, "delay_base_s", None),
         "delay_late_s": getattr(candidate, "delay_late_s", None),

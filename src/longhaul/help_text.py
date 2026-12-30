@@ -344,9 +344,10 @@ in the half-period is skipped, not failed. Optimize stop statuses are
 exhausted, time_limit (label "time limit reached"), cancelled, aborted,
 no_feasible and infeasible; the GUI shows exhausted as "done: nothing left
 to try", cancelled as "stopped" and infeasible as "done: no design meets
-the limit". `um_per_bit`
-("Signal pitch", um/bit) is a flat solve JSON key, a Sweep output/CSV
-column, and an Optimize metric and table column. Exit codes are listed in each command's --help epilog.
+the limit". `um_per_bit` ("Signal pitch", um/bit) and `tracks_per_bit`
+("Tracks / bit") are flat solve JSON keys, Sweep output/CSV columns, and
+Optimize table/CSV columns (`um_per_bit` is also an Optimize metric). Exit
+codes are listed in each command's --help epilog.
 
 Cache expectations: separate CLI invocations never share probes —
 cached: 0 on a rerun is normal. Reuse happens within one invocation, a

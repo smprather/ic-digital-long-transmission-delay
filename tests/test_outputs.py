@@ -16,7 +16,7 @@ SWEEP_NAMES = {
     "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
-    "space_um", "um_per_bit", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct", "cell_vdd_min_v",
+    "space_um", "um_per_bit", "tracks_per_bit", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct", "cell_vdd_min_v",
     "c_raw_total_f", "c_total_f", "c_raw_stage_f", "c_stage_f", "load_stage_f",
     "r_stage_ohm",
 }
@@ -148,11 +148,17 @@ def test_geometry_outputs(result):
     with_bit = replace(geometry, um_per_bit=0.42, neighbor_width_um=0.16, shielded=False)
     shown = outputs.values(replace(result, geometry=with_bit))
     assert shown["um_per_bit"] == 0.42
+    assert shown["tracks_per_bit"] == 1
     assert outputs.format_output(outputs.by_name("um_per_bit"), 0.42) == "0.420 um/bit"
+    assert outputs.format_output(outputs.by_name("tracks_per_bit"), 1) == "1"
+    shielded_bit = replace(geometry, tracks=2, um_per_bit=1.68, neighbor_width_um=0.16, shielded=True)
+    assert outputs.values(replace(result, geometry=shielded_bit))["tracks_per_bit"] == 4
     bare = outputs.values(replace(result, geometry=None))
     assert bare["space_um"] is None and bare["min_space_um"] is None
     assert bare["track_pitch_um"] is None and bare["um_per_bit"] is None
+    assert bare["tracks_per_bit"] is None
     assert "um_per_bit" in outputs.plottable_names()
+    assert "tracks_per_bit" in outputs.plottable_names()
     assert "space_um" in outputs.plottable_names()
     assert "min_space_um" not in outputs.plottable_names()
     assert "track_pitch_um" not in outputs.plottable_names()

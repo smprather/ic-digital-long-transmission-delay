@@ -87,6 +87,7 @@ class CandidateRow:
     space_um: float | None = None
     track_pitch_um: float | None = None
     um_per_bit: float | None = None
+    tracks_per_bit: int | None = None
     sigma_multiplier: float | None = None
     delay_worst_s: float | None = None  # the larger nominal edge
     delay_base_s: float | None = None  # the late-critical edge's nominal delay
@@ -248,6 +249,7 @@ def _row(route: RouteInputs, result: SolveResult, wave: int,
         space_um=_derive(result, "space_um"),
         track_pitch_um=_derive(result, "track_pitch_um"),
         um_per_bit=_derive(result, "um_per_bit"),
+        tracks_per_bit=_derive(result, "tracks_per_bit"),
         sigma_multiplier=result.sigma_multiplier,
         delay_worst_s=_derive(result, "delay_worst_s"),
         delay_base_s=_derive(result, "delay_base_s"),
@@ -874,8 +876,16 @@ class ScoredCandidate:
         return self.row.area_um2
 
     @property
+    def track_pitch_um(self) -> float | None:
+        return self.row.track_pitch_um
+
+    @property
     def um_per_bit(self) -> float | None:
         return self.row.um_per_bit
+
+    @property
+    def tracks_per_bit(self) -> int | None:
+        return self.row.tracks_per_bit
 
     @property
     def ir_drop_pct(self) -> float | None:

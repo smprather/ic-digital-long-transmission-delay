@@ -520,6 +520,11 @@ class TrackGeometry:
         return self.tracks - 1
 
     @property
+    def tracks_per_bit(self) -> int:
+        """Routing tracks consumed by one bit (k unshielded, 2k with a shared shield)."""
+        return (2 if self.shielded else 1) * self.tracks
+
+    @property
     def exact(self) -> bool:
         """Whether the snapped space meets the requested minimum exactly, on the grid."""
         two_space = round(2 * self.space_um / GRID_UM)

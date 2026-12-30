@@ -336,6 +336,17 @@ def _route_area_per_mm(view: ScoredCandidate) -> float | None:
     return None if pitch is None else pitch * 1000.0
 
 
+def _tracks_per_bit(view: ScoredCandidate) -> int | None:
+    tracks = getattr(view, "tracks_per_bit", None)
+    if tracks is not None:
+        return int(tracks)
+    pitch = view.metric("um_per_bit")
+    track_pitch = getattr(view, "track_pitch_um", None)
+    if pitch is not None and track_pitch is not None and track_pitch > 0:
+        return round(pitch / track_pitch)
+    return None
+
+
 def _time_column(base: str, key: str, getter, views, *, heat: bool = True,
                  lower_better: bool = True) -> _Column:
     values = [getter(v) for v in (views or ()) if getter(v) is not None]
@@ -446,6 +457,11 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
                 lambda v: (v.metric("um_per_bit") or 0.0),
                 lambda v: v.metric("um_per_bit"),
                 heat=True, lower_better=True, key="um_per_bit"),
+        _Column("Tracks / bit",
+                lambda v: "" if _tracks_per_bit(v) is None else str(_tracks_per_bit(v)),
+                _tracks_per_bit, _tracks_per_bit,
+                heat=True, lower_better=True, discrete=True, integer=True,
+                key="tracks_per_bit"),
         _Column("Cell area / mm (µm²/mm)",
                 lambda v: "" if _cell_area_per_mm(v) is None else f"{_cell_area_per_mm(v):.4g}",
                 _cell_area_per_mm, _cell_area_per_mm,
@@ -4587,6 +4603,8 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("Signal pitch", ("n/a µm/bit"
                           if view.metric("um_per_bit") is None
                           else f"{view.metric('um_per_bit'):.4g} µm/bit")),
+        ("Tracks / bit", ("n/a" if _tracks_per_bit(view) is None
+                          else str(_tracks_per_bit(view)))),
         ("Stages", f"{view.n_stages}"
          + ("" if view.polarity_fix is None else f" ({view.polarity_fix})")),
         ("Objective", score_text(view.score)),

@@ -3449,7 +3449,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
     assert initial_headers[0] == "Rank"
     assert [h.split(" (", 1)[0] for h in initial_headers] == [
         "Rank", "Stages", "Late variation delay", "IR drop", "Energy",
-        "Area", "Signal pitch", "Cell area / mm", "Route area / mm",
+        "Area", "Signal pitch", "Tracks / bit", "Cell area / mm", "Route area / mm",
         "Objective", "Window", "Base delay", "Delay / length",
         "Early sigma", "Late sigma",
     ]
@@ -3466,7 +3466,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
     assert [h.split(" (", 1)[0] for h in headers] == [
         "Rank", "Family", "Drive", "Routing layer", "Width",
         "Stages", "Late variation delay", "IR drop", "Energy", "Area",
-        "Signal pitch", "Cell area / mm", "Route area / mm",
+        "Signal pitch", "Tracks / bit", "Cell area / mm", "Route area / mm",
         "Objective", "Window", "Base delay", "Delay / length",
         "Early sigma", "Late sigma", "Max transition", "Vth",
     ]

@@ -411,7 +411,7 @@ def test_summary_prints_the_geometry_for_met_and_cannot_meet(result, pdk, capsys
 
     geometry = track_geometry(pdk.stack, result.route)
     block = ("geometry:\n  Requested space: 0.210 um\n  Actual space: 0.280 um\n"
-             "  Signal pitch: 0.480 um/bit\n  Track pitch: 0.480 um\n")
+             "  Signal pitch: 0.480 um/bit\n  Tracks / bit: 1\n  Track pitch: 0.480 um\n")
     _print_summary(replace(result, geometry=geometry))
     assert block in capsys.readouterr().out
     unmet = replace(result, geometry=geometry, status="cannot_meet", probe=None,
