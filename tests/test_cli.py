@@ -928,7 +928,7 @@ def test_cli_summary_lists_supply(result, capsys):
                 facts=replace(result.facts, vdd=1.2))
     _print_summary(r)
     out = capsys.readouterr().out
-    assert ("\nSupply:\n  Supply VDD: 1.200 V\n  Cell pin VDD (worst): 1.170 V\n"
+    assert ("\nSupply:\n  Supply VDD: 1.200 V\n  Minimum dynamic VDD-VSS: 1.170 V\n"
             "  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n") in out
     assert "IR drop, output rise: 2.50 %" in out
     assert "IR drop, output fall: 1.67 %" in out

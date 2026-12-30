@@ -529,8 +529,8 @@ REGISTRY: tuple[Output, ...] = (
     # Supply (self-drop through supply.pin_ohms; not a grid analysis)
     Output("vdd_v", "Supply VDD", "V", "supply", _fact("vdd"),
            display=("V", 1.0), plottable=False, sig_digits=4),
-    Output("cell_vdd_min_v", "Cell pin VDD (worst)", "V", "supply", _cell_vdd_min,
-           display=("V", 1.0), sig_digits=4),
+    Output("cell_vdd_min_v", "Minimum dynamic VDD-VSS", "V", "supply",
+           _cell_vdd_min, display=("V", 1.0), sig_digits=4),
     Output("ir_drop_pct", "IR drop (worst)", "%", "supply", _ir_worst_pct,
            template="{value:.2f} % of VDD", detail=_ir_detail),
     Output("ir_drop_v", "IR drop (worst)", "V", "supply",

@@ -322,7 +322,7 @@ energy:
   Leakage power: 13.2 nW
 supply:
   Supply VDD: 1.08 V
-  Cell pin VDD (worst): 1.073 V
+  Minimum dynamic VDD-VSS: 1.073 V
   IR drop (worst): 0.65 % of VDD
   IR drop (worst): 7.0 mV
   IR drop, output rise: 0.65 %
@@ -1029,8 +1029,8 @@ deck's pre-driver uses `solve.stimulus_ramp_ns`, independent of the route's
 `max_tran_ns`.
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
-supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD
-(worst)") subtracts the worst measured self-drop from it — the lowest
+supply behind the series resistance, and `cell_vdd_min_v` ("Minimum dynamic
+VDD-VSS") subtracts the worst measured self-drop from it — the lowest
 supply any cell pin actually saw. With `supply_pin_ohms = 0` the two are
 the same number.
 
