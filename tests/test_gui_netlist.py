@@ -291,6 +291,8 @@ def test_solve_tabs_include_waveforms_and_embedded_spice_netlist(qtbot, pdk, tmp
     assert w.netlist_view.copy_button.isEnabled()
     assert w.netlist_view.text("cycle") == built.decks["cycle"].text
     assert built.key[:12] in w.netlist_view.info_label.text()
+    tab_bar = w.netlist_view.tabs.tabBar()
+    assert tab_bar is not None and tab_bar.isHidden()
 
 
 def test_spice_syntax_highlighter_maps_all_nine_semantic_roles_with_aa_contrast(qapp):

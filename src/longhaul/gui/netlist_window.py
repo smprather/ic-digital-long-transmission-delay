@@ -135,6 +135,10 @@ class NetlistView(QWidget):
             )
             self._highlighters.append(highlighter)
             self.tabs.addTab(editor, edge)
+        tab_bar = self.tabs.tabBar()
+        if tab_bar is not None:
+            tab_bar.setVisible(len(self._edges) > 1)
+        self.tabs.setDocumentMode(len(self._edges) <= 1)
         self.tabs.blockSignals(False)
         self._stack.setCurrentWidget(self.tabs)
 
