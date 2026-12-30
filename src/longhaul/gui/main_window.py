@@ -532,10 +532,10 @@ class MainWindow(QMainWindow):
             "Inverters automatically invert the PWL stimulus. "
             "Configured by [cells] boundary_regex.")
         self._labelled_row(primary, setting_label("predriver"), self.predriver_combo)
-        self.end_load_label = QLabel(
-            f"{cfg.end_load_family}_{cfg.end_load_drive} (always on)")
+        self.end_load_label = QLabel("")
         self.end_load_label.setProperty("role", "muted")
         self._labelled_row(primary, "End load", self.end_load_label)
+        self._refresh_end_load_label(start.vth)
 
         self._section(primary, "Supply")
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
@@ -1839,6 +1839,16 @@ class MainWindow(QMainWindow):
             except (RouteError, ConfigError):
                 pass
         self.predriver_combo.blockSignals(False)
+        self._refresh_end_load_label(vth)
+
+    def _refresh_end_load_label(self, vth: str) -> None:
+        cfg = self.tech.cfg
+        try:
+            end_cell = self.tech.catalog.boundary_cell(
+                vth, cfg.end_load_family, cfg.end_load_drive)
+            self.end_load_label.setText(end_cell.name)
+        except (RouteError, ConfigError):
+            self.end_load_label.setText(f"{cfg.end_load_family}_{cfg.end_load_drive}")
 
     def _on_cell_changed(self, *_) -> None:
         if self._building:

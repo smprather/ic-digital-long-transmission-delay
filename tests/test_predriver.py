@@ -160,3 +160,4 @@ def test_gui_predriver_combo_refreshes_on_vth_change(qtbot, pdk, tmp_path):
     # Triggering vth refresh keeps the combo populated with valid choices.
     w._refresh_predrivers("std")
     assert w.predriver_combo.currentText() == "sg13cmos5l_inv_2"
+    assert w.end_load_label.text() == "sg13cmos5l_buf_4"
