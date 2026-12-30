@@ -12,7 +12,8 @@ from longhaul import outputs
 SWEEP_NAMES = {
     "delay_rise_s", "delay_fall_s", "delay_base_s", "delay_per_um_s",
     "worst_tran_s", "n_stages", "stage_length_um",
-    "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
+    "cells", "area_um2", "area_per_mm_um2", "route_area_per_mm_um2",
+    "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
     "space_um", "um_per_bit", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct", "cell_vdd_min_v",
@@ -88,6 +89,7 @@ def test_derived_values(result):
     assert v["worst_tran_stage"] == 3 and v["worst_tran_edge"] == "rise"
     assert v["area_per_mm_um2"] == exact(
         result.cell_area_um2 / (result.route.length_um / 1000))
+    assert v["route_area_per_mm_um2"] is None
     assert v["energy_cycle_j"] == exact(v["energy_rise_j"] + v["energy_fall_j"])
     assert v["power_per_ghz_w"] == exact(v["energy_cycle_j"] * 1e9)
     assert v["energy_per_mm_j"] == exact(
@@ -96,6 +98,23 @@ def test_derived_values(result):
         v["energy_cycle_j"] / (result.facts.c_sw_f * result.facts.vdd ** 2))
     assert v["leakage_w"] == exact(
         result.facts.vdd * (result.probe.i_init_rise_a + result.probe.i_init_fall_a) / 2)
+
+
+def test_route_area_per_mm_uses_um_per_bit_for_shielded_and_unshielded(result):
+    from longhaul.model import TrackGeometry
+
+    unshielded = TrackGeometry(
+        layer="Metal4", direction="H", pitch_um=0.4, offset_um=0.0,
+        width_um=0.2, min_space_um=0.2, tracks=2, space_um=0.6,
+        um_per_bit=0.8, shielded=False,
+    )
+    shielded = TrackGeometry(
+        layer="Metal4", direction="H", pitch_um=0.4, offset_um=0.0,
+        width_um=0.2, min_space_um=0.2, tracks=2, space_um=0.6,
+        um_per_bit=1.6, shielded=True,
+    )
+    assert outputs.values(replace(result, geometry=unshielded))["route_area_per_mm_um2"] == exact(800.0)
+    assert outputs.values(replace(result, geometry=shielded))["route_area_per_mm_um2"] == exact(1600.0)
 
 
 def test_elmore_matches_the_hand_formula(result):

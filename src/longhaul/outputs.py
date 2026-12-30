@@ -221,6 +221,12 @@ def _area_per_mm(result: "SolveResult") -> float | None:
     return area / (result.route.length_um / 1000.0)
 
 
+def _route_area_per_mm(result: "SolveResult") -> float | None:
+    if result.geometry is None or result.geometry.um_per_bit is None:
+        return None
+    return result.geometry.um_per_bit * 1000.0
+
+
 def _edge_variation(result: "SolveResult"):
     """The RSS summary of both edges, or None without a probe."""
     probe = result.probe
@@ -504,8 +510,10 @@ REGISTRY: tuple[Output, ...] = (
            _probe_field("stage_length_um")),
     Output("cells", "Cells", "", "structure", _cells, kind="integer"),
     Output("area_um2", "Total cell area", "um2", "structure", _area, display=("um2", 1.0)),
-    Output("area_per_mm_um2", "(Area/bit)/mm", "um2/mm", "structure", _area_per_mm,
+    Output("area_per_mm_um2", "Cell area / mm", "um2/mm", "structure", _area_per_mm,
            display=("um2/mm", 1.0)),
+    Output("route_area_per_mm_um2", "Route area / mm", "um2/mm", "structure",
+           _route_area_per_mm, display=("um2/mm", 1.0)),
     # Energy
     Output("energy_rise_j", "E(0->1)", "J", "energy", _probe_field("energy_rise_j")),
     Output("energy_fall_j", "E(1->0)", "J", "energy", _probe_field("energy_fall_j")),
