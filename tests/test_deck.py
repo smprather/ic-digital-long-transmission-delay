@@ -1526,3 +1526,44 @@ def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
     assert probe_key_parts(real_tech, r_auto, 2, wire, end, None) == probe_key_parts(
         real_tech, r_explicit, 2, wire, end, None)
 
+
+@pytest.mark.slow
+def test_decap_count_scales_full_capacitance_under_ideal_cell_reduction(tmp_path):
+    """Explicit parallel decap instances avoid ngspice-47 nested subckt m= overwrite.
+
+    Under ideal-cell reduction, sg13cmos5l_decap_8 merges its parallel MOS devices
+    with m=2. Expanding decap_count=8 explicitly must match merge_devices=False
+    (rather than halving the decap capacitance).
+    """
+    from conftest import DEMO_CONFIG
+    from longhaul.model import default_route
+    from longhaul.probe import simulate
+    from longhaul.tech import load_tech
+
+    def _run(merge_devices: bool | None):
+        sub = tmp_path / ("merged" if merge_devices is None else "unmerged")
+        sub.mkdir()
+        text = DEMO_CONFIG.read_text()
+        if merge_devices is False:
+            text = text.replace('algorithm = "ideal-cell"',
+                                'algorithm = "ideal-cell"\nmerge_devices = false')
+        cfg_path = sub / "demo.toml"
+        cfg_path.write_text(text)
+        for name in ("ihp-sg13cmos5l", "bin"):
+            (sub / name).symlink_to(DEMO_CONFIG.parent / name)
+        t = load_tech(cfg_path, sub / "cache")
+        r = replace(
+            default_route(t.cfg, t.catalog, t.stack),
+            family="buf", drive=4, length_um=2000.0,
+            supply_pin_ohms=100.0, decap_cell="sg13cmos5l_decap_8",
+            decap_count=8, decap_pin_ohms=0.0,
+        )
+        return simulate(t, r, 2, max_tran_ns=0.5)
+
+    merged = _run(None)
+    unmerged = _run(False)
+    assert merged.delay_rise_s == pytest.approx(unmerged.delay_rise_s, rel=1e-4, abs=0.0)
+    assert merged.delay_fall_s == pytest.approx(unmerged.delay_fall_s, rel=1e-4, abs=0.0)
+    assert merged.stage_ir_out_fall_v == pytest.approx(
+        unmerged.stage_ir_out_fall_v, rel=1e-3, abs=0.0)
+
