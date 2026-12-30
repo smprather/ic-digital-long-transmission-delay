@@ -503,7 +503,7 @@ REGISTRY: tuple[Output, ...] = (
     Output("stage_length_um", "Stage length", "um", "structure",
            _probe_field("stage_length_um")),
     Output("cells", "Cells", "", "structure", _cells, kind="integer"),
-    Output("area_um2", "Area", "um2", "structure", _area, display=("um2", 1.0)),
+    Output("area_um2", "Total cell area", "um2", "structure", _area, display=("um2", 1.0)),
     Output("area_per_mm_um2", "Area / mm", "um2/mm", "structure", _area_per_mm,
            display=("um2/mm", 1.0)),
     # Energy

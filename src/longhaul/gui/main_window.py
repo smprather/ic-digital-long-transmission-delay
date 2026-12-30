@@ -168,7 +168,7 @@ ACCURATE_ALREADY_TIP = ("The configuration is already accurate: unreduced netlis
 SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late variation delay", "delay_late_s"),
                    ("Arrival window", "window_s"),
                    ("Late variation delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
-                   ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))
+                   ("Energy / cycle", "energy_cycle_j"), ("Total cell area", "area_um2"))
 SUMMARY_NAMES = frozenset(name for _label, name in SUMMARY_METRICS)
 # Narrower than this the input rows cannot show a slider track wide enough to label
 # every choice, so the splitter never squeezes the input pane below it.

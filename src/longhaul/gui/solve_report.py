@@ -41,7 +41,7 @@ _SUMMARY_METRICS = (
     ("Late variation delay / length", "delay_per_um_s"),
     ("Stages", "n_stages"),
     ("Energy / cycle", "energy_cycle_j"),
-    ("Area", "area_um2"),
+    ("Total cell area", "area_um2"),
     ("Signal pitch", "um_per_bit"),
 )
 

@@ -1844,7 +1844,7 @@ def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     summary = w.summary_metrics_text()
     for label in ("Base delay", "Late variation delay / length", "Stages",
-                  "Victim supply energy / cycle, incl. leakage", "Area"):
+                  "Victim supply energy / cycle, incl. leakage", "Total cell area"):
         assert label in summary
     # The worst transition moved to Details, where its stage and edge stay visible.
     assert "Worst transition" not in summary
