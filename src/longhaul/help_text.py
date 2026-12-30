@@ -566,6 +566,8 @@ Solve, sweep and optimize study files
                pattern does neighbourhood descent.
                Optional [[optimize.weight_changes]] tables (after_points,
                weights) replay live GUI weight changes in launch order.
+               Optional [view.table] and [view.graph] tables save and restore
+               the GUI results table and scatter plot configuration.
                Template: configs/delay-example.optimize.toml.
                Search restarts until exhausted; stop statuses exhausted,
                time_limit, cancelled (shown as stopped in the GUI), aborted,

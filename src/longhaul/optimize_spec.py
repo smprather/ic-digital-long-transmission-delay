@@ -123,6 +123,63 @@ class WeightChange:
 
 
 @dataclass(frozen=True)
+class TableFilterSpec:
+    """One saved column filter in `[view.table.filters.<column>]`."""
+
+    kind: str  # "excluded" or "range"
+    values: tuple[str, ...] = ()
+    lo: float | None = None
+    hi: float | None = None
+    keep_missing: bool = False
+
+
+@dataclass(frozen=True)
+class TableViewSpec:
+    """Saved Optimize results table configuration (`[view.table]`)."""
+
+    show: str | None = None
+    column_order: tuple[str, ...] | None = None
+    hidden_columns: tuple[str, ...] | None = None
+    sort_column: str | None = None
+    sort_order: str | None = None  # "asc" or "desc"
+    filters: dict[str, TableFilterSpec] = field(default_factory=dict)
+
+    def is_empty(self) -> bool:
+        return (self.show is None and self.column_order is None
+                and self.hidden_columns is None and self.sort_column is None
+                and self.sort_order is None and not self.filters)
+
+
+@dataclass(frozen=True)
+class GraphViewSpec:
+    """Saved Optimize scatter graph configuration (`[view.graph]`)."""
+
+    x: str | None = None
+    y: str | None = None
+    color: str | None = None
+    size: str | None = None
+    symbol: str | None = None
+    log_x: bool | None = None
+    log_y: bool | None = None
+
+    def is_empty(self) -> bool:
+        return (self.x is None and self.y is None and self.color is None
+                and self.size is None and self.symbol is None
+                and self.log_x is None and self.log_y is None)
+
+
+@dataclass(frozen=True)
+class ViewSpec:
+    """Saved GUI table and graph view configuration (`[view]`)."""
+
+    table: TableViewSpec = field(default_factory=TableViewSpec)
+    graph: GraphViewSpec = field(default_factory=GraphViewSpec)
+
+    def is_empty(self) -> bool:
+        return self.table.is_empty() and self.graph.is_empty()
+
+
+@dataclass(frozen=True)
 class Problem:
     name: str
     locked: dict
@@ -138,6 +195,7 @@ class Problem:
     search: str = "batch"
     explore_fraction: float = 0.1
     weight_changes: tuple[WeightChange, ...] = ()
+    view: ViewSpec | None = None
 
     @property
     def final_weights(self) -> dict[str, float]:
@@ -805,7 +863,7 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
             "supported")
     for key in doc:
         if key not in ("optimize", "objective", "lock", "free", "search", "provenance",
-                       "sides"):
+                       "sides", "view"):
             raise PlanError(f"unknown table {key!r}")
 
     opt = _table(doc, "optimize")
@@ -939,6 +997,7 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
                 "lock.shielded = false conflicts with old [sides] left/right "
                 "both mode = \"shield\" (shielded = true)")
         locked["shielded"] = True
+    view = _parse_view(doc.get("view"))
     # A locked limit is the single limit; a free one starts at the loosest in its
     # grid, and every candidate carries its own.
     return Problem(name=name, locked=locked, free=free_specs, weights=weights,
@@ -946,7 +1005,112 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
                    seed_max=seed_max, sigma=sigma, max_minutes=max_minutes,
                    provenance=provenance, sides=parsed_sides.sides,
                    search=search_mode, explore_fraction=explore_fraction,
-                   weight_changes=weight_changes)
+                   weight_changes=weight_changes, view=view)
+
+
+def _parse_str_list(raw, where: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(v, str) and v for v in raw):
+        raise PlanError(f"{where} must be a list of non-empty strings")
+    return tuple(raw)
+
+
+def _parse_view(raw) -> ViewSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise PlanError("view must be a table")
+    _only(raw, ("table", "graph"), "view")
+
+    raw_table = raw.get("table")
+    table_spec = TableViewSpec()
+    if raw_table is not None:
+        if not isinstance(raw_table, dict):
+            raise PlanError("view.table must be a table")
+        _only(raw_table, ("show", "column_order", "hidden_columns",
+                          "sort_column", "sort_order", "filters"), "view.table")
+        show = raw_table.get("show")
+        if show is not None and (not isinstance(show, str) or not show):
+            raise PlanError("view.table.show must be a non-empty string")
+        column_order = (
+            _parse_str_list(raw_table["column_order"], "view.table.column_order")
+            if "column_order" in raw_table else None
+        )
+        hidden_columns = (
+            _parse_str_list(raw_table["hidden_columns"], "view.table.hidden_columns")
+            if "hidden_columns" in raw_table else None
+        )
+        sort_column = raw_table.get("sort_column")
+        if sort_column is not None and (not isinstance(sort_column, str) or not sort_column):
+            raise PlanError("view.table.sort_column must be a non-empty string")
+        sort_order = raw_table.get("sort_order")
+        if sort_order is not None and sort_order not in ("asc", "desc"):
+            raise PlanError('view.table.sort_order must be "asc" or "desc"')
+        filters: dict[str, TableFilterSpec] = {}
+        raw_filters = raw_table.get("filters")
+        if raw_filters is not None:
+            if not isinstance(raw_filters, dict):
+                raise PlanError("view.table.filters must be a table")
+            for header, raw_f in raw_filters.items():
+                where = f"view.table.filters.{header}"
+                if not isinstance(raw_f, dict):
+                    raise PlanError(f"{where} must be a table")
+                kind = raw_f.get("kind")
+                if kind == "excluded":
+                    _only(raw_f, ("kind", "values"), where)
+                    vals = raw_f.get("values", [])
+                    if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                        raise PlanError(f"{where}.values must be a list of strings")
+                    filters[str(header)] = TableFilterSpec(kind="excluded", values=tuple(vals))
+                elif kind == "range":
+                    _only(raw_f, ("kind", "lo", "hi", "keep_missing"), where)
+                    lo = _number(raw_f["lo"], f"{where}.lo") if "lo" in raw_f else None
+                    hi = _number(raw_f["hi"], f"{where}.hi") if "hi" in raw_f else None
+                    keep_missing = raw_f.get("keep_missing", False)
+                    if not isinstance(keep_missing, bool):
+                        raise PlanError(f"{where}.keep_missing must be a boolean")
+                    filters[str(header)] = TableFilterSpec(
+                        kind="range", lo=lo, hi=hi, keep_missing=keep_missing)
+                else:
+                    raise PlanError(f'{where}.kind must be "excluded" or "range"')
+        table_spec = TableViewSpec(
+            show=show,
+            column_order=column_order,
+            hidden_columns=hidden_columns,
+            sort_column=sort_column,
+            sort_order=sort_order,
+            filters=filters,
+        )
+
+    raw_graph = raw.get("graph")
+    graph_spec = GraphViewSpec()
+    if raw_graph is not None:
+        if not isinstance(raw_graph, dict):
+            raise PlanError("view.graph must be a table")
+        _only(raw_graph, ("x", "y", "color", "size", "symbol", "log_x", "log_y"), "view.graph")
+        graph_strs: dict[str, str | None] = {}
+        for key in ("x", "y", "color", "size", "symbol"):
+            val = raw_graph.get(key)
+            if val is not None and not isinstance(val, str):
+                raise PlanError(f"view.graph.{key} must be a string")
+            graph_strs[key] = val
+        log_x = raw_graph.get("log_x")
+        if log_x is not None and not isinstance(log_x, bool):
+            raise PlanError("view.graph.log_x must be a boolean")
+        log_y = raw_graph.get("log_y")
+        if log_y is not None and not isinstance(log_y, bool):
+            raise PlanError("view.graph.log_y must be a boolean")
+        graph_spec = GraphViewSpec(
+            x=graph_strs["x"],
+            y=graph_strs["y"],
+            color=graph_strs["color"],
+            size=graph_strs["size"],
+            symbol=graph_strs["symbol"],
+            log_x=log_x,
+            log_y=log_y,
+        )
+
+    spec = ViewSpec(table=table_spec, graph=graph_spec)
+    return None if spec.is_empty() else spec
 
 
 def _parse_weight_changes(raw) -> tuple[WeightChange, ...]:
@@ -1103,6 +1267,38 @@ def dump_problem(problem: Problem) -> str:
                   f"after_points = {change.after_points}",
                   f"weights = {{ {weight_text} }}"]
     lines += ["", *dump_sides_table(problem.sides).splitlines()]
+    if problem.view is not None and not problem.view.is_empty():
+        table = problem.view.table
+        if not table.is_empty():
+            lines += ["", "[view.table]"]
+            if table.show is not None:
+                lines.append(f"show = {_toml_value(table.show)}")
+            if table.sort_column is not None:
+                lines.append(f"sort_column = {_toml_value(table.sort_column)}")
+            if table.sort_order is not None:
+                lines.append(f"sort_order = {_toml_value(table.sort_order)}")
+            if table.column_order is not None:
+                lines.append(f"column_order = {_toml_value(list(table.column_order))}")
+            if table.hidden_columns is not None:
+                lines.append(f"hidden_columns = {_toml_value(list(table.hidden_columns))}")
+            for header, flt in sorted(table.filters.items()):
+                lines += ["", f"[view.table.filters.{_toml_string(header)}]",
+                          f"kind = {_toml_value(flt.kind)}"]
+                if flt.kind == "excluded":
+                    lines.append(f"values = {_toml_value(list(flt.values))}")
+                else:
+                    if flt.lo is not None:
+                        lines.append(f"lo = {_toml_value(flt.lo)}")
+                    if flt.hi is not None:
+                        lines.append(f"hi = {_toml_value(flt.hi)}")
+                    lines.append(f"keep_missing = {_toml_value(flt.keep_missing)}")
+        graph = problem.view.graph
+        if not graph.is_empty():
+            lines += ["", "[view.graph]"]
+            for key in ("x", "y", "color", "size", "symbol", "log_x", "log_y"):
+                val = getattr(graph, key)
+                if val is not None:
+                    lines.append(f"{key} = {_toml_value(val)}")
     if problem.provenance is not None:
         prov = problem.provenance
         lines += ["", "[provenance]",

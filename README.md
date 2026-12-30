@@ -2296,6 +2296,11 @@ wires beside the victim wire in every candidate the search solves; a file
 without it uses the defaults (`opposite`, `launched`, 20 ns). Old left/right
 sides tables migrate by the same rules (identical or both shield loads with one
 warning); an `active` key is refused as removed in 0.10.0, as in Sweep files.
+When saved from the GUI, an optional `[view]` section (`[view.table]` and
+`[view.graph]`) also records the Optimize results table layout (show filter,
+column order, hidden columns, sort column/order, and per-column filters) and
+scatter plot settings (X, Y, Color, Size, Symbol, and log-axis toggles), and
+restores them when the file is loaded again.
 
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \

@@ -4390,3 +4390,92 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     assert saved_old.weight_changes == ()
     w2.close()
     w.close()
+
+
+def test_save_and_load_preserves_table_and_graph_view_configuration(qtbot, pdk, tmp_path):
+    from longhaul.config import OPTIMIZE_COLUMN_IDS
+    from longhaul.gui.table_filter import Excluded
+    from longhaul.gui.table_filter import Range as FilterRange
+    from longhaul.optimize_spec import load_problem
+
+    w1 = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(), debounce_ms=0)
+    qtbot.addWidget(keep_alive(w1))
+    tab1 = w1.optimize_tab
+    base = load_problem(SHIPPED_PROBLEM)
+    locked = {k: v for k, v in base.locked.items() if k not in ("layer", "family")}
+    free = {**base.free, "layer": "all", "family": "all"}
+    tab1.set_problem(replace(base, locked=locked, free=free))
+
+    # Configure table: Show filter, column order & hidden columns, sort, and column filters.
+    tab1.filter_combo.setCurrentText("Feasible")
+    custom_order = [
+        "energy_cycle_j", "delay_late_s",
+        *(k for k in OPTIMIZE_COLUMN_IDS if k not in ("energy_cycle_j", "delay_late_s")),
+    ]
+    tab1._store_column_layout(
+        custom_order,
+        ["sigma_early_s", "sigma_late_s"],
+    )
+    tab1._on_sort_indicator(
+        next(i + 1 for i, c in enumerate(tab1._specs()) if c.key == "energy_cycle_j"),
+        Qt.SortOrder.DescendingOrder,
+    )
+    tab1.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
+    tab1.set_column_filter("Energy (pJ)", FilterRange(lo=0.25, hi=8.0, keep_missing=True))
+
+    # Configure graph: X, Y, Color, Size, Symbol, log X, log Y.
+    tab1.x_combo.setCurrentIndex(tab1.x_combo.findData("Area (µm²)"))
+    tab1.y_combo.setCurrentIndex(tab1.y_combo.findData("Energy (pJ)"))
+    tab1.color_combo.setCurrentIndex(tab1.color_combo.findData("Routing layer"))
+    tab1.size_combo.setCurrentIndex(tab1.size_combo.findData("Area (µm²)"))
+    tab1.symbol_combo.setCurrentIndex(tab1.symbol_combo.findData("Family"))
+    tab1.log_x.setChecked(True)
+    tab1.log_y.setChecked(False)
+
+    saved_path = tmp_path / "with-view.optimize.toml"
+    tab1.save_to(saved_path)
+
+    parsed = load_problem(saved_path)
+    assert parsed.view is not None
+    assert parsed.view.table.show == "Feasible"
+    assert parsed.view.table.sort_column == "energy_cycle_j"
+    assert parsed.view.table.sort_order == "desc"
+    assert parsed.view.table.column_order is not None
+    assert parsed.view.table.column_order[:2] == ("energy_cycle_j", "delay_late_s")
+    assert set(parsed.view.table.hidden_columns or ()) >= {"sigma_early_s", "sigma_late_s"}
+    assert "Routing layer" in parsed.view.table.filters
+    assert "Energy (pJ)" in parsed.view.table.filters
+    assert parsed.view.graph.x == "Area (µm²)"
+    assert parsed.view.graph.y == "Energy (pJ)"
+    assert parsed.view.graph.color == "Routing layer"
+    assert parsed.view.graph.size == "Area (µm²)"
+    assert parsed.view.graph.symbol == "Family"
+    assert parsed.view.graph.log_x is True
+    assert parsed.view.graph.log_y is False
+
+    # Load into a brand-new MainWindow and verify both table and graph view restore.
+    w2 = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(), debounce_ms=0)
+    qtbot.addWidget(keep_alive(w2))
+    tab2 = w2.optimize_tab
+    tab2.load_from(saved_path)
+
+    assert tab2.filter_combo.currentText() == "Feasible"
+    assert tab2._user_sorted is True
+    assert tab2._sort_order == Qt.SortOrder.DescendingOrder
+    assert tab2._specs()[tab2._sort_section - 1].key == "energy_cycle_j"
+    assert tab2.column_filters() == {
+        "Routing layer": Excluded(frozenset({"Metal1"})),
+        "Energy (pJ)": FilterRange(lo=0.25, hi=8.0, keep_missing=True),
+    }
+    assert tab2.tech.cfg.optimize_column_order[:2] == ("energy_cycle_j", "delay_late_s")
+    assert {"sigma_early_s", "sigma_late_s"} <= set(tab2.tech.cfg.optimize_hidden_columns)
+    assert tab2.x_combo.currentData() == "Area (µm²)"
+    assert tab2.y_combo.currentData() == "Energy (pJ)"
+    assert tab2.color_combo.currentData() == "Routing layer"
+    assert tab2.size_combo.currentData() == "Area (µm²)"
+    assert tab2.symbol_combo.currentData() == "Family"
+    assert tab2.log_x.isChecked() is True
+    assert tab2.log_y.isChecked() is False
+
+    w2.close()
+    w1.close()

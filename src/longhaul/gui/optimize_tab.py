@@ -156,8 +156,12 @@ from longhaul.optimize_spec import (
     FIXED_FIELDS,
     KNOBS,
     METRICS,
+    GraphViewSpec,
     KnobRange,
     Problem,
+    TableFilterSpec,
+    TableViewSpec,
+    ViewSpec,
     WeightChange,
     check_problem,
     dump_problem,
@@ -1187,6 +1191,8 @@ class OptimizeTab(QWidget):
         # Set by _on_sort_indicator when the header itself toggles for a
         # click, so _on_section_clicked does not toggle a second time.
         self._sort_from_header = False
+        self._pending_sort: tuple[str, str] | None = None
+        self._pending_graph: GraphViewSpec | None = None
         self._plot_headers: tuple[str, ...] = ()
         self._live_weights: LiveWeights | None = None
         self._run_weights: dict[str, float] | None = None
@@ -2126,6 +2132,7 @@ class OptimizeTab(QWidget):
         self._sort_section = section
         self._sort_order = order
         self._sort_from_header = True
+        self._pending_sort = None
 
     def _on_section_clicked(self, section: int) -> None:
         """A header click while Qt sorting is off (a run is live).
@@ -2472,8 +2479,167 @@ class OptimizeTab(QWidget):
         self._validate_draft()
         self._set_sigma(problem.sigma if problem.sigma is not None
                         else self.tech.cfg.variation_sigma)
-        self._prune_filters(
-            {column.header for column in _column_specs(problem, self.all_views)})
+        self._apply_view_spec(problem)
+
+    def _view_spec(self) -> ViewSpec:
+        """Capture the table and graph view settings for saving into `optimize.toml`."""
+        cfg = self.tech.cfg
+        order, hidden = arrange(
+            OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
+            cfg.optimize_column_order, cfg.optimize_hidden_columns)
+        sort_column: str | None = None
+        sort_order: str | None = None
+        if self._user_sorted:
+            specs = self._specs()
+            if self._sort_section == 0:
+                sort_column = "rank"
+            elif 1 <= self._sort_section <= len(specs):
+                sort_column = specs[self._sort_section - 1].key or None
+            if sort_column is not None:
+                sort_order = (
+                    "desc" if self._sort_order == Qt.SortOrder.DescendingOrder else "asc")
+        elif self._pending_sort is not None:
+            sort_column, sort_order = self._pending_sort
+
+        filters: dict[str, TableFilterSpec] = {}
+        for header, cf in self._column_filters.items():
+            if isinstance(cf, Excluded):
+                filters[header] = TableFilterSpec(
+                    kind="excluded", values=tuple(sorted(cf.values)))
+            else:
+                filters[header] = TableFilterSpec(
+                    kind="range", lo=cf.lo, hi=cf.hi, keep_missing=cf.keep_missing)
+
+        table_spec = TableViewSpec(
+            show=self.filter_combo.currentText() or None,
+            column_order=tuple(order),
+            hidden_columns=tuple(hidden),
+            sort_column=sort_column,
+            sort_order=sort_order,
+            filters=filters,
+        )
+
+        def _combo_val(combo: QComboBox, attr: str) -> str | None:
+            data = combo.currentData()
+            if isinstance(data, str) and data:
+                return data
+            if self._pending_graph is not None:
+                return getattr(self._pending_graph, attr)
+            return None
+
+        graph_spec = GraphViewSpec(
+            x=_combo_val(self.x_combo, "x"),
+            y=_combo_val(self.y_combo, "y"),
+            color=_combo_val(self.color_combo, "color"),
+            size=_combo_val(self.size_combo, "size"),
+            symbol=_combo_val(self.symbol_combo, "symbol"),
+            log_x=self.log_x.isChecked(),
+            log_y=self.log_y.isChecked(),
+        )
+        return ViewSpec(table=table_spec, graph=graph_spec)
+
+    def _apply_pending_sort(self) -> bool:
+        """Resolve `self._pending_sort` against current table columns, if present."""
+        if self._pending_sort is None:
+            return False
+        sort_col, sort_dir = self._pending_sort
+        specs = self._specs()
+        if sort_col == "rank":
+            section = 0
+        else:
+            section = next(
+                (i + 1 for i, col in enumerate(specs) if col.key == sort_col), -1)
+        if section < 0:
+            return False
+        self._user_sorted = True
+        self._sort_section = section
+        self._sort_order = (
+            Qt.SortOrder.DescendingOrder if sort_dir == "desc"
+            else Qt.SortOrder.AscendingOrder)
+        return True
+
+    def _apply_graph_spec(self, graph: GraphViewSpec) -> None:
+        """Apply saved X/Y/Color/Size/Symbol and log-axis settings to the scatter controls."""
+        for combo, value in (
+            (self.x_combo, graph.x),
+            (self.y_combo, graph.y),
+            (self.color_combo, graph.color),
+            (self.size_combo, graph.size),
+            (self.symbol_combo, graph.symbol),
+        ):
+            if value is None:
+                continue
+            idx = combo.findData(value)
+            if idx < 0:
+                menu = value.split(" (", 1)[0]
+                for i in range(combo.count()):
+                    item_data = combo.itemData(i)
+                    if isinstance(item_data, str) and item_data.split(" (", 1)[0] == menu:
+                        idx = i
+                        break
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        for box, flag in ((self.log_x, graph.log_x), (self.log_y, graph.log_y)):
+            if flag is not None:
+                box.blockSignals(True)
+                box.setChecked(bool(flag))
+                box.blockSignals(False)
+
+    def _apply_view_spec(self, problem: Problem) -> None:
+        """Restore `[view.table]` and `[view.graph]` from a loaded `Problem`."""
+        self._sync_plot_choices()
+        valid_headers = {column.header for column in _column_specs(problem, self.all_views)}
+        view = problem.view
+        if view is None:
+            self._prune_filters(valid_headers)
+            return
+
+        table = view.table
+        if table.column_order is not None or table.hidden_columns is not None:
+            cfg = self.tech.cfg
+            cur_order, cur_hidden = arrange(
+                OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
+                cfg.optimize_column_order, cfg.optimize_hidden_columns)
+            new_order = (list(table.column_order)
+                         if table.column_order is not None else cur_order)
+            new_hidden = (list(table.hidden_columns)
+                          if table.hidden_columns is not None else cur_hidden)
+            self._store_column_layout(new_order, new_hidden)
+
+        if table.show is not None and self.filter_combo.findText(table.show) >= 0:
+            self.filter_combo.blockSignals(True)
+            self.filter_combo.setCurrentText(table.show)
+            self.filter_combo.blockSignals(False)
+
+        self._column_filters = {}
+        for header, flt in table.filters.items():
+            if flt.kind == "excluded":
+                self._column_filters[header] = Excluded(frozenset(flt.values))
+            else:
+                self._column_filters[header] = FilterRange(
+                    lo=flt.lo, hi=flt.hi, keep_missing=flt.keep_missing)
+        self._prune_filters(valid_headers)
+
+        if table.sort_column is not None:
+            self._pending_sort = (table.sort_column, table.sort_order or "asc")
+            self._apply_pending_sort()
+        else:
+            self._pending_sort = None
+
+        self._pending_graph = view.graph if not view.graph.is_empty() else None
+        if self._pending_graph is not None:
+            self._apply_graph_spec(self._pending_graph)
+
+        if self.rows:
+            self._refresh(resize_columns=True)
+            self.plot.fit()
+        else:
+            self._fill_table([])
+            self._sync_filter_controls()
+            self._update_filter_status(0)
+            self._draw([])
 
     def _weights(self) -> dict[str, float]:
         out = {}
@@ -2626,7 +2792,8 @@ class OptimizeTab(QWidget):
             sides=self.side_settings(),
             search=self.search.currentData() or "batch",
             explore_fraction=self._explore_fraction(),
-            weight_changes=(study.weight_changes if study is not None else ()))
+            weight_changes=(study.weight_changes if study is not None else ()),
+            view=self._view_spec())
 
     # -- the run -------------------------------------------------------------------
 
@@ -2703,6 +2870,8 @@ class OptimizeTab(QWidget):
         self._sync_plot_choices()
         self._user_sorted = False
         self._sort_from_header = False
+        if self._pending_sort is not None:
+            self._apply_pending_sort()
         self._fill_table([])
         self._draw([])
         self._update_filter_status(0)
@@ -3119,7 +3288,8 @@ class OptimizeTab(QWidget):
         self.plot.fit()
 
     def _specs(self) -> list[_Column]:
-        return _column_specs(self._problem, self.all_views)
+        return _column_specs(self._problem if self._problem is not None else self._study,
+                             self.all_views)
 
     def column_labels(self) -> dict[str, str]:
         """Every stable column id with its current header label (display units)."""
@@ -3310,6 +3480,8 @@ class OptimizeTab(QWidget):
                     # Before the fit, so every filterable column makes room for its funnel.
                     header.set_filterable(set(range(1, len(headers))))
                 self.apply_column_layout()
+                if self._pending_sort is not None:
+                    self._apply_pending_sort()
             if self._user_sorted and 0 <= self._sort_section < len(headers):
                 section, order = self._sort_section, self._sort_order
             else:
@@ -3488,11 +3660,14 @@ class OptimizeTab(QWidget):
             if combo.currentIndex() < 0 and shown_columns:
                 combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        if self._pending_graph is not None:
+            self._apply_graph_spec(self._pending_graph)
         self._plot_headers = tuple(c.header for c in specs)
 
     def _on_plot_choice(self, *_args) -> None:
         # The scatter keeps a user zoom across a colour or size change and drops
         # it when an axis or its scale changes, since the old view is in old units.
+        self._pending_graph = None
         self._draw(self.views)
         self._update_selection_mark()
 

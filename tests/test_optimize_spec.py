@@ -879,3 +879,57 @@ def test_scales_follow_candidates_off_a_layer_that_had_no_such_plane(pdk, tmp_pa
     fixed_layer = replace(problem, locked={**problem.locked, "layer": "Metal4"},
                           free={k: v for k, v in problem.free.items() if k != "layer"})
     assert fixed_layer.base_route(cfg, pdk.catalog, pdk.stack).above_scale == 0.5
+
+
+def test_view_table_and_graph_round_trip(tmp_path):
+    from longhaul.optimize_spec import (
+        GraphViewSpec,
+        TableFilterSpec,
+        TableViewSpec,
+        ViewSpec,
+    )
+
+    base = load_problem(write(tmp_path, BASE))
+    assert base.view is None
+    assert "[view" not in dump_problem(base)
+
+    view = ViewSpec(
+        table=TableViewSpec(
+            show="Feasible",
+            column_order=("layer", "drive", "delay_late_s", "energy_cycle_j"),
+            hidden_columns=("sigma_early_s", "sigma_late_s"),
+            sort_column="energy_cycle_j",
+            sort_order="desc",
+            filters={
+                "Routing layer": TableFilterSpec(kind="excluded", values=("Metal1", "Metal2")),
+                "Energy (pJ)": TableFilterSpec(kind="range", lo=0.5, hi=12.5, keep_missing=True),
+            },
+        ),
+        graph=GraphViewSpec(
+            x="Area (µm²)",
+            y="Energy (pJ)",
+            color="Routing layer",
+            size="Area (µm²)",
+            symbol="Family",
+            log_x=True,
+            log_y=False,
+        ),
+    )
+    with_view = replace(base, view=view)
+    dumped = dump_problem(with_view)
+    assert "[view.table]" in dumped
+    assert '[view.table.filters."Energy (pJ)"]' in dumped
+    assert "[view.graph]" in dumped
+    reloaded = load_problem(write(tmp_path, dumped, "with-view.toml"))
+    assert reloaded.view == view
+
+
+@pytest.mark.parametrize("snippet,match", [
+    ("[view]\nbogus = 1\n", "view"),
+    ('[view.table]\nsort_order = "sideways"\n', r"view\.table\.sort_order"),
+    ('[view.table.filters."Layer"]\nkind = "unknown"\n', r"view\.table\.filters\.Layer\.kind"),
+    ("[view.graph]\nlog_x = 1\n", r"view\.graph\.log_x"),
+])
+def test_bad_view_table_is_refused(tmp_path, snippet, match):
+    with pytest.raises(PlanError, match=match):
+        load_problem(write(tmp_path, BASE + "\n" + snippet))
