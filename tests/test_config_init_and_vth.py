@@ -1,4 +1,4 @@
-"""Tests for `[cells] vth_order`, `Catalog.vths()` strength ordering, and `longhaul init`."""
+"""Tests for automatic NLDM Vth strength ordering and `longhaul init`."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from longhaul import config_init, config_update
 from longhaul.catalog import Catalog, Cell
 from longhaul.cli import main
 from longhaul.config import load_config_text
-from longhaul.errors import ConfigError
 
 
 def _dummy_cell(vth: str, drive: int = 4) -> Cell:
@@ -32,37 +31,6 @@ def _dummy_cell(vth: str, drive: int = 4) -> Cell:
         height_um=3.0,
         input_cap_f=5e-15,
     )
-
-
-def test_vth_order_config_parses_and_validates():
-    base = CONFIG.read_text()
-    assert "vth_order = []" in base
-    cfg = load_config_text(
-        CONFIG,
-        base.replace("vth_order = []", 'vth_order = ["hvt", "svt", "lvt", "ulvt"]', 1),
-    )
-    assert cfg.vth_order == ("hvt", "svt", "lvt", "ulvt")
-
-    # Duplicate Vth is refused.
-    with pytest.raises(ConfigError, match="cells.vth_order"):
-        load_config_text(
-            CONFIG,
-            base.replace("vth_order = []", 'vth_order = ["hvt", "svt", "hvt"]', 1),
-        )
-
-    # Non-list is refused.
-    with pytest.raises(ConfigError, match="cells.vth_order"):
-        load_config_text(
-            CONFIG,
-            base.replace("vth_order = []", 'vth_order = "hvt"', 1),
-        )
-
-    # Empty string element is refused.
-    with pytest.raises(ConfigError, match="cells.vth_order"):
-        load_config_text(
-            CONFIG,
-            base.replace("vth_order = []", 'vth_order = ["hvt", ""]', 1),
-        )
 
 
 def test_catalog_vths_follows_strength_order_and_appends_unlisted():
@@ -149,15 +117,13 @@ def test_init_templates_are_valid_toml_with_no_missing_or_obsolete_options(templ
     doc = tomllib.loads(text)
     assert config_update.missing_options(path).options == ()
     assert config_update.obsolete_options(path) == ()
-    assert doc["cells"]["vth_order"] == ["hvt", "svt", "lvt"]
+    assert "vth_order" not in doc["cells"]
     assert doc["spice"]["simulator"] == template
 
 
-def test_nldm_vth_ordering_auto_and_mismatch_warning(pdk, tmp_path, capsys):
-    from types import SimpleNamespace
-
+def test_nldm_vth_ordering_auto_ranks_weakest_to_strongest(pdk, tmp_path):
     from longhaul.catalog import build_catalog
-    from longhaul.liberty import LoadedLibrary, load_libraries
+    from longhaul.liberty import load_libraries
 
     demo_lib_path = (
         CONFIG.parent / "ihp-sg13cmos5l/liberty/sg13cmos5l_stdcell_slow_1p08V_125C.lib"
@@ -190,48 +156,24 @@ def test_nldm_vth_ordering_auto_and_mismatch_warning(pdk, tmp_path, capsys):
             _scale_delays(base_lib_text, scale)
         )
 
-    def _cfg_with(vth_order_line: str):
-        # Put liberty.sources in scrambled order (lvt, hvt, svt) so NLDM must re-rank!
-        raw = CONFIG.read_text()
-        raw = raw.replace(
-            'search_paths = ["ihp-sg13cmos5l/liberty"]',
-            f'search_paths = ["{lib_dir.as_posix()}"]',
-        )
-        raw = raw.replace(
-            "[[liberty.sources]]\nregex = '/sg13cmos5l_stdcell_slow_1p08V_125C\\.lib$'\nvth = \"std\"",
-            '[[liberty.sources]]\nregex = \'stdcell_lvt\'\nvth = "lvt"\n\n'
-            '[[liberty.sources]]\nregex = \'stdcell_hvt\'\nvth = "hvt"\n\n'
-            '[[liberty.sources]]\nregex = \'stdcell_svt\'\nvth = "svt"',
-        )
-        raw = raw.replace("vth_order = []", vth_order_line)
-        return load_config_text(CONFIG, raw)
-
-    # 1) Empty vth_order -> auto-ordered weakest -> strongest by NLDM delay!
-    cfg_auto = _cfg_with("vth_order = []")
-    libs_auto, _pvt, _th = load_libraries(cfg_auto, index_dir=tmp_path / "idx")
-    cat_auto = build_catalog(cfg_auto, libs_auto, index_dir=tmp_path / "idx")
-    assert cat_auto.vths() == ["hvt", "svt", "lvt"]
-    assert cat_auto.vth_nldm_cell == "buf_4"
-    assert cat_auto.vth_nldm_delays["hvt"] > cat_auto.vth_nldm_delays["svt"] > cat_auto.vth_nldm_delays["lvt"]
-    assert capsys.readouterr().err == ""
-
-    # 2) Matching vth_order -> no warning.
-    cfg_ok = _cfg_with('vth_order = ["hvt", "svt", "lvt"]')
-    libs_ok, _pvt, _th = load_libraries(cfg_ok, index_dir=tmp_path / "idx")
-    cat_ok = build_catalog(cfg_ok, libs_ok, index_dir=tmp_path / "idx")
-    assert cat_ok.vths() == ["hvt", "svt", "lvt"]
-    assert not any("vth_order" in w for w in cat_ok.warnings)
-    assert capsys.readouterr().err == ""
-
-    # 3) Inverted vth_order -> respected as configured, warning logged + printed to stderr!
-    cfg_bad = _cfg_with('vth_order = ["lvt", "svt", "hvt"]')
-    libs_bad, _pvt, _th = load_libraries(cfg_bad, index_dir=tmp_path / "idx")
-    cat_bad = build_catalog(cfg_bad, libs_bad, index_dir=tmp_path / "idx")
-    assert cat_bad.vths() == ["lvt", "svt", "hvt"]
-    assert any("cells.vth_order" in w and "expected weakest -> strongest" in w
-               for w in cat_bad.warnings)
-    err = capsys.readouterr().err
-    assert "warning:" in err and "cells.vth_order" in err and "['hvt', 'svt', 'lvt']" in err
+    # Put liberty.sources in scrambled order (lvt, hvt, svt) so NLDM must re-rank!
+    raw = CONFIG.read_text()
+    raw = raw.replace(
+        'search_paths = ["ihp-sg13cmos5l/liberty"]',
+        f'search_paths = ["{lib_dir.as_posix()}"]',
+    )
+    raw = raw.replace(
+        "[[liberty.sources]]\nregex = '/sg13cmos5l_stdcell_slow_1p08V_125C\\.lib$'\nvth = \"std\"",
+        '[[liberty.sources]]\nregex = \'stdcell_lvt\'\nvth = "lvt"\n\n'
+        '[[liberty.sources]]\nregex = \'stdcell_hvt\'\nvth = "hvt"\n\n'
+        '[[liberty.sources]]\nregex = \'stdcell_svt\'\nvth = "svt"',
+    )
+    cfg = load_config_text(CONFIG, raw)
+    libs, _pvt, _th = load_libraries(cfg, index_dir=tmp_path / "idx")
+    cat = build_catalog(cfg, libs, index_dir=tmp_path / "idx")
+    assert cat.vths() == ["hvt", "svt", "lvt"]
+    assert cat.vth_nldm_cell == "buf_4"
+    assert cat.vth_nldm_delays["hvt"] > cat.vth_nldm_delays["svt"] > cat.vth_nldm_delays["lvt"]
 
 
 def test_cli_init_writes_refuses_overwrite_supports_force_and_stdout_with_no_run_dir(

@@ -54,9 +54,6 @@ regex = '^pdk_(?P<family>buf|inv)_(?P<drive>\\d+)$'
 # Fullmatch regex selecting cells allowed as the pre-driver and end load.
 # Empty falls back to cells.regex.
 boundary_regex = '^pdk_(?P<family>buf|inv)_(?P<drive>1|2|4|8)$'
-# Vth strength ordering from weakest to strongest (e.g. ["hvt", "svt", "lvt", "ulvt"]).
-# Empty follows [[liberty.sources]] order, then alphabetical.
-vth_order = ["hvt", "svt", "lvt"]
 default_family = "buf"
 default_drive = 4
 

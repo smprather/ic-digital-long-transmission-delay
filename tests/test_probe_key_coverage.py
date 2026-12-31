@@ -29,7 +29,6 @@ COVERAGE: dict[str, str] = {
     "corner_names": "post",
     "cell_regex": "post",
     "boundary_regex": "post",
-    "vth_order": "run",
     "decap_regex": "post",
     "decap_default_cell": "run",
     "decap_count_default": "run",
@@ -193,7 +192,6 @@ EXCUSED: dict[str, str] = {
 # Every run field with a valid perturbation; none may change the key.
 RUN_PERTURBATIONS: dict[str, object] = {
     "path": Path("/other/config.toml"),
-    "vth_order": ("hvt", "svt", "lvt"),
     "default_family": "inv",
     "default_drive": 8,
     "default_length_um": 1234.0,

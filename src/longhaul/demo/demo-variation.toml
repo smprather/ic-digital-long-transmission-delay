@@ -62,10 +62,6 @@ boundary_regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[1-8])$'
 default_family = "buf"
 default_drive = 4
 
-# Vth strength ordering from weakest to strongest, e.g. ["hvt", "svt", "lvt", "ulvt"].
-# Empty follows [[liberty.sources]] order, then alphabetical.
-vth_order = []
-
 [path]
 # Total wire length from point A (the drive cell) to point B (the final
 # loading buffer, or the open wire end when that is disabled). The GUI's

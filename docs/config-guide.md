@@ -126,7 +126,6 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 |---|---|---|---|---|---|
 | `cells.regex` | Yes | `str` | `fullmatch` regex | Optional named groups: `family`, `drive`, `vth` | — |
 | `cells.boundary_regex` | No | `str` | `fullmatch` regex (default `""` falls back to `cells.regex`) | Shared pool for pre-driver and end-load cells; optional named groups: `family`, `drive`, `vth` | Yes |
-| `cells.vth_order` | No | `list[str]` | `[]` | Vth strength ordering from weakest to strongest (e.g. `["hvt", "svt", "lvt", "ulvt"]`); empty auto-orders from NLDM delay at min-slew/max-load on the best shared cell (falling back to `[[liberty.sources]]` order, then alphabetical), and a non-empty order that disagrees with NLDM warns on startup | Yes |
 | `cells.default_family` | Yes | `str` | non-empty | Default buffer/inverter family in CLI & GUI | — |
 | `cells.default_drive` | Yes | `int` | `>= 1` | Default drive integer (falls back to nearest drive in Vth) | — |
 | `cells.rail_pins` | No | `table[str -> str]` | `{}` (`"power"` or `"ground"`) | Maps auxiliary LEF supply pins so 1 primary power + 1 primary ground remain | — |

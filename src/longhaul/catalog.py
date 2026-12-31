@@ -2,7 +2,6 @@
 
 import math
 import re
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -498,39 +497,6 @@ def _measure_vth_nldm_order(
     return delays, f"{family}_{drive}"
 
 
-def _format_delay_s(seconds: float) -> str:
-    if abs(seconds) >= 1e-9:
-        return f"{seconds * 1e9:.3g} ns"
-    return f"{seconds * 1e12:.3g} ps"
-
-
-def _vth_order_mismatch_warning(
-    configured_order: Sequence[str],
-    delays: Mapping[str, float],
-    ref_cell: str,
-) -> str | None:
-    """Return a warning when `configured_order` disagrees with NLDM delays."""
-    measured = [v for v in configured_order if v in delays]
-    if len(measured) < 2:
-        return None
-    inverted = False
-    for a, b in zip(measured, measured[1:]):
-        da, db = delays[a], delays[b]
-        tol = 0.005 * max(abs(da), abs(db))
-        if da + tol < db:
-            inverted = True
-            break
-    if not inverted:
-        return None
-    expected = sorted(delays, key=lambda v: (-delays[v], v))
-    detail = ", ".join(f"{v}={_format_delay_s(delays[v])}" for v in expected)
-    return (
-        f"cells.vth_order ({list(measured)}) disagrees with NLDM delay at "
-        f"min-slew/max-load for {ref_cell} — expected weakest -> strongest "
-        f"{expected} ({detail})"
-    )
-
-
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                   lef: lef_tools.LefLibrary | None = None,
                   *, index_dir: Path | None = None) -> Catalog:
@@ -638,19 +604,7 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
     nldm_delays, nldm_cell = _measure_vth_nldm_order(
         cfg, cells, cell_libs, index_dir=index_dir)
     source_order = tuple(dict.fromkeys(src.vth for src in cfg.liberty_sources))
-    if cfg.vth_order:
-        vth_order = cfg.vth_order
-        if nldm_delays and nldm_cell is not None:
-            mismatch = _vth_order_mismatch_warning(
-                tuple(dict.fromkeys((*cfg.vth_order, *source_order))),
-                nldm_delays,
-                nldm_cell,
-            )
-            if mismatch is not None:
-                warnings.append(mismatch)
-                logger("catalog").warning("%s", mismatch)
-                print(f"warning: {mismatch}", file=sys.stderr)
-    elif nldm_delays:
+    if nldm_delays:
         nldm_ranked = tuple(sorted(nldm_delays, key=lambda v: (-nldm_delays[v], v)))
         vth_order = tuple(dict.fromkeys((*nldm_ranked, *source_order)))
     else:

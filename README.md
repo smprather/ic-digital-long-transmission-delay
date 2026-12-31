@@ -1210,12 +1210,12 @@ accepted by the demo parser and consumed only in non-GUI mode).
 
 ### Config updates
 
-Runs never write the config. The updater tracks an explicit registry of 21
+Runs never write the config. The updater tracks an explicit registry of 20
 optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
 `liberty.index_dir`, `liberty.workers`, `execution.abort_on_failure`,
 `measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
 `path.mesh`, `path.mesh_rc_fraction`, `rc.backend`, `solve.max_tran_range_ns`,
-`cells.boundary_regex`, `cells.vth_order`, `solve.predriver`,
+`cells.boundary_regex`, `solve.predriver`,
 `solve.probe_window`, `solve.stimulus_ramp_ns`, `solve.tran_step_divisor`,
 `solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`,
 `spice.deck_lines` and `spice.deck_timeout_min`. New per-layer keys are written in scalar form. When a
