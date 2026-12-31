@@ -44,12 +44,12 @@ from longhaul.solve import SolveResult, solve
 
 METRIC_OUTPUT = {"delay": "delay_late_s", "window": "window_s",
                  "energy": "energy_cycle_j", "area": "area_um2",
-                 "um_per_bit": "um_per_bit"}
+                 "um_per_bit": "um_per_bit", "worst_tran": "worst_tran_s"}
 # The one unit every view, plot and export shows a metric in, and the scale that
 # takes an exact SI value to it.
 METRIC_UNITS = {"delay": ("ps", 1e12), "window": ("ps", 1e12),
                 "energy": ("pJ", 1e12), "area": ("um2", 1.0),
-                "um_per_bit": ("um/bit", 1.0)}
+                "um_per_bit": ("um/bit", 1.0), "worst_tran": ("ps", 1e12)}
 
 
 class CandidateIdentity(NamedTuple):
@@ -751,12 +751,12 @@ def _front(entries: Sequence[tuple | None]) -> list[bool]:
 
 def _triple(item) -> tuple | None:
     """The exact metric tuple the front is compared over, or None when a metric is
-    missing. A hand-built row without geometry has no um_per_bit; it takes zero
-    on that axis so older tables retain their four-metric front."""
+    missing. A hand-built row without geometry or transition data takes zero on
+    those axes so older tables retain their front."""
     values = []
     for metric in METRICS:
         value = item.metric(metric)
-        if value is None and metric == "um_per_bit":
+        if value is None and metric in ("um_per_bit", "worst_tran"):
             value = 0.0
         values.append(value)
     return tuple(values) if all(v is not None for v in values) else None

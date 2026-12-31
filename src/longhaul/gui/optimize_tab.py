@@ -193,7 +193,7 @@ MEASUREMENT_COLUMNS = ("Rank", "Stages", "Late variation delay (ps)",
                        "IR drop (%)", "Energy (pJ)", "Area (µm²)", "Objective",
                        "Window (ps)", "Base delay (ps)",
                        "Delay / length (ps/mm)", "Early sigma (ps)",
-                       "Late sigma (ps)")
+                       "Late sigma (ps)", "Worst transition (ps)")
 _PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor",
                        "spacing_factor", "shielded")
 _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
@@ -211,7 +211,8 @@ WEIGHT_LABELS = (("delay", "Late variation delay"),
                  ("window", "Arrival window"),
                  ("energy", "Energy"),
                  ("area", "Area"),
-                 ("um_per_bit", "Signal pitch (µm/bit)"))
+                 ("um_per_bit", "Signal pitch (µm/bit)"),
+                 ("worst_tran", "Worst transition"))
 
 
 class _WeightSlider(FloatSlider):
@@ -322,7 +323,7 @@ _SYMBOL_NOTHING = "Nothing"
 #: dimensionless objective do not belong here; they already have colour and axes.
 _SIZE_MENUS = ("Area", "Cell area / mm", "Route area / mm", "Energy",
                "Late variation delay", "Base delay", "Window",
-               "IR drop", "Drive", "Width")
+               "Worst transition", "IR drop", "Drive", "Width")
 
 
 def _cell_area_per_mm(view: ScoredCandidate) -> float | None:
@@ -480,6 +481,8 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
                      lambda v: v.sigma_early_s, views, heat=False),
         _time_column("Late sigma", "sigma_late_s",
                      lambda v: v.sigma_late_s, views, heat=False),
+        _time_column("Worst transition", "worst_tran_s",
+                     lambda v: getattr(v, "worst_tran_s", None), views),
     ))
     for knob in _TRAILING_KNOB_ORDER:
         if knob in free_set:
@@ -769,6 +772,18 @@ class KnobEdit(QWidget):
         finally:
             self._sync = False
         self._show_mode()
+
+    def set_locked_value(self, value) -> None:
+        """Update the locked value without changing Locked/Search mode or search specs."""
+        self._sync = True
+        self.locked.blockSignals(True)
+        try:
+            self._set_locked_value(value)
+        finally:
+            self.locked.blockSignals(False)
+            self._sync = False
+        if not self.free():
+            self._show_mode()
 
     def locked_text(self) -> str:
         """The locked editor's text form, for a typed entry or a dropdown alike."""
@@ -1354,6 +1369,7 @@ class OptimizeTab(QWidget):
         objective_layout.addWidget(SectionHeading(
             "Weighted Objectives", large=True))
         objective_layout.addWidget(self.weighted_box)
+        objective_layout.addStretch(1)
         self._update_weight_shares()
 
         # -- knobs -----------------------------------------------------------------
@@ -1658,10 +1674,17 @@ class OptimizeTab(QWidget):
         self.base_label = QLabel("")
         self.base_label.setWordWrap(True)
 
+        self.weights_scroll = QScrollArea()
+        self.weights_scroll.setWidget(objective_box)
+        self.weights_scroll.setWidgetResizable(True)
+        self.weights_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.weights_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.weights_scroll.setMinimumHeight(90)
+
         controls = QWidget()
         left = QVBoxLayout(controls)
         left.setSpacing(8)
-        left.addWidget(objective_box)
         left.addWidget(knob_box)
         left.addWidget(fixed_box)
         left.addWidget(search_box)
@@ -1672,14 +1695,30 @@ class OptimizeTab(QWidget):
         self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.settings_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        config_pane = QWidget()
+        config_pane_layout = QVBoxLayout(config_pane)
+        config_pane_layout.setContentsMargins(0, 4, 0, 0)
+        # base_label is kept updated but not displayed: its fixed-geometry
+        # summary crowded the Import button.
+        config_pane_layout.addWidget(self.copy_button)
+        config_pane_layout.addWidget(self.settings_scroll, 1)
+
+        self.config_split = QSplitter(Qt.Orientation.Vertical)
+        self.config_split.addWidget(self.weights_scroll)
+        self.config_split.addWidget(config_pane)
+        self.config_split.setChildrenCollapsible(False)
+        self.config_split.setHandleWidth(6)
+        self.config_split.setStretchFactor(0, 0)
+        self.config_split.setStretchFactor(1, 1)
+        weights_height = max(180, min(objective_box.sizeHint().height() + 8, 380))
+        self.config_split.setSizes([weights_height, 520])
+
         left_column = QWidget()
         left_column.setFixedWidth(LEFT_WIDTH)
         left_layout = QVBoxLayout(left_column)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        # base_label is kept updated but not displayed: its fixed-geometry
-        # summary crowded the Import button.
-        left_layout.addWidget(self.copy_button)
-        left_layout.addWidget(self.settings_scroll, 1)
+        left_layout.addWidget(self.config_split, 1)
         actions = QHBoxLayout()
         actions.addWidget(self.run_button)
         actions.addWidget(self.weight_apply_button)
@@ -2559,6 +2598,7 @@ class OptimizeTab(QWidget):
         self._set_sides(self.main.side_settings(), shielded=route.shielded)
         for knob in KNOBS:
             if self._free(knob):
+                self.knobs[knob].set_locked_value(self._defaults[knob])
                 continue
             self.knobs[knob].set_locked(self._defaults[knob])
         self._sync_side_routes_enabled()
@@ -2588,6 +2628,7 @@ class OptimizeTab(QWidget):
         for knob in KNOBS:
             row = self.knobs[knob]
             if knob in problem.free:
+                row.set_locked_value(self._defaults[knob])
                 row.set_spec(problem.free[knob])
             elif knob in problem.locked:
                 row.set_locked(problem.locked[knob])
@@ -3426,6 +3467,7 @@ class OptimizeTab(QWidget):
                   f"Energy {_shown(best.energy_cycle_j, 'energy')} · "
                   f"Area {_shown(best.area_um2, 'area')} · "
                   f"Signal pitch {_shown(best.metric('um_per_bit'), 'um_per_bit')} · "
+                  f"Worst transition {_shown(getattr(best, 'worst_tran_s', None), 'worst_tran')} · "
                   f"Objective {score_text(best.score)}")
         if limits_vary(result.rows):
             design += f" · limit {gui_format.format_limit_ns(best.max_tran_ns * 1e-9)}"
@@ -4663,6 +4705,7 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("Window", _shown(view.window_s, "window")),
         ("Early sigma", _shown(view.sigma_early_s, "delay")),
         ("Late sigma", _shown(view.sigma_late_s, "delay")),
+        ("Worst transition", _shown(getattr(view, "worst_tran_s", None), "worst_tran")),
         ("Delay / length",
          f"n/a {delay_per_mm_unit}" if per_mm is None
          else f"{per_mm:.{delay_per_mm_decimals}f} {delay_per_mm_unit}"),
@@ -4788,7 +4831,7 @@ def _study_inputs(problem: Problem) -> tuple:
 def _shown(value: float | None, metric: str) -> str:
     """A metric with its unit, through the GUI formatter; n/a stays n/a."""
     units = {"delay": "s", "window": "s", "energy": "J", "area": "um2",
-             "um_per_bit": "um/bit"}
+             "um_per_bit": "um/bit", "worst_tran": "s"}
     unit = units[metric]
     if value is None:
         _, display_unit = display(metric, value)

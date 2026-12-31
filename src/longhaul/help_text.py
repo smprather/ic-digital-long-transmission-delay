@@ -570,7 +570,7 @@ Solve, sweep and optimize study files
                plan (routes, cache hits, estimated time) before solving.
 --opt FILE     [optimize] name/search/explore_fraction/jobs/sigma/max_minutes,
                [objective]
-               weights (delay, window, energy, area, um_per_bit),
+               weights (delay, window, energy, area, um_per_bit, worst_tran),
                [lock] anchored fields, [free] searched knobs — only
                vth, family, drive, layer, width_factor, spacing_factor,
                shielded and max_tran_ns may be free, and max_tran_ns

@@ -374,7 +374,8 @@ def test_size_by_offers_only_physical_magnitudes(qtbot, pdk, tmp_path):
     assert items == ["Nothing", "Area (µm²)", "Cell area / mm (µm²/mm)",
                      "Route area / mm (µm²/mm)", "Energy (pJ)",
                      "Late variation delay (ns)", "Base delay (ns)",
-                     "Window (ps)", "IR drop (%)", "Drive", "Width (× min)"]
+                     "Window (ps)", "Worst transition (ps)", "IR drop (%)",
+                     "Drive", "Width (× min)"]
     assert tab.size_combo.currentData() == "Nothing"
 
 
@@ -1047,6 +1048,52 @@ def test_use_solve_route_preserves_concrete_reference_layers(win):
     assert problem.locked["above_layer"] == route.above_layer == "none"
 
 
+def test_import_solve_shadow_sets_searched_knobs_without_locking_them(win):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+
+    # Start with different pre-import locked values, then switch them to Search.
+    tab.knobs["drive"].set_locked(2)
+    tab.knobs["width_factor"].set_locked(1.0)
+    tab.knobs["shielded"].set_locked(False)
+    tab.knobs["max_tran_ns"].set_locked(0.3)
+    for knob in ("drive", "width_factor", "shielded", "max_tran_ns"):
+        tab._set_free(knob, True)
+    tab.knobs["drive"].set_spec([1, 4, 8])
+    tab.knobs["width_factor"].set_spec((1.0, 2.0))
+    pre_drive_ticks = tab.knobs["drive"].ticked()
+
+    # Change Solve tab parameters and import them.
+    win.drive_slider.setValue("16")
+    win.width_slider.setValue(3.0)
+    win.side_routes.set_settings(win.side_settings(), shielded=True)
+    win.tran_slider.setValue(0.6)
+    tab.copy_button.click()
+
+    # Imported knobs remain in Search mode with their search specs untouched.
+    for knob in ("drive", "width_factor", "shielded", "max_tran_ns"):
+        assert tab.knobs[knob].free(), f"{knob} should stay in Search mode"
+    assert tab.knobs["drive"].ticked() == pre_drive_ticks
+    assert tab.problem().free["drive"] == (1, 4, 8)
+
+    # Switching them back to Locked reveals the imported Solve values.
+    for knob in ("drive", "width_factor", "shielded", "max_tran_ns"):
+        tab._set_free(knob, False)
+    problem = tab.problem()
+    assert problem.locked["drive"] == 16
+    drive_choices = tab.knobs["drive"].choices
+    shown_checked = [drive_choices.item(i).data(Qt.ItemDataRole.UserRole)
+                     for i in range(drive_choices.count())
+                     if drive_choices.item(i).checkState() == Qt.CheckState.Checked]
+    assert shown_checked == [16]
+    assert problem.locked["width_factor"] == pytest.approx(3.0)
+    assert problem.locked["shielded"] is True
+    assert problem.max_tran_ns == pytest.approx(0.6)
+    # Toggling drive back to Search restores its remembered ticks.
+    tab._set_free("drive", True)
+    assert tab.problem().free["drive"] == (1, 4, 8)
+
+
 def test_fixed_geometry_is_settable_but_not_searchable(win):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
@@ -1434,15 +1481,16 @@ def test_delay_is_the_default_weight_and_every_term_is_visible(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     assert tab.problem().weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
-                                      "area": 0.0, "um_per_bit": 0.0}
+                                      "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
     for slider in tab.weight_sliders.values():
         assert slider._name_label.isVisibleTo(tab)
         assert slider.track.isVisibleTo(tab)
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("0.75")
     tab.weight_um_per_bit.setText("0.5")
+    tab.weight_worst_tran.setText("0.25")
     assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 0.75,
-                                     "area": 0.0, "um_per_bit": 0.5}
+                                     "area": 0.0, "um_per_bit": 0.5, "worst_tran": 0.25}
     # Every search setting is visible; there is no tuning drawer.
     for widget in (tab.jobs, tab.max_minutes):
         assert widget.isVisibleTo(tab)
@@ -3489,7 +3537,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
         "Rank", "Stages", "Late variation delay", "IR drop", "Energy",
         "Area", "Signal pitch", "Tracks / bit", "Cell area / mm", "Route area / mm",
         "Objective", "Window", "Base delay", "Delay / length",
-        "Early sigma", "Late sigma",
+        "Early sigma", "Late sigma", "Worst transition",
     ]
 
     tab.below_combo.setCurrentText("one_below")
@@ -3506,7 +3554,7 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
         "Stages", "Late variation delay", "IR drop", "Energy", "Area",
         "Signal pitch", "Tracks / bit", "Cell area / mm", "Route area / mm",
         "Objective", "Window", "Base delay", "Delay / length",
-        "Early sigma", "Late sigma", "Max transition", "Vth",
+        "Early sigma", "Late sigma", "Worst transition", "Max transition", "Vth",
     ]
 
     window = tab.window()
@@ -3839,14 +3887,14 @@ def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path)
     base = load_problem(SHIPPED_PROBLEM)
     schedule = (
         WeightChange(2, {"delay": 0.0, "window": 0.0, "energy": 3.0,
-                         "area": 1.0, "um_per_bit": 0.0}),
+                         "area": 1.0, "um_per_bit": 0.0, "worst_tran": 0.0}),
         WeightChange(4, {"delay": 0.0, "window": 0.0, "energy": 0.25,
-                         "area": 0.5, "um_per_bit": 0.0}),
+                         "area": 0.5, "um_per_bit": 0.0, "worst_tran": 0.0}),
     )
     legacy = replace(
         base,
         weights={"delay": 2.0, "window": 0.0, "energy": 4.0,
-                 "area": 1.0, "um_per_bit": 0.0},
+                 "area": 1.0, "um_per_bit": 0.0, "worst_tran": 0.0},
         weight_changes=schedule,
     )
     study_path = tmp_path / "legacy.optimize.toml"
@@ -3855,7 +3903,7 @@ def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path)
     draft = tab.problem()
     assert draft.weights == pytest.approx({
         "delay": 0.5, "window": 0.0, "energy": 1.0,
-        "area": 0.25, "um_per_bit": 0.0})
+        "area": 0.25, "um_per_bit": 0.0, "worst_tran": 0.0})
     assert tab.weight_delay.value() == 0.5
     assert tab.weight_energy.value() == 1.0
     assert tab.weight_energy.maximum() == 1.0
@@ -3866,7 +3914,7 @@ def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path)
     assert [change.after_points for change in draft.weight_changes] == [2, 4]
     assert draft.weight_changes[0].weights == pytest.approx({
         "delay": 0.0, "window": 0.0, "energy": 1.0,
-        "area": 1.0 / 3.0, "um_per_bit": 0.0})
+        "area": 1.0 / 3.0, "um_per_bit": 0.0, "worst_tran": 0.0})
     assert draft.weight_changes[1].weights == schedule[1].weights
 
     saved_path = tmp_path / "saved.optimize.toml"
@@ -4258,7 +4306,7 @@ def test_resume_replays_recorded_weight_changes(qtbot, pdk, tmp_path):
 
     changes = [WeightChange(
         1, {"delay": 0.0, "window": 0.0, "energy": 1.0, "area": 0.0,
-            "um_per_bit": 0.0})]
+            "um_per_bit": 0.0, "worst_tran": 0.0})]
 
     def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
              on_row=None, refs=None,
@@ -4329,7 +4377,7 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     from longhaul.optimize_spec import WeightChange, load_problem
 
     changed = {"delay": 0.0, "window": 0.0, "energy": 1.0, "area": 0.0,
-               "um_per_bit": 0.0}
+               "um_per_bit": 0.0, "worst_tran": 0.0}
 
     def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
              on_row=None, refs=None, **kwargs):
@@ -4531,3 +4579,57 @@ def test_save_and_load_preserves_table_and_graph_view_configuration(qtbot, pdk, 
 
     w2.close()
     w1.close()
+
+
+def test_worst_tran_scores_measured_slew_not_max_tran_knob(pdk):
+    from helpers import route as make_route
+    from longhaul.optimize import CandidateRow, objective, references
+    from longhaul.optimize_spec import Problem
+
+    r = make_route(pdk)
+    problem = Problem(
+        name="tran-test", locked={"length_um": r.length_um},
+        free={"max_tran_ns": (0.35, 0.45, 0.55)},
+        weights={"delay": 0.0, "window": 0.0, "energy": 0.0,
+                 "area": 0.0, "um_per_bit": 0.0, "worst_tran": 1.0},
+        max_tran_ns=0.45,
+    )
+    # Same integer stage count (N=4) at two tighter/looser max_tran_ns limits
+    # yields the exact same physical circuit and measured worst_tran_s: equal score.
+    n4_tight = CandidateRow(route=r, status="met", max_tran_ns=0.35, n_stages=4,
+                            delay_late_s=2e-9, worst_tran_s=0.31e-9,
+                            energy_cycle_j=2e-12, area_um2=100.0)
+    n4_loose = CandidateRow(route=r, status="met", max_tran_ns=0.45, n_stages=4,
+                            delay_late_s=2e-9, worst_tran_s=0.31e-9,
+                            energy_cycle_j=2e-12, area_um2=100.0)
+    n3_slower = CandidateRow(route=r, status="met", max_tran_ns=0.55, n_stages=3,
+                             delay_late_s=2e-9, worst_tran_s=0.48e-9,
+                             energy_cycle_j=1.5e-12, area_um2=75.0)
+    refs = references(problem, n4_loose)
+    assert refs == {"worst_tran": pytest.approx(0.31e-9)}
+    assert objective(problem, n4_tight, refs) == pytest.approx(1.0)
+    assert objective(problem, n4_loose, refs) == pytest.approx(1.0)
+    assert objective(problem, n3_slower, refs) == pytest.approx(0.48 / 0.31)
+
+
+def test_optimize_sidebar_splits_weights_and_config_with_vertical_splitter(win):
+    from PyQt6.QtWidgets import QSplitter
+
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    assert isinstance(tab.config_split, QSplitter)
+    assert tab.config_split.orientation() == Qt.Orientation.Vertical
+    assert tab.config_split.count() == 2
+    assert not tab.config_split.childrenCollapsible()
+    top = tab.config_split.widget(0)
+    bottom = tab.config_split.widget(1)
+    assert top is tab.weights_scroll
+    assert tab.weights_scroll.isAncestorOf(tab.weighted_box)
+    assert tab.weights_scroll.isAncestorOf(tab.weight_worst_tran.track)
+    assert tab.weights_scroll.isAncestorOf(tab.weight_worst_tran._name_label)
+    assert bottom.isAncestorOf(tab.copy_button)
+    assert bottom.isAncestorOf(tab.settings_scroll)
+    assert not tab.settings_scroll.isAncestorOf(tab.copy_button)
+    assert not tab.settings_scroll.isAncestorOf(tab.weighted_box)
+    assert not tab.config_split.isAncestorOf(tab.run_button)
+    assert not tab.config_split.isAncestorOf(tab.weight_apply_button)

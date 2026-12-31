@@ -21,8 +21,8 @@ GREY = "#9aa4b2"
 ROUTE_COLUMNS = ROUTE_SCALAR_FIELDS
 # Base delay first, then the variation-aware measurements the objectives read.
 MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
-                   "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2",
-                   "ir_drop_pct")
+                   "sigma_early_s", "sigma_late_s", "worst_tran_s",
+                   "energy_cycle_j", "area_um2", "ir_drop_pct")
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
                                 "space_um", "track_pitch_um", "um_per_bit", "tracks_per_bit")
                + MEASURE_COLUMNS
@@ -36,7 +36,7 @@ CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "re
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
                                    "space_um", "track_pitch_um", "um_per_bit", "tracks_per_bit",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
-                                   "window_s", "sigma_early_s", "sigma_late_s",
+                                   "window_s", "sigma_early_s", "sigma_late_s", "worst_tran_s",
                                    "energy_cycle_j", "area_um2", "ir_drop_pct",
                                    "objective", "finish_order"))
 

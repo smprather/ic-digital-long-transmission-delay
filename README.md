@@ -2229,12 +2229,14 @@ jobs = 12             # candidates in flight
 [objective]
 # The score is sum(weight * metric / the locked base design's metric).
 # delay is the late variation delay; window is late - early; um_per_bit is the
-# signal pitch (um/bit: k * track pitch, doubled when shielded).
+# signal pitch (um/bit: k * track pitch, doubled when shielded); worst_tran is
+# the measured worst transition across all stages.
 delay = 1.0
 window = 0.0
 energy = 0.0
 area = 0.0
 um_per_bit = 0.0
+worst_tran = 0.0
 
 [lock]
 # Omitted RouteInputs fields inherit config.toml defaults; `max_tran_ns` must
@@ -2538,11 +2540,14 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   but never searched; Import replaces the route snapshot, side routes included.
   The detail panel has no Cap mult row; its Below/above row shows the density
   and scale together, e.g. `Metal3 (0.3, ×1.2)`.
-- **Weighted Objectives** holds one weight per term. Each term is divided by
+- **Weighted Objectives** sits in the upper pane of a vertically resizable
+  sidebar split above **Search Parameters**, **Fixed Parameters**, and
+  **Optimization Settings** (drag the horizontal sizer bar between them to
+  resize). It holds one weight per term. Each term is divided by
   the fixed reference design's value. Each weight has a fixed 0–1 slider with a
   0.01 step, an editable value and a live share (`w_i / Σw`). Late variation
-  delay starts at 1.0, and the arrival window, energy, area and signal pitch
-  (`µm/bit`) at 0.0. When a set of weights in a loaded study exceeds the slider
+  delay starts at 1.0, and the arrival window, energy, area, signal pitch
+  (`µm/bit`) and worst transition at 0.0. When a set of weights in a loaded study exceeds the slider
   range, the GUI divides every weight in the set by its largest value to
   preserve the relative weights. This also applies to scheduled changes.
   All zero shows no shares (`—`) and keeps the existing no-objective error.

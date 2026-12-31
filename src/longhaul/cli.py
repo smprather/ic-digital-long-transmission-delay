@@ -752,7 +752,8 @@ def _summary_row(row) -> str:
             f"window {_metric(row.window_s, 'window')} "
             f"energy {_metric(row.energy_cycle_j, 'energy')} "
             f"area {_metric(row.area_um2, 'area')} "
-            f"signal pitch {_metric(row.um_per_bit, 'um_per_bit')}")
+            f"signal pitch {_metric(row.um_per_bit, 'um_per_bit')} "
+            f"worst transition {_metric(row.worst_tran_s, 'worst_tran')}")
 
 
 def _optimize(args) -> int:
@@ -896,6 +897,7 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
             f"energy {_metric(best.energy_cycle_j, 'energy')}, "
             f"area {_metric(best.area_um2, 'area')}, "
             f"signal pitch {_metric(best.um_per_bit, 'um_per_bit')}, "
+            f"worst transition {_metric(best.worst_tran_s, 'worst_tran')}, "
             f"objective {score_text(best.score)}")
     else:
         say("no feasible design")
