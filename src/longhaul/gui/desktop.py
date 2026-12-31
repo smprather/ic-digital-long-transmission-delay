@@ -39,6 +39,12 @@ NO_BUS = "disabled:"
 # can hand the real desktop bus back to xdg-open without touching this process.
 _ORIGINAL_DBUS_ADDRESS: str | None = None
 _DBUS_WAS_SET: bool = False
+# Exact harmless Qt warnings suppressed on stderr (all other Qt messages,
+# including other qt.qpa.wayland warnings, pass through unchanged).
+_SUPPRESSED_QT_WARNINGS = frozenset({
+    ("qt.qpa.wayland", "There are no outputs - creating placeholder screen"),
+})
+_PREV_QT_HANDLER = None
 
 
 def is_remote_display(environ: Mapping[str, str] = os.environ) -> bool:
@@ -97,6 +103,41 @@ def isolate_from_desktop(environ: MutableMapping[str, str] = os.environ) -> None
     environ.pop("AT_SPI_BUS_ADDRESS", None)
     environ.pop("QT_QPA_PLATFORMTHEME", None)
     QGuiApplication.setDesktopSettingsAware(False)
+    if environ is os.environ:
+        install_qt_message_filter()
+
+
+def _qt_message_filter(msg_type, context, message: str) -> None:
+    from PyQt6.QtCore import QtMsgType, qFormatLogMessage
+
+    if (msg_type == QtMsgType.QtWarningMsg
+            and (getattr(context, "category", None), message.strip())
+            in _SUPPRESSED_QT_WARNINGS):
+        return
+    if _PREV_QT_HANDLER is not None:
+        _PREV_QT_HANDLER(msg_type, context, message)
+        return
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(f"{qFormatLogMessage(msg_type, context, message)}\n")
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def install_qt_message_filter() -> None:
+    """Suppress known-harmless Qt compositor warnings while keeping all other
+    Qt diagnostics intact (forwarding to any previously installed handler)."""
+    global _PREV_QT_HANDLER
+    from PyQt6.QtCore import qInstallMessageHandler
+
+    prev = qInstallMessageHandler(_qt_message_filter)
+    if prev is _qt_message_filter:
+        # Already installed: keep the saved outer handler instead of recursing.
+        return
+    _PREV_QT_HANDLER = prev
 
 
 def _desktop_launch_env(environ: Mapping[str, str] = os.environ) -> dict[str, str]:

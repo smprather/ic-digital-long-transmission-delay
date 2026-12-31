@@ -1595,14 +1595,21 @@ or that this config cannot satisfy, stops the GUI with the error before the
 window opens.
 
 `--resume <run-directory>` reopens a previous GUI run directory in place,
-restoring the Solve, Sweep, and Optimize tabs as they were left after clean
-shutdown (or after a study completed): controls, evaluated candidates and
+restoring the Solve, Sweep, and Optimize tabs from the saved `gui_state.json`
+checkpoint (written at launch, immediately when a study starts, throttled
+every 10 s as Sweep points or Optimize candidates arrive, when a study
+finishes, and on clean shutdown): controls, evaluated candidates and
 sweep results, Optimize column filters, sort order, scatter-plot axes,
 selected row, active tab, and window geometry — while reusing the run
-directory's existing probe and extraction cache. `--config` is optional with
-`--resume` (the saved config path is reused unless overridden). Exact
-Longhaul version matching is required; a snapshot from a different version is
-refused with a clear error before opening the window.
+directory's existing probe and extraction cache. A session that segfaults or
+is killed by LSF mid-study can therefore be resumed from its last checkpoint
+(interrupted runs are labelled `interrupted run recovered: ...`). If an older
+crashed run directory has no `gui_state.json`, its completed probes in
+`<run-directory>/cache` can still be reused with
+`longhaul gui --config <config.toml> --cache-from <run-directory>`. `--config`
+is optional with `--resume` (the saved config path is reused unless
+overridden). Exact Longhaul version matching is required; a snapshot from a
+different version is refused with a clear error before opening the window.
 
 `--cache-from PATTERN [PATTERN ...]` attaches earlier runs' probe caches for
 this GUI session, read-only: a probe already simulated in an attached cache

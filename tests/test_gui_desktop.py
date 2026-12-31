@@ -144,3 +144,65 @@ def test_schematic_golden_matches_under_empty_fontconfig(tmp_path):
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          env=env, timeout=120, check=False)
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_qt_message_filter_suppresses_only_placeholder_screen_warning():
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QtMsgType, qInstallMessageHandler
+
+    from longhaul.gui import desktop
+
+    forwarded = []
+
+    def outer(msg_type, context, message):
+        forwarded.append((msg_type, context.category, message))
+
+    saved_prev = desktop._PREV_QT_HANDLER
+    prev_qt = qInstallMessageHandler(outer)
+    try:
+        desktop.install_qt_message_filter()
+        # Re-installing is idempotent and must not recurse into itself.
+        desktop.install_qt_message_filter()
+
+        wayland_ctx = SimpleNamespace(category="qt.qpa.wayland")
+        other_ctx = SimpleNamespace(category="qt.qpa.xcb")
+        placeholder = "There are no outputs - creating placeholder screen"
+
+        desktop._qt_message_filter(QtMsgType.QtWarningMsg, wayland_ctx, placeholder)
+        desktop._qt_message_filter(
+            QtMsgType.QtWarningMsg, wayland_ctx, "Wayland connection lost")
+        desktop._qt_message_filter(QtMsgType.QtCriticalMsg, wayland_ctx, placeholder)
+        desktop._qt_message_filter(QtMsgType.QtWarningMsg, other_ctx, placeholder)
+
+        assert forwarded == [
+            (QtMsgType.QtWarningMsg, "qt.qpa.wayland", "Wayland connection lost"),
+            (QtMsgType.QtCriticalMsg, "qt.qpa.wayland", placeholder),
+            (QtMsgType.QtWarningMsg, "qt.qpa.xcb", placeholder),
+        ]
+    finally:
+        qInstallMessageHandler(prev_qt)
+        desktop._PREV_QT_HANDLER = saved_prev
+
+
+def test_qt_message_filter_writes_default_stderr_when_no_outer_handler(capsys):
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QtMsgType, qInstallMessageHandler, qWarning
+
+    from longhaul.gui import desktop
+
+    saved_prev = desktop._PREV_QT_HANDLER
+    prev_qt = qInstallMessageHandler(None)
+    try:
+        desktop.install_qt_message_filter()
+        wayland_ctx = SimpleNamespace(category="qt.qpa.wayland")
+        desktop._qt_message_filter(
+            QtMsgType.QtWarningMsg, wayland_ctx,
+            "There are no outputs - creating placeholder screen")
+        assert capsys.readouterr().err == ""
+        qWarning("other warning")
+        assert "other warning" in capsys.readouterr().err
+    finally:
+        qInstallMessageHandler(prev_qt)
+        desktop._PREV_QT_HANDLER = saved_prev

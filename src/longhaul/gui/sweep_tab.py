@@ -1937,7 +1937,13 @@ class SweepTab(QWidget):
             self._build_plots(self.chosen_metrics())
             self.export_button.setEnabled(True)
             if isinstance(run_data.get("status_text"), str):
-                self.status_label.setText(run_data["status_text"])
+                status_text = run_data["status_text"]
+                if not snapshot.finished and status_text.startswith("running:"):
+                    status_text = (
+                        f"interrupted run recovered: {len(snapshot.points)} of "
+                        f"{gui_format.count_noun(plan.point_count, 'point')} kept"
+                    )
+                self.status_label.setText(status_text)
             self._log_path = log_path
             if self._log_path is not None and self._log_path.is_file():
                 self.log_label.setToolTip("")
@@ -2092,6 +2098,9 @@ class SweepTab(QWidget):
         self._set_running_status()
         self._refresh_draft()
         worker.start()
+        save_state = getattr(self.main, "save_session_state", None)
+        if save_state is not None:
+            save_state()
 
     def cancel(self) -> None:
         worker = self._worker
@@ -2184,6 +2193,10 @@ class SweepTab(QWidget):
                 self._redraw_timer.start(self._next_redraw_delay())
             else:
                 self._redraw_pending = True
+        if points:
+            schedule_save = getattr(self.main, "schedule_session_state_save", None)
+            if schedule_save is not None:
+                schedule_save()
         return points
 
     # Kept for callers that drove the tab point-by-point: they now feed the

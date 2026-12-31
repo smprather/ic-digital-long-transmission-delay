@@ -3123,6 +3123,9 @@ class OptimizeTab(QWidget):
         self._update_running_status()
         self._tick_timer.start()
         worker.start()
+        save_state = getattr(self.main, "save_session_state", None)
+        if save_state is not None:
+            save_state()
 
     def cancel(self) -> None:
         worker = self._worker
@@ -3258,6 +3261,10 @@ class OptimizeTab(QWidget):
                 self._refresh_timer.start(self._next_refresh_delay())
             else:
                 self._refresh_pending = True
+        if new_rows:
+            schedule_save = getattr(self.main, "schedule_session_state_save", None)
+            if schedule_save is not None:
+                schedule_save()
         return new_rows
 
     # Kept for callers that drove the tab row-by-row: they now feed the
@@ -4519,10 +4526,19 @@ class OptimizeTab(QWidget):
             self.plot.fit()
 
             if self.result is None:
-                if isinstance(run_data.get("status_text"), str):
-                    self.status_label.setText(run_data["status_text"])
-                if isinstance(run_data.get("run_text"), str):
-                    self._set_run_label(run_data["run_text"])
+                status_text = run_data.get("status_text")
+                if isinstance(status_text, str):
+                    if status_text.startswith("running:"):
+                        status_text = (
+                            f"interrupted run recovered: "
+                            f"{gui_format.count_noun(len(self.rows), 'point')} kept"
+                        )
+                    self.status_label.setText(status_text)
+                run_text = run_data.get("run_text")
+                if isinstance(run_text, str):
+                    if run_text.startswith("running "):
+                        run_text = f"run {problem.name!r}: interrupted (recovered)"
+                    self._set_run_label(run_text)
 
             sel_idx = ui.get("selected_index")
             if (

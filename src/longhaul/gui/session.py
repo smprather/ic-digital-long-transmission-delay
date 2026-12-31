@@ -284,6 +284,9 @@ class GuiSession:
         if notice:
             window.show_config_notice(notice)
         self.window = window
+        # Write an initial checkpoint so a crash or LSF kill before clean
+        # shutdown still leaves a resumable run directory.
+        window.save_session_state()
         return window
 
     def reload(self, window, loaded: Loaded | None = None):

@@ -168,6 +168,9 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
                  "failed": "failed", "cancelled": "was cancelled"}
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
+# Throttle interval for mid-run `gui_state.json` checkpoints so crashes / LSF
+# kills lose at most a few seconds of study progress without hammering NFS.
+STATE_SAVE_INTERVAL_MS = 10_000
 ACCURATE_TIP = ("Re-solve with unreduced cell netlists and at least "
                 f"{ACCURATE_MESH_PIECES} mesh pieces per stage, and compare every "
                 "metric with the current settings.")
@@ -423,6 +426,11 @@ class MainWindow(QMainWindow):
         self._timer.setSingleShot(True)
         self._timer.setInterval(debounce_ms)
         self._timer.timeout.connect(self._start_solve)
+
+        self._state_save_timer = QTimer(self)
+        self._state_save_timer.setSingleShot(True)
+        self._state_save_timer.setInterval(STATE_SAVE_INTERVAL_MS)
+        self._state_save_timer.timeout.connect(self.save_session_state)
 
         central = QWidget()
         central_column = QVBoxLayout(central)
@@ -1012,6 +1020,7 @@ class MainWindow(QMainWindow):
                 or getattr(self.session, "window", None) is not self
                 or self.session.run.run_dir is None):
             return None
+        self._state_save_timer.stop()
         from longhaul.gui.state import save_gui_state
 
         try:
@@ -1019,6 +1028,18 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001 - never block shutdown on state write
             logger("gui").warning("failed to save gui_state.json: %s", exc)
             return None
+
+    def schedule_session_state_save(self, delay_ms: int | None = None) -> None:
+        """Arm a throttled `gui_state.json` checkpoint if one is not already pending."""
+        if (self._closing
+                or self.session is None
+                or getattr(self.session, "window", None) is not self
+                or self.session.run.run_dir is None):
+            return
+        if self._state_save_timer.isActive():
+            return
+        interval = STATE_SAVE_INTERVAL_MS if delay_ms is None else max(0, int(delay_ms))
+        self._state_save_timer.start(interval)
 
     def restore_state(self, snapshot: dict) -> None:
         """Restore window, Solve, Sweep, and Optimize state from a saved snapshot."""
@@ -2215,6 +2236,8 @@ class MainWindow(QMainWindow):
         else:
             self._failure = None
         self._render()
+        if result.status in ("met", "cannot_meet"):
+            self.schedule_session_state_save()
 
     # -- one render path for every state -------------------------------------------
 
@@ -3214,6 +3237,7 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._pilot_timer.stop()
         self._timer.stop()
+        self._state_save_timer.stop()
         self.jobs.close()  # cancels every job and refuses new ones
         for worker in list(self._workers):
             worker.token.cancel()

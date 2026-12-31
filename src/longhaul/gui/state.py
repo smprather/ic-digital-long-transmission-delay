@@ -65,7 +65,9 @@ def load_gui_state(run_dir: Path | str) -> dict[str, Any]:
     if not path.is_file():
         raise ConfigError(
             f"cannot resume {directory}: no {GUI_STATE_FILENAME} found "
-            "(only a GUI session that shut down cleanly or finished a study can be resumed)"
+            "(this session crashed or exited before saving GUI state; "
+            f"completed probes in {directory / 'cache'} can still be reused with "
+            f"`longhaul gui --config <config.toml> --cache-from {directory}`)"
         )
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

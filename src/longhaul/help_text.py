@@ -204,7 +204,11 @@ View > Units saves [gui] time_unit (auto/ps/ns) and length_unit (auto/um/mm)
 and updates open views and HTML reports live without reloading.
 --resume RUN_DIR reopens a previous GUI run
 (reusing its probe cache; exact version match required) and cannot be
-combined with --root/--solve/--sweep/--opt. --resume-last resumes the
+combined with --root/--solve/--sweep/--opt. `gui_state.json` is checkpointed
+at launch, on study start, every 10 s as points/rows arrive, on study finish,
+and on clean shutdown, so crashed or LSF-killed sessions remain resumable;
+for older crashed runs without `gui_state.json`, reuse their cache with
+`--cache-from RUN_DIR`. --resume-last resumes the
 latest saved GUI session under the workspace runs directory.
 --cache-from PATTERN [PATTERN ...] attaches earlier runs' probe caches
 read-only (glob, quote it; repeatable; a plain run directory or its

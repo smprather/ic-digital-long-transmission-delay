@@ -821,3 +821,98 @@ def test_restore_state_rejects_malformed_optimize_weight_metadata(
         assert any("ignoring invalid optimize run state" in record.message
                    for record in caplog.records), label
         w2.close()
+
+
+def test_missing_state_error_mentions_cache_from_recovery(tmp_path):
+    crashed = tmp_path / "crashed_run"
+    crashed.mkdir()
+    with pytest.raises(ConfigError, match="--cache-from"):
+        load_gui_state(crashed)
+
+
+def test_open_window_writes_initial_checkpoint_and_recovers_interrupted_runs(
+        qtbot, pdk, tmp_path):
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+    session = GuiSession(CONFIG, run=run)
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = session.open_window(
+        loaded=(tech, None, None, None),
+        solve_fn=simple_solve,
+        debounce_ms=600000,
+        optimize_search_fn=_fake_search,
+    )
+    qtbot.addWidget(keep_alive(w))
+    # Immediately after open_window (before any study or closeEvent), a valid
+    # checkpoint already exists on disk.
+    initial = load_gui_state(run.run_dir)
+    assert initial["config_path"] == str(CONFIG.resolve())
+
+    # Throttled checkpoint timer is armed and fires once.
+    w.schedule_session_state_save(delay_ms=10)
+    assert w._state_save_timer.isActive()
+    qtbot.waitUntil(lambda: not w._state_save_timer.isActive(), timeout=2000)
+
+    # Simulate mid-run Optimize and Sweep checkpoints ("running:" status, not finished).
+    w.main_tabs.setCurrentIndex(2)
+    opt = w.optimize_tab
+    opt._set_free("layer", True)
+    opt.below_combo.setCurrentText("one_below")
+    opt.above_combo.setCurrentText("one_above")
+    problem = opt.problem()
+    opt._problem = problem
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    opt.rows = [_row(base, delay=1.9e-9, max_tran_ns=problem.max_tran_ns)]
+    opt._refs = {"delay": 1.9e-9}
+    opt.result = None
+    opt.status_label.setText("running: 1 point solved · 1 point in flight")
+    opt._set_run_label("running 'optimize'...")
+    opt._refresh()
+
+    w.main_tabs.setCurrentIndex(1)
+    sw = w.sweep_tab
+    sw.x_combo.setCurrentIndex(sw.x_combo.findData("drive"))
+    sw._x.values.setText("1, 2")
+    plan = sw._build_plan()
+    assert plan is not None
+    from longhaul.gui.sweep_tab import RunSnapshot
+    from longhaul.sweep import PointResult
+
+    sw_dir = tmp_path / "sw"
+    sw_dir.mkdir()
+    planned = plan.routes[0]
+    pt = planned.points[0]
+    snap = RunSnapshot(plan=plan, spec=plan.spec, directory=sw_dir, finished=False)
+    snap.points.append(
+        PointResult(
+            route=planned.route,
+            point=pt,
+            result=canned_result(planned.route, pt.max_tran_ns),
+        )
+    )
+    sw._run = sw._shown = snap
+    sw.status_label.setText("running: 1 of 2 points · 1/4 simulations")
+
+    w.save_session_state()
+    w.close()
+
+    resumed_session = GuiSession(CONFIG, run=run, resume_state=load_gui_state(run.run_dir))
+    w2 = resumed_session.open_window(
+        loaded=(tech, None, None, None),
+        solve_fn=simple_solve,
+        debounce_ms=600000,
+        optimize_search_fn=_fake_search,
+    )
+    qtbot.addWidget(keep_alive(w2))
+    assert len(w2.optimize_tab.rows) == 1
+    assert w2.optimize_tab.result is None
+    assert "interrupted run recovered: 1 point kept" in w2.optimize_tab.status_label.text()
+    assert "interrupted (recovered)" in w2.optimize_tab.run_label.text()
+    assert len(w2.sweep_tab.points) == 1
+    assert "interrupted run recovered: 1 of 2 points kept" in w2.sweep_tab.status_label.text()
+    w2.close()
