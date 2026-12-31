@@ -1769,8 +1769,8 @@ def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
     assert {"Stages", "Base delay (ns)", "Late variation delay (ns)", "Window (ps)", "Early sigma (ps)",
-            "Late sigma (ps)", "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)", "Objective"} <= options
-    assert "Routing layer" not in options  # categorical columns are not axes
+            "Late sigma (ps)", "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)", "Objective",
+            "Routing layer"} <= options
 
     tab.x_combo.setCurrentText("Delay / length (ps/mm)")
     tab.y_combo.setCurrentText("Area (µm²)")
@@ -1780,6 +1780,44 @@ def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     view = tab.views[0]
     assert view.delay_late_s / view.route.length_um * 1e15 in [
         pytest.approx(x) for x in scene.xs]
+
+
+def test_categorical_axes_layer_and_vth_ordering_and_reverse(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    # Routing layer on X: ordered strictly by tech LEF stack order, disables log_x, no front.
+    tab.x_combo.setCurrentText("Routing layer")
+    tab.y_combo.setCurrentText("Energy (pJ)")
+    scene = tab.plot.scene
+    assert scene.x_categories
+    lef_order = list(tab.tech.stack.names())
+    assert list(scene.x_categories) == [lyr for lyr in lef_order if lyr in scene.x_categories]
+    assert not tab.log_x.isEnabled()
+    assert tab.log_y.isEnabled()
+    assert scene.front == ()
+    assert tab.plot.fitted_range()[0] == (-0.5, max(0.5, len(scene.x_categories) - 0.5))
+
+    # Reverse X and Y invert the ViewBox and persist in optimize.toml + GUI state.
+    assert not tab.plot.vb.xInverted()
+    assert not tab.plot.vb.yInverted()
+    tab.reverse_x.setChecked(True)
+    tab.reverse_y.setChecked(True)
+    assert tab.plot.vb.xInverted()
+    assert tab.plot.vb.yInverted()
+
+    saved = tmp_path / "rev.optimize.toml"
+    tab.save_to(saved)
+    text = saved.read_text()
+    assert "reverse_x = true" in text and "reverse_y = true" in text
+
+    state = tab.capture_state()
+    assert state["ui"]["plot"]["reverse_x"] is True
+    assert state["ui"]["plot"]["reverse_y"] is True
+
+    tab.reverse_x.setChecked(False)
+    tab.reverse_y.setChecked(False)
+    tab.load_from(saved)
+    assert tab.reverse_x.isChecked() and tab.reverse_y.isChecked()
+    assert tab.plot.vb.xInverted() and tab.plot.vb.yInverted()
 
 
 def test_colour_by_a_category_gives_a_legend(qtbot, pdk, tmp_path):

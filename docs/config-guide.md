@@ -42,6 +42,8 @@ Start from a working reference in the repository:
 
 ### 2.2 `[liberty]`: `pvt_regex` vs `[[liberty.sources]]`
 Two different regexes inspect two different strings:
+Use `longhaul init my_pdk.toml` (with `--template ngspice` or `--template spectre`) to generate a fresh commented starter config, or read the schema below before editing an existing file.
+
 1. `[[liberty.sources]]`: `regex` is `re.search()`ed against each `.lib` file's **full resolved path** (`search_paths` accepts files or directories, traversed recursively, sorted by path; **first** matching source wins its `vth`).
 2. `[liberty] pvt_regex`: `re.search()`ed against `doc.library_name` — **the `library (<name>) { ... }` header inside the `.lib` file, NOT the filename!**
    - Must define three named capture groups: `corner`, `voltage`, `temperature`.
@@ -124,6 +126,7 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 |---|---|---|---|---|---|
 | `cells.regex` | Yes | `str` | `fullmatch` regex | Optional named groups: `family`, `drive`, `vth` | — |
 | `cells.boundary_regex` | No | `str` | `fullmatch` regex (default `""` falls back to `cells.regex`) | Shared pool for pre-driver and end-load cells; optional named groups: `family`, `drive`, `vth` | Yes |
+| `cells.vth_order` | No | `list[str]` | `[]` | Vth strength ordering from weakest to strongest (e.g. `["hvt", "svt", "lvt", "ulvt"]`); empty auto-orders from NLDM delay at min-slew/max-load on the best shared cell (falling back to `[[liberty.sources]]` order, then alphabetical), and a non-empty order that disagrees with NLDM warns on startup | Yes |
 | `cells.default_family` | Yes | `str` | non-empty | Default buffer/inverter family in CLI & GUI | — |
 | `cells.default_drive` | Yes | `int` | `>= 1` | Default drive integer (falls back to nearest drive in Vth) | — |
 | `cells.rail_pins` | No | `table[str -> str]` | `{}` (`"power"` or `"ground"`) | Maps auxiliary LEF supply pins so 1 primary power + 1 primary ground remain | — |

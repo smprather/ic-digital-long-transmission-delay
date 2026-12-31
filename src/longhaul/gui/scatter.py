@@ -118,6 +118,10 @@ class Scene:
     y_label: str = ""
     log_x: bool = False
     log_y: bool = False
+    x_categories: tuple[str, ...] = ()
+    y_categories: tuple[str, ...] = ()
+    reverse_x: bool = False
+    reverse_y: bool = False
     colour_key: HeatKey | CategoryKey | None = None
     size_key: SizeKey | None = None
     symbol_key: SymbolKey | None = None
@@ -351,6 +355,7 @@ class _Axis(pg.AxisItem):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._blank = False
+        self._categories: tuple[str, ...] = ()
 
     def set_blank(self, blank: bool) -> None:
         if self._blank != blank:
@@ -358,10 +363,33 @@ class _Axis(pg.AxisItem):
             self.picture = None
             self.update()
 
+    def set_categories(self, categories: Sequence[str]) -> None:
+        cats = tuple(categories)
+        if self._categories != cats:
+            self._categories = cats
+            self.picture = None
+            self.update()
+
     def tickValues(self, minVal, maxVal, size):
         if self._blank:
             return []
+        if self._categories:
+            ticks = [float(i) for i in range(len(self._categories))
+                     if minVal - 1e-9 <= i <= maxVal + 1e-9]
+            return [(1.0, ticks)]
         return super().tickValues(minVal, maxVal, size)
+
+    def tickStrings(self, values, scale, spacing):
+        if self._categories:
+            out: list[str] = []
+            for v in values:
+                idx = round(v)
+                if 0 <= idx < len(self._categories) and abs(v - idx) < 1e-6:
+                    out.append(self._categories[idx])
+                else:
+                    out.append("")
+            return out
+        return super().tickStrings(values, scale, spacing)
 
     def logTickValues(self, minVal, maxVal, size, stdTicks):
         if self._blank:
@@ -743,9 +771,14 @@ class ScatterView(QWidget):
         hovered_key = self._key_of(self._hovered)
         selected_key = self._key_of(self._selected)
         self.scene = scene
-        self._xs = self._to_view(scene.xs, scene.log_x)
-        self._ys = self._to_view(scene.ys, scene.log_y)
-        view_key = (scene.x_label, scene.y_label, scene.log_x, scene.log_y)
+        log_x = scene.log_x and not scene.x_categories
+        log_y = scene.log_y and not scene.y_categories
+        self._xs = self._to_view(scene.xs, log_x)
+        self._ys = self._to_view(scene.ys, log_y)
+        view_key = (
+            scene.x_label, scene.y_label, log_x, log_y,
+            scene.x_categories, scene.y_categories,
+        )
         if view_key != self._view_key:
             self._user_view = False
             self._view_key = view_key
@@ -783,17 +816,21 @@ class ScatterView(QWidget):
         # axis at 10^308, so a linear range set while it is still log is cut to
         # 308; and an axis turned log before its range would be asked to label
         # a linear range's ticks, 10 to the power of thousands.
-        axes = (("bottom", self.plot_item.getAxis("bottom"), scene.log_x),
-                ("left", self.plot_item.getAxis("left"), scene.log_y))
-        for name, axis, log in axes:
+        axes = (("bottom", self.plot_item.getAxis("bottom"), log_x, scene.x_categories),
+                ("left", self.plot_item.getAxis("left"), log_y, scene.y_categories))
+        for name, axis, log, cats in axes:
+            if isinstance(axis, _Axis):
+                axis.set_categories(cats)
             if not log and self._log_modes[name]:
                 axis.setLogMode(False)
                 self._log_modes[name] = False
+        self.vb.invertX(scene.reverse_x)
+        self.vb.invertY(scene.reverse_y)
         self._fit = self._fit_range()
         self._apply_limits()
         if not self._user_view:
             self._show(self._fit)
-        for name, axis, log in axes:
+        for name, axis, log, _cats in axes:
             if log and not self._log_modes[name]:
                 axis.setLogMode(True)
                 self._log_modes[name] = True
@@ -858,14 +895,26 @@ class ScatterView(QWidget):
 
     def _fit_range(self):
         """Every point: zero-based on a linear axis with headroom above and right,
-        whole decades with a margin on a log axis."""
-        return (_fit_axis(self._xs, self.scene.log_x), _fit_axis(self._ys, self.scene.log_y))
+        whole decades with a margin on a log axis, or -0.5..N-0.5 for categories."""
+        x_range = (
+            (-0.5, max(0.5, len(self.scene.x_categories) - 0.5))
+            if self.scene.x_categories
+            else _fit_axis(self._xs, self.scene.log_x)
+        )
+        y_range = (
+            (-0.5, max(0.5, len(self.scene.y_categories) - 0.5))
+            if self.scene.y_categories
+            else _fit_axis(self._ys, self.scene.log_y)
+        )
+        return x_range, y_range
 
     def _apply_limits(self) -> None:
         """A linear axis never shows below its fitted floor; a log axis has no floor."""
         (fx, _), (fy, _) = self._fit
-        self.vb.setLimits(xMin=NO_LIMIT if self.scene.log_x else fx,
-                          yMin=NO_LIMIT if self.scene.log_y else fy)
+        log_x = self.scene.log_x and not self.scene.x_categories
+        log_y = self.scene.log_y and not self.scene.y_categories
+        self.vb.setLimits(xMin=NO_LIMIT if log_x else fx,
+                          yMin=NO_LIMIT if log_y else fy)
 
     def _show(self, view) -> None:
         (x0, x1), (y0, y1) = view

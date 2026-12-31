@@ -1,15 +1,19 @@
 """Build the selectable-cell catalog from Liberty, LEF and SPICE netlists."""
 
+import math
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import lef_tools
+import liberty_tools
 
-from longhaul.config import Config
+from longhaul.config import DEFAULT_LIBERTY_SKIP_KINDS, Config
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import LoadedLibrary, library_units
+from longhaul.logging_setup import logger
 from longhaul.spice_read import parse_spice
 from longhaul.variation import CellVariation, from_arc
 
@@ -59,6 +63,9 @@ class Catalog:
     warnings: list[str] = field(default_factory=list)
     decaps: dict[str, DecapCell] = field(default_factory=dict)
     boundary_cells: dict[tuple[str, str, int], Cell] = field(default_factory=dict)
+    vth_order: tuple[str, ...] = ()
+    vth_nldm_delays: dict[str, float] = field(default_factory=dict)
+    vth_nldm_cell: str | None = None
 
     def _boundary_pool(self) -> dict[tuple[str, str, int], Cell]:
         return self.boundary_cells if self.boundary_cells else self.cells
@@ -119,7 +126,11 @@ class Catalog:
         return self.get(vth, default_family, default_drive)
 
     def vths(self) -> list[str]:
-        return sorted({v for v, _, _ in self.cells})
+        present = {v for v, _, _ in self.cells}
+        if not self.vth_order:
+            return sorted(present)
+        rank = {v: i for i, v in enumerate(self.vth_order)}
+        return sorted(present, key=lambda v: (rank.get(v, len(rank)), v))
 
     def families(self, vth: str) -> list[str]:
         return sorted({f for v, f, _ in self.cells if v == vth})
@@ -337,8 +348,192 @@ def _prefilter_warnings(cfg: Config, lef: lef_tools.LefLibrary,
     return warnings
 
 
+def _pick_vth_reference_group(
+    cfg: Config,
+    cells: Mapping[tuple[str, str, int], Cell],
+) -> tuple[tuple[str, int] | None, dict[str, Cell]]:
+    """Pick the `(family, drive)` present across the most Vth flavors."""
+    by_group: dict[tuple[str, int], dict[str, Cell]] = {}
+    for (vth, family, drive), cell in cells.items():
+        by_group.setdefault((family, drive), {})[vth] = cell
+    candidates = [(grp, vmap) for grp, vmap in by_group.items() if len(vmap) >= 2]
+    if not candidates:
+        return None, {}
+
+    def _score(item: tuple[tuple[str, int], dict[str, Cell]]):
+        (family, drive), vmap = item
+        return (
+            -len(vmap),
+            (family, drive) != (cfg.default_family, cfg.default_drive),
+            family != cfg.default_family,
+            abs(drive - cfg.default_drive),
+            family,
+            drive,
+        )
+
+    return min(candidates, key=_score)
+
+
+def _cell_nldm_tables(
+    cell: Cell,
+    lib: LoadedLibrary,
+    *,
+    index_dir: Path | None = None,
+) -> list[tuple[object, bool, float, float, float, float]]:
+    """Extract `(table, slew_is_axis1, min_slew_s, max_load_f, time_s, cap_f)`
+    for `cell`'s `cell_rise`/`cell_fall` NLDM tables, re-reading only `cell`
+    from `lib.path` (indexed, ~0.5 ms) when `cell_delay` was skipped."""
+    time_s, cap_f = library_units(lib)
+
+    def _from_doc(doc) -> list[tuple[object, bool, float, float, float, float]]:
+        try:
+            doc_cell = doc.cell(cell.name)
+            out_pin = doc_cell.pin(cell.output_pin)
+        except (KeyError, AttributeError):
+            return []
+        arcs = list(out_pin.timing_arcs())
+        chosen = [a for a in arcs if a.related_pin == cell.input_pin] or arcs
+        found: list[tuple[object, bool, float, float, float, float]] = []
+        for arc in chosen:
+            arc_tables = set(arc.tables())
+            for kind in ("cell_rise", "cell_fall"):
+                if kind not in arc_tables:
+                    continue
+                tbl = arc.table(kind)
+                i1 = list(tbl.index_1 or ())
+                i2 = list(tbl.index_2 or ())
+                if not i1 or not i2:
+                    continue
+                v1 = str(getattr(tbl, "index_1_variable", "") or "").lower()
+                v2 = str(getattr(tbl, "index_2_variable", "") or "").lower()
+                if "capacitance" in v1 and "transition" in v2:
+                    slew_is_1 = False
+                    slews, loads = i2, i1
+                else:
+                    slew_is_1 = True
+                    slews, loads = i1, i2
+                found.append((
+                    tbl,
+                    slew_is_1,
+                    min(slews) * time_s,
+                    max(loads) * cap_f,
+                    time_s,
+                    cap_f,
+                ))
+            if found:
+                break
+        return found
+
+    tables = _from_doc(lib.doc)
+    if tables:
+        return tables
+    if not lib.path or not lib.path.is_file():
+        return []
+    skip = [k for k in DEFAULT_LIBERTY_SKIP_KINDS if k != "cell_delay"]
+    kwargs: dict = {
+        "cell_regex": f"^{re.escape(cell.name)}$",
+        "skip_kinds": skip,
+    }
+    if index_dir is not None:
+        kwargs["index_dir"] = index_dir
+    try:
+        single_doc = liberty_tools.parse_file(lib.path, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - best-effort NLDM check
+        logger("catalog").debug("NLDM Vth check skipped for %s (%s): %s",
+                                cell.name, lib.path, exc)
+        return []
+    return _from_doc(single_doc)
+
+
+def _measure_vth_nldm_order(
+    cfg: Config,
+    cells: Mapping[tuple[str, str, int], Cell],
+    cell_libs: Mapping[tuple[str, str, int], LoadedLibrary],
+    *,
+    index_dir: Path | None = None,
+) -> tuple[dict[str, float], str | None]:
+    """Measure NLDM delay at common (min-slew, max-load) for the best shared cell.
+
+    Returns `(delays_by_vth_s, reference_label)` where higher delay = weaker Vth.
+    """
+    group, vmap = _pick_vth_reference_group(cfg, cells)
+    if group is None:
+        return {}, None
+    family, drive = group
+    per_vth: dict[str, list[tuple[object, bool, float, float, float, float]]] = {}
+    for vth, cell in vmap.items():
+        lib = cell_libs.get((vth, family, drive))
+        if lib is None:
+            continue
+        tables = _cell_nldm_tables(cell, lib, index_dir=index_dir)
+        if tables:
+            per_vth[vth] = tables
+    if len(per_vth) < 2:
+        return {}, None
+
+    # Common physical corner inside every Vth's NLDM table: sharpest shared slew,
+    # heaviest shared load (prevents smaller max_capacitance on HVT from biasing).
+    eval_slew_s = max(t[2] for tables in per_vth.values() for t in tables)
+    eval_load_f = min(t[3] for tables in per_vth.values() for t in tables)
+    if not (math.isfinite(eval_slew_s) and math.isfinite(eval_load_f) and eval_load_f > 0):
+        return {}, None
+
+    delays: dict[str, float] = {}
+    for vth, tables in per_vth.items():
+        vals: list[float] = []
+        for tbl, slew_is_1, _ms, _ml, time_s, cap_f in tables:
+            s_val = eval_slew_s / time_s
+            c_val = eval_load_f / cap_f
+            a1, a2 = (s_val, c_val) if slew_is_1 else (c_val, s_val)
+            try:
+                raw = float(tbl.interpolate(a1, a2))
+            except Exception:  # noqa: BLE001
+                continue
+            if math.isfinite(raw):
+                vals.append(raw * time_s)
+        if vals:
+            delays[vth] = sum(vals) / len(vals)
+    if len(delays) < 2:
+        return {}, None
+    return delays, f"{family}_{drive}"
+
+
+def _format_delay_s(seconds: float) -> str:
+    if abs(seconds) >= 1e-9:
+        return f"{seconds * 1e9:.3g} ns"
+    return f"{seconds * 1e12:.3g} ps"
+
+
+def _vth_order_mismatch_warning(
+    configured_order: Sequence[str],
+    delays: Mapping[str, float],
+    ref_cell: str,
+) -> str | None:
+    """Return a warning when `configured_order` disagrees with NLDM delays."""
+    measured = [v for v in configured_order if v in delays]
+    if len(measured) < 2:
+        return None
+    inverted = False
+    for a, b in zip(measured, measured[1:]):
+        da, db = delays[a], delays[b]
+        tol = 0.005 * max(abs(da), abs(db))
+        if da + tol < db:
+            inverted = True
+            break
+    if not inverted:
+        return None
+    expected = sorted(delays, key=lambda v: (-delays[v], v))
+    detail = ", ".join(f"{v}={_format_delay_s(delays[v])}" for v in expected)
+    return (
+        f"cells.vth_order ({list(measured)}) disagrees with NLDM delay at "
+        f"min-slew/max-load for {ref_cell} — expected weakest -> strongest "
+        f"{expected} ({detail})"
+    )
+
+
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
-                  lef: lef_tools.LefLibrary | None = None) -> Catalog:
+                  lef: lef_tools.LefLibrary | None = None,
+                  *, index_dir: Path | None = None) -> Catalog:
     rx = re.compile(cfg.cell_regex)
     bx = re.compile(cfg.boundary_regex) if cfg.boundary_regex else None
     if lef is None:
@@ -346,6 +541,7 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
     subckts, dup_subckts = _scan_subckts(cfg.netlists)
     dup_macros = set(lef.duplicate_macro_names())
     cells: dict[tuple[str, str, int], Cell] = {}
+    cell_libs: dict[tuple[str, str, int], LoadedLibrary] = {}
     boundary_cells: dict[tuple[str, str, int], Cell] = {}
     warnings: list[str] = []
 
@@ -428,6 +624,7 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                 aux_rails=aux_rails)
             if m is not None:
                 cells[key] = built
+                cell_libs[key] = lib
             if mb is not None:
                 b_vth, b_family, b_drive = _attributes(cfg, lib, name, cell, mb)
                 b_key = (b_vth, b_family, b_drive)
@@ -438,7 +635,32 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                 boundary_cells[b_key] = built
     decaps = _build_decaps(cfg, lef, dup_macros, subckts, dup_subckts)
     warnings += _prefilter_warnings(cfg, lef, libraries, cells)
-    return Catalog(cells, warnings, decaps, boundary_cells)
+    nldm_delays, nldm_cell = _measure_vth_nldm_order(
+        cfg, cells, cell_libs, index_dir=index_dir)
+    source_order = tuple(dict.fromkeys(src.vth for src in cfg.liberty_sources))
+    if cfg.vth_order:
+        vth_order = cfg.vth_order
+        if nldm_delays and nldm_cell is not None:
+            mismatch = _vth_order_mismatch_warning(
+                tuple(dict.fromkeys((*cfg.vth_order, *source_order))),
+                nldm_delays,
+                nldm_cell,
+            )
+            if mismatch is not None:
+                warnings.append(mismatch)
+                logger("catalog").warning("%s", mismatch)
+                print(f"warning: {mismatch}", file=sys.stderr)
+    elif nldm_delays:
+        nldm_ranked = tuple(sorted(nldm_delays, key=lambda v: (-nldm_delays[v], v)))
+        vth_order = tuple(dict.fromkeys((*nldm_ranked, *source_order)))
+    else:
+        vth_order = source_order
+    return Catalog(
+        cells, warnings, decaps, boundary_cells,
+        vth_order=vth_order,
+        vth_nldm_delays=nldm_delays,
+        vth_nldm_cell=nldm_cell,
+    )
 
 
 def _build_decaps(

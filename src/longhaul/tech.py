@@ -773,7 +773,7 @@ def _metadata(
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Building the cell catalog")
-    catalog = build_catalog(cfg, libs, lef=lef)
+    catalog = build_catalog(cfg, libs, lef=lef, index_dir=index_dir)
     if not catalog.cells:
         raise ConfigError(
             f"no usable buffer/inverter cells matched cells.regex {cfg.cell_regex!r} "

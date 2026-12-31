@@ -161,11 +161,14 @@ class GraphViewSpec:
     symbol: str | None = None
     log_x: bool | None = None
     log_y: bool | None = None
+    reverse_x: bool | None = None
+    reverse_y: bool | None = None
 
     def is_empty(self) -> bool:
         return (self.x is None and self.y is None and self.color is None
                 and self.size is None and self.symbol is None
-                and self.log_x is None and self.log_y is None)
+                and self.log_x is None and self.log_y is None
+                and self.reverse_x is None and self.reverse_y is None)
 
 
 @dataclass(frozen=True)
@@ -1085,27 +1088,30 @@ def _parse_view(raw) -> ViewSpec | None:
     if raw_graph is not None:
         if not isinstance(raw_graph, dict):
             raise PlanError("view.graph must be a table")
-        _only(raw_graph, ("x", "y", "color", "size", "symbol", "log_x", "log_y"), "view.graph")
+        _only(raw_graph, ("x", "y", "color", "size", "symbol",
+                          "log_x", "log_y", "reverse_x", "reverse_y"), "view.graph")
         graph_strs: dict[str, str | None] = {}
         for key in ("x", "y", "color", "size", "symbol"):
             val = raw_graph.get(key)
             if val is not None and not isinstance(val, str):
                 raise PlanError(f"view.graph.{key} must be a string")
             graph_strs[key] = val
-        log_x = raw_graph.get("log_x")
-        if log_x is not None and not isinstance(log_x, bool):
-            raise PlanError("view.graph.log_x must be a boolean")
-        log_y = raw_graph.get("log_y")
-        if log_y is not None and not isinstance(log_y, bool):
-            raise PlanError("view.graph.log_y must be a boolean")
+        graph_bools: dict[str, bool | None] = {}
+        for key in ("log_x", "log_y", "reverse_x", "reverse_y"):
+            val = raw_graph.get(key)
+            if val is not None and not isinstance(val, bool):
+                raise PlanError(f"view.graph.{key} must be a boolean")
+            graph_bools[key] = val
         graph_spec = GraphViewSpec(
             x=graph_strs["x"],
             y=graph_strs["y"],
             color=graph_strs["color"],
             size=graph_strs["size"],
             symbol=graph_strs["symbol"],
-            log_x=log_x,
-            log_y=log_y,
+            log_x=graph_bools["log_x"],
+            log_y=graph_bools["log_y"],
+            reverse_x=graph_bools["reverse_x"],
+            reverse_y=graph_bools["reverse_y"],
         )
 
     spec = ViewSpec(table=table_spec, graph=graph_spec)
@@ -1294,7 +1300,8 @@ def dump_problem(problem: Problem) -> str:
         graph = problem.view.graph
         if not graph.is_empty():
             lines += ["", "[view.graph]"]
-            for key in ("x", "y", "color", "size", "symbol", "log_x", "log_y"):
+            for key in ("x", "y", "color", "size", "symbol",
+                        "log_x", "log_y", "reverse_x", "reverse_y"):
                 val = getattr(graph, key)
                 if val is not None:
                     lines.append(f"{key} = {_toml_value(val)}")

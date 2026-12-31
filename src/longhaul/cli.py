@@ -17,7 +17,7 @@ from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 
-from longhaul import config_update, outputs
+from longhaul import config_init, config_update, outputs
 from longhaul.accurate import AccurateComparison, accurate_solve
 from longhaul.config import ACCURATE_MESH_PIECES, GUI_THEMES, read_gui_theme
 from longhaul.calibrate import calibrate
@@ -341,6 +341,16 @@ def _check(args) -> int:
     print("libraries:")
     for path, _vth in find_libraries(tech.cfg):
         print(f"  {path}")
+    vths = tech.catalog.vths()
+    if len(vths) >= 2:
+        line = f"vths (weakest -> strongest): {', '.join(vths)}"
+        if tech.catalog.vth_nldm_delays and tech.catalog.vth_nldm_cell:
+            detail = ", ".join(
+                f"{v}={outputs.format_si(tech.catalog.vth_nldm_delays[v], 's')}"
+                for v in vths if v in tech.catalog.vth_nldm_delays
+            )
+            line += f" (NLDM {tech.catalog.vth_nldm_cell} @ min-slew/max-load: {detail})"
+        print(line)
     print("cells:")
     for (vth, family, drive), cell in sorted(tech.catalog.cells.items()):
         print(f"  {vth} {family} {drive} {cell.name}")
@@ -1073,6 +1083,27 @@ def _demo(args) -> int:
     return _solve(args)
 
 
+def _init_cmd(args) -> int:
+    dest = args.path
+    if dest == "-":
+        print(config_init.render_config_template(args.template), end="")
+        return 0
+    try:
+        written = config_init.write_config_template(
+            Path(dest), template=args.template, force=args.force)
+    except FileExistsError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"error: cannot write {e.filename or dest}: {e.strerror or e}",
+              file=sys.stderr)
+        return 1
+    print(f"wrote {written} (template: {args.template})")
+    print(f"next: edit paths/regexes in {written}, then run:")
+    print(f"  longhaul check --root /tmp/lh-run --config {written}")
+    return 0
+
+
 def _install_skills_cmd(args) -> int:
     """Install (or list) the bundled agent skills; creates no run directory."""
     from longhaul.skill_install import (DestModifiedError, bundled_skills,
@@ -1252,6 +1283,17 @@ def _parser() -> argparse.ArgumentParser:
                    help="maximum stage transition in ns (default: from config)")
     p.add_argument("--json", action="store_true", help="print the full result as JSON")
     p.set_defaults(handler=_demo)
+    p = sub.add_parser("init",
+                       help="write a starter config.toml template",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       epilog=COMMAND_EPILOGS["init"])
+    p.add_argument("path", nargs="?", default="config.toml",
+                   help="output config path, or - for stdout (default: config.toml)")
+    p.add_argument("--template", choices=config_init.TEMPLATES, default="ngspice",
+                   help="starter template: ngspice (Magic RC, default) or spectre (custom RC)")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite an existing file at path")
+    p.set_defaults(handler=None)
     p = sub.add_parser("install-skills",
                        help="install the bundled AI-agent skill(s) for "
                             "Claude Code/OpenCode/Codex",
@@ -1306,6 +1348,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(TOPICS[args.topic])
         return 0
+    if args.command == "init":
+        return _init_cmd(args)
     if args.command == "install-skills":
         return _install_skills_cmd(args)
     previous_run = None

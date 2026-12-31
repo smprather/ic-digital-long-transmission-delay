@@ -1184,6 +1184,7 @@ carries the same excerpt beside its log path.
 
 | Command | What it does |
 |---|---|
+| `longhaul init [PATH]` | Write a commented starter `config.toml` template without creating a run directory (default: `config.toml`; `-` prints to stdout). `--template NAME` chooses `ngspice` (Magic RC, default) or `spectre` (custom `[rc] backend`); `--force` overwrites an existing file. |
 | `longhaul demo` | Solve the packaged demo route; needs no PDK install. Flags: `--config PATH` (defaults to the packaged demo), `--root PATH`, `--gui`, `--set KEY=VALUE` (repeatable), `--max-tran-ns T`, `--json`. |
 | `longhaul check` | Validate the config, tools, PDK and catalog, and plan any `--opt`/`--sweep` study file passed alongside `--config` (reporting its domain and layer/plane conflicts). `--update` adds tracked missing optional options at their defaults, deletes obsolete keys, and in any `--solve`/`--sweep`/`--opt` study file rewrites an old `[sides]` left/right table and drops no-longer-used keys (`optimize.budget_sims`, `optimize.tol`/`restarts`, `search.tol`/`restarts`) with their comment blocks. It is the only command that writes the config; every rewrite keeps a new backup (`.bak`, then `.bak.1`, `.bak.2`, ... first free) and never overwrites an existing one. Without `--update` it reports the changes and writes nothing. |
 | `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
@@ -1209,11 +1210,12 @@ accepted by the demo parser and consumed only in non-GUI mode).
 
 ### Config updates
 
-Runs never write the config. The updater tracks an explicit registry of 18
+Runs never write the config. The updater tracks an explicit registry of 21
 optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
 `liberty.index_dir`, `liberty.workers`, `execution.abort_on_failure`,
 `measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
 `path.mesh`, `path.mesh_rc_fraction`, `rc.backend`, `solve.max_tran_range_ns`,
+`cells.boundary_regex`, `cells.vth_order`, `solve.predriver`,
 `solve.probe_window`, `solve.stimulus_ramp_ns`, `solve.tran_step_divisor`,
 `solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`,
 `spice.deck_lines` and `spice.deck_timeout_min`. New per-layer keys are written in scalar form. When a

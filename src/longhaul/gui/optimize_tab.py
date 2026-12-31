@@ -1713,6 +1713,11 @@ class OptimizeTab(QWidget):
         for box, axis in ((self.log_x, "X"), (self.log_y, "Y")):
             box.setToolTip(f"Logarithmic {axis} axis; values at or below zero drop out")
             box.toggled.connect(self._on_plot_choice)
+        self.reverse_x = QCheckBox("rev")
+        self.reverse_y = QCheckBox("rev")
+        for box, axis in ((self.reverse_x, "X"), (self.reverse_y, "Y")):
+            box.setToolTip(f"Reverse the {axis} axis order")
+            box.toggled.connect(self._on_plot_choice)
         self.results = QTableWidget(0, len(MEASUREMENT_COLUMNS))
         self.results.setHorizontalHeaderLabels(MEASUREMENT_COLUMNS)
         header = FilterHeader(Qt.Orientation.Horizontal, self.results)
@@ -1761,11 +1766,14 @@ class OptimizeTab(QWidget):
         plot_controls.setSpacing(4)
         plot_row1 = QHBoxLayout()
         plot_row1.setContentsMargins(0, 0, 0, 0)
-        for label, combo, log in (("X:", self.x_combo, self.log_x),
-                                  ("Y:", self.y_combo, self.log_y)):
+        for label, combo, log, rev in (
+            ("X:", self.x_combo, self.log_x, self.reverse_x),
+            ("Y:", self.y_combo, self.log_y, self.reverse_y),
+        ):
             plot_row1.addWidget(QLabel(label))
             plot_row1.addWidget(combo)
             plot_row1.addWidget(log)
+            plot_row1.addWidget(rev)
         plot_row1.addStretch(1)
         plot_row2 = QHBoxLayout()
         plot_row2.setContentsMargins(0, 0, 0, 0)
@@ -2681,6 +2689,8 @@ class OptimizeTab(QWidget):
             symbol=_combo_val(self.symbol_combo, "symbol"),
             log_x=self.log_x.isChecked(),
             log_y=self.log_y.isChecked(),
+            reverse_x=self.reverse_x.isChecked(),
+            reverse_y=self.reverse_y.isChecked(),
         )
         return ViewSpec(table=table_spec, graph=graph_spec)
 
@@ -2727,7 +2737,12 @@ class OptimizeTab(QWidget):
                 combo.blockSignals(True)
                 combo.setCurrentIndex(idx)
                 combo.blockSignals(False)
-        for box, flag in ((self.log_x, graph.log_x), (self.log_y, graph.log_y)):
+        for box, flag in (
+            (self.log_x, graph.log_x),
+            (self.log_y, graph.log_y),
+            (self.reverse_x, graph.reverse_x),
+            (self.reverse_y, graph.reverse_y),
+        ):
             if flag is not None:
                 box.blockSignals(True)
                 box.setChecked(bool(flag))
@@ -3871,10 +3886,9 @@ class OptimizeTab(QWidget):
         return item.data(Qt.ItemDataRole.UserRole)
 
     def _sync_plot_choices(self) -> None:
-        """Offer every table column; the numeric ones can be an axis, and any
-        column can colour the points (a float gets a heat scale)."""
+        """Offer every table column as an axis (numeric or ordered categorical)
+        and colour; discrete columns can also set marker symbols."""
         specs = self._specs()
-        numeric = [c for c in specs if c.plot is not None]
         everything = specs
         discrete = [_Column(_SYMBOL_NOTHING, lambda v: "")] + [
             c for c in specs if c.plot is None or c.discrete]
@@ -3882,8 +3896,8 @@ class OptimizeTab(QWidget):
         sized = [_Column(_SIZE_NOTHING, lambda v: "")] + [
             by_menu[menu] for menu in _SIZE_MENUS if menu in by_menu]
         for combo, columns, default_menu in (
-                (self.x_combo, numeric, "Late variation delay"),
-                (self.y_combo, numeric, "Energy"),
+                (self.x_combo, everything, "Late variation delay"),
+                (self.y_combo, everything, "Energy"),
                 (self.color_combo, everything, "Stages"),
                 (self.size_combo, sized, None),
                 (self.symbol_combo, discrete, None)):
@@ -3993,23 +4007,65 @@ class OptimizeTab(QWidget):
         """The candidates the scatter draws, in the scene's point order."""
         return list(self._points)
 
+    def _axis_categories(
+        self, col: _Column, views: Sequence[ScoredCandidate]
+    ) -> tuple[str, ...]:
+        """Ordered category labels for a non-numeric axis, or () when numeric."""
+        if col.plot is not None:
+            return ()
+        present = {col.text(v) for v in views if col.text(v)}
+        if not present:
+            return ()
+        if col.key == "layer":
+            preferred = list(self.tech.stack.names())
+        elif col.key == "vth":
+            preferred = list(self.tech.catalog.vths())
+        elif col.key == "shielded":
+            preferred = ["no", "yes"]
+        else:
+            preferred = []
+        ordered = [item for item in preferred if item in present]
+        extras = sorted(present - set(ordered))
+        return tuple(ordered + extras)
+
     def _draw(self, views: list[ScoredCandidate]) -> None:
         """Describe the scatter for the current choices and hand it to the plot.
 
         The plot follows the table's Show filter, so every dot has a row to select.
         A design is drawn when it met its limit and has both plotted values."""
         xcol, ycol, colour = self._plot_columns()
-        log_x, log_y = self.log_x.isChecked(), self.log_y.isChecked()
+        x_cat = xcol.plot is None
+        y_cat = ycol.plot is None
+        self.log_x.setEnabled(not x_cat)
+        self.log_y.setEnabled(not y_cat)
+        log_x = False if x_cat else self.log_x.isChecked()
+        log_y = False if y_cat else self.log_y.isChecked()
+        reverse_x = self.reverse_x.isChecked()
+        reverse_y = self.reverse_y.isChecked()
+
+        def _has_value(col: _Column, v: ScoredCandidate) -> bool:
+            return bool(col.text(v)) if col.plot is None else col.plot(v) is not None
+
         points = [v for v in self._filtered(views) if v.feasible
-                  and xcol.plot(v) is not None and ycol.plot(v) is not None]
+                  and _has_value(xcol, v) and _has_value(ycol, v)]
         hidden = 0
         if log_x or log_y:
             kept = [v for v in points if (not log_x or xcol.plot(v) > 0)
                     and (not log_y or ycol.plot(v) > 0)]
             hidden, points = len(points) - len(kept), kept
         self._points = points
-        xs = tuple(float(xcol.plot(v)) for v in points)
-        ys = tuple(float(ycol.plot(v)) for v in points)
+        x_categories = self._axis_categories(xcol, points)
+        y_categories = self._axis_categories(ycol, points)
+        if x_categories:
+            x_index = {name: i for i, name in enumerate(x_categories)}
+            xs = tuple(float(x_index[xcol.text(v)]) for v in points)
+        else:
+            xs = tuple(float(xcol.plot(v)) for v in points)
+        if y_categories:
+            y_index = {name: i for i, name in enumerate(y_categories)}
+            ys = tuple(float(y_index[ycol.text(v)]) for v in points)
+        else:
+            ys = tuple(float(ycol.plot(v)) for v in points)
         size_col = self._size_column()
         if size_col is None or size_col.plot is None:
             sizes, sizing = (DOT_PX,) * len(points), None
@@ -4021,7 +4077,9 @@ class OptimizeTab(QWidget):
         best = self.shown_best
         best_index = None if best is None else next(
             (i for i, v in enumerate(points) if v.identity == best.identity), None)
-        both_minimized = xcol.lower_better and ycol.lower_better and xcol is not ycol
+        both_minimized = (not x_categories and not y_categories
+                          and xcol.lower_better and ycol.lower_better
+                          and xcol is not ycol)
         front = front_indices(xs, ys) if both_minimized and len(points) > 1 else ()
         if points:
             message = ""
@@ -4035,7 +4093,10 @@ class OptimizeTab(QWidget):
             items=tuple(points), keys=tuple(v.identity for v in points), xs=xs, ys=ys,
             colours=colours, sizes=sizes, symbols=symbols,
             x_label=xcol.header, y_label=ycol.header,
-            log_x=log_x, log_y=log_y, colour_key=colour_key, size_key=sizing,
+            log_x=log_x, log_y=log_y,
+            x_categories=x_categories, y_categories=y_categories,
+            reverse_x=reverse_x, reverse_y=reverse_y,
+            colour_key=colour_key, size_key=sizing,
             symbol_key=symbol_key, best=best_index, front=front, hidden=hidden,
             message=message))
 
@@ -4177,6 +4238,8 @@ class OptimizeTab(QWidget):
                     "symbol": self.symbol_combo.currentData(),
                     "log_x": self.log_x.isChecked(),
                     "log_y": self.log_y.isChecked(),
+                    "reverse_x": self.reverse_x.isChecked(),
+                    "reverse_y": self.reverse_y.isChecked(),
                 },
                 "sort": {
                     "user_sorted": self._user_sorted,
@@ -4400,7 +4463,12 @@ class OptimizeTab(QWidget):
                         combo.blockSignals(True)
                         combo.setCurrentIndex(idx)
                         combo.blockSignals(False)
-            for box, key in ((self.log_x, "log_x"), (self.log_y, "log_y")):
+            for box, key in (
+                (self.log_x, "log_x"),
+                (self.log_y, "log_y"),
+                (self.reverse_x, "reverse_x"),
+                (self.reverse_y, "reverse_y"),
+            ):
                 if key in plot_info:
                     box.blockSignals(True)
                     box.setChecked(bool(plot_info[key]))

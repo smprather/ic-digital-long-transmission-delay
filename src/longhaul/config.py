@@ -268,6 +268,7 @@ class Config:
     local_max_jobs: int = 0  # execution.local_max_jobs: 0 uses automatic scheduling
     lef_ignore_layers: tuple[str, ...] = ()  # lef.ignore_layers: tech-LEF layers to drop
     boundary_regex: str = ""  # cells.boundary_regex: pre-driver & end-load cells
+    vth_order: tuple[str, ...] = ()  # cells.vth_order: weakest -> strongest Vth flavors
     predriver: str = ""  # solve.predriver: selected pre-driver cell name (empty = default)
     # rc.options: backend-owned settings, read-only; {} when the table is absent.
     rc_options: Mapping[str, Any] = field(
@@ -1061,6 +1062,29 @@ def parse_lsf_settings(table: dict) -> LsfSettings:
             table, "pilot_pending_limit_min", prefix, 0.0, allow_zero=True))
 
 
+def _vth_order(root: dict) -> tuple[str, ...]:
+    """Optional `cells.vth_order`: weakest-to-strongest Vth flavor names."""
+    cells = _optional_table(root, "cells")
+    if cells is None or "vth_order" not in cells:
+        return ()
+    raw = cells["vth_order"]
+    if not isinstance(raw, list):
+        raise ConfigError(
+            f"config key cells.vth_order must be a list of strings, got {type(raw).__name__}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        name = _typed(item, "str", f"cells.vth_order[{i}]").strip()
+        if not name:
+            raise ConfigError(f"config key cells.vth_order[{i}] must be a non-empty string")
+        if name in seen:
+            raise ConfigError(
+                f"config key cells.vth_order lists {name!r} more than once")
+        seen.add(name)
+        out.append(name)
+    return tuple(out)
+
+
 def _rail_pins(root: dict) -> dict[str, str]:
     """The [cells.rail_pins] table: auxiliary pin name -> "power" or "ground".
 
@@ -1634,6 +1658,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         corner_names=_str_map(root, "liberty.corner_names", "str"),
         cell_regex=_scalar(root, "cells.regex", "str"),
         boundary_regex=_optional_scalar(root, "cells.boundary_regex", "str") or "",
+        vth_order=_vth_order(root),
         default_family=_scalar(root, "cells.default_family", "str"),
         default_drive=_scalar(root, "cells.default_drive", "int"),
         default_length_um=_scalar(root, "path.default_length_um", "float"),

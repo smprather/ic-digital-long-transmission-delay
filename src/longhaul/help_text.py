@@ -239,6 +239,15 @@ required, no ~/pdk checkout). Flags behave as in solve; --gui opens the
 GUI on the demo config instead.
 {_LOG_LINE}
 {_EXIT_LINE}""",
+    "init": """\
+Writes a commented starter config.toml template and exits without creating
+a run directory. Pass a path (default: config.toml) or '-' for stdout.
+--template ngspice (default) writes an ngspice + Magic wire-RC template;
+--template spectre writes a Spectre + custom [rc] backend template.
+Refuses to overwrite an existing file unless --force is given.
+Exit codes: 0 written (or printed); 1 file already exists (without --force)
+or I/O error; 2 bad flags.
+See 'longhaul help config' and docs/config-guide.md.""",
     "install-skills": """\
 Installs the bundled AI-agent skill(s) (SKILL.md for Claude Code /
 OpenCode / Codex) into <path>/.agents/skills/ and <path>/.claude/skills/
@@ -364,11 +373,12 @@ or with no probes are skipped losslessly. See 'longhaul help logs'.""",
 Writing config.toml / onboarding a PDK (essentials)
 ===================================================
 
-Start from configs/sg13cmos5l_slow.toml (full PDK) or the packaged
-demo src/longhaul/demo/demo.toml, then:
+Start by generating a commented starter template with `longhaul init`
+(or copy configs/sg13cmos5l_slow.toml / src/longhaul/demo/demo.toml):
 
-  1. uv run longhaul check   --root /tmp/lh-check --config X
-  2. uv run longhaul doctor  --root /tmp/lh-doctor --local --config X
+  0. uv run longhaul init my_pdk.toml --template ngspice   (or --template spectre)
+  1. uv run longhaul check   --root /tmp/lh-check --config my_pdk.toml
+  2. uv run longhaul doctor  --root /tmp/lh-doctor --local --config my_pdk.toml
 
 check validates schema/catalog/tools without simulating; doctor adds a
 1-stage sample probe (and the farm probe unless --local). Always pass

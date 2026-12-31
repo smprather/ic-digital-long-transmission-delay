@@ -117,6 +117,10 @@ OPTIONS: tuple[Option, ...] = (
         "Regex matching buffers and inverters allowed as the pre-driver and\n"
         "end-load cells. Empty falls back to cells.regex."),
     Option(
+        "cells.vth_order", [],
+        "Vth strength ordering from weakest to strongest, e.g. [\"hvt\", \"svt\", \"lvt\", \"ulvt\"].\n"
+        "Empty follows [[liberty.sources]] order, then alphabetical."),
+    Option(
         "solve.predriver", "",
         "Selected pre-driver cell name from cells.boundary_regex (empty uses\n"
         "the configured end-load cell)."),
