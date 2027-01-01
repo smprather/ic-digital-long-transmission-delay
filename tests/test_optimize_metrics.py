@@ -70,14 +70,14 @@ def test_pareto_on_a_hand_built_table():
     r = synthetic_route()
     rows = [row(r, delay=1e-9, energy=3e-12), row(r, delay=2e-9, energy=2e-12),
             row(r, delay=2e-9, energy=3e-12), row(r, delay=3e-9, energy=1e-12)]
-    assert pareto(rows) == [True, True, False, True]
+    assert pareto(rows, ("delay", "window", "energy", "area")) == [True, True, False, True]
 
 
 def test_pareto_ignores_infeasible_rows():
     r = synthetic_route()
     rows = [row(r, delay=1e-9, energy=3e-12),
             row(r, delay=0.0, energy=0.0, status="cannot_meet")]
-    assert pareto(rows) == [True, False]
+    assert pareto(rows, ("delay", "window", "energy", "area")) == [True, False]
 
 
 def test_ties_break_on_the_route_tuple():
@@ -201,7 +201,7 @@ def test_pareto_uses_the_window():
     r = synthetic_route()
     tight = replace(row(r, delay=1e-9, energy=1e-12, area=50.0), window_s=1e-12)
     loose = replace(tight, window_s=2e-12)
-    assert pareto([tight, loose]) == [True, False]
+    assert pareto([tight, loose], ("delay", "window", "energy", "area")) == [True, False]
 
 
 def test_a_pre_variation_row_scores_on_its_base_delay():
@@ -230,4 +230,33 @@ def test_a_pure_window_objective_still_scores_when_every_window_is_zero():
     # A positive window without a normaliser still stays unscored.
     nonzero = replace(zero_window, window_s=5e-12)
     assert objective(p, nonzero, {}) is None
+
+
+def test_scored_view_pareto_follows_active_criteria_and_omits_missing():
+    r = synthetic_route()
+    fast_hot = replace(row(r, delay=1e-9, energy=5e-12), ir_drop_pct=8.0, tracks_per_bit=4)
+    slow_cool = replace(row(r, delay=2e-9, energy=1e-12), ir_drop_pct=2.0, tracks_per_bit=2)
+    missing_ir = replace(row(r, delay=0.5e-9, energy=10e-12), ir_drop_pct=None, tracks_per_bit=1)
+
+    # With only delay active, only the fastest row is on the front (missing IR ignored).
+    delay_only = problem(weights={"delay": 1.0})
+    views = scored_view(delay_only, [fast_hot, slow_cool, missing_ir],
+                        references(delay_only, fast_hot))
+    assert [v.pareto for v in views] == [False, False, True]
+
+    # With delay + ir_drop active, fast_hot and slow_cool form the front;
+    # missing_ir is omitted from both score and Pareto front.
+    delay_ir = problem(weights={"delay": 1.0, "ir_drop": 1.0})
+    refs = references(delay_ir, fast_hot)
+    views = scored_view(delay_ir, [fast_hot, slow_cool, missing_ir], refs)
+    assert [v.pareto for v in views] == [True, True, False]
+    assert views[2].score is None
+
+    # tracks_per_bit is also a first-class objective metric.
+    delay_tracks = problem(weights={"delay": 1.0, "tracks_per_bit": 1.0})
+    t_refs = references(delay_tracks, fast_hot)
+    assert t_refs["tracks_per_bit"] == 4
+    assert objective(delay_tracks, slow_cool, t_refs) == pytest.approx(2.0 + 0.5)
+    t_views = scored_view(delay_tracks, [fast_hot, slow_cool], t_refs)
+    assert [v.pareto for v in t_views] == [True, True]
 

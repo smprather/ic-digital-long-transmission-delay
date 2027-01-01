@@ -161,9 +161,9 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
 
 ## 6. Rerun expectations
 
-- Optimize GUI live weights: edit the weighted-objective sliders/entries
-  (0-1, step 0.01; typing above 1 extends the slider; the % labels show
-  effective shares) and press **Apply new weights** while running. Edits alone
+- Optimize GUI live criteria: use **Criteria…** / remove (**×**) to pick
+  active criteria (0-1 weight sliders, step 0.01; % labels show effective
+  shares) and press **Apply criteria** while running. Edits alone
   do nothing; Apply reflows the table/best immediately. A change is recorded
   only once the next solve point launches: the status line shows `weights
   changed at point N` for 10 s, the log gets one INFO `weights changed at

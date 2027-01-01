@@ -163,12 +163,12 @@ def test_setting_names_and_section_headings_are_shared(win):
     win.main_tabs.setCurrentIndex(2)
     opt = win.optimize_tab
     headings = {h.text(): h for h in opt.findChildren(SectionHeading)}
-    assert {"Weighted Objectives", "Search Parameters", "Fixed Parameters", "Optimization Settings"} <= headings.keys()
+    assert {"Objectives", "Search Parameters", "Fixed Parameters", "Optimization Settings"} <= headings.keys()
     # The setup section titles are set larger than the body labels they
     # separate; the subsections inside Fixed Parameters stay at body size.
     body = opt.summary_label.font().pointSizeF()
     assert headings["Fixed Parameters"].title_label.font().pointSizeF() > body
-    assert headings["Weighted Objectives"].title_label.font().pointSizeF() > body
+    assert headings["Objectives"].title_label.font().pointSizeF() > body
     assert headings["Inputs"].title_label.font().pointSizeF() == body
     assert headings["Geometry"].title_label.font().pointSizeF() == body
     assert opt.fixed_content.isVisibleTo(opt)

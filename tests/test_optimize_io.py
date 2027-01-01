@@ -121,7 +121,7 @@ def test_pareto_writes_only_the_front(pdk, tmp_path):
     rows = [a_row(make_route(pdk, length_um=1000.0), delay=1e-9, energy=3e-12),
             a_row(make_route(pdk, length_um=2000.0), delay=2e-9, energy=2e-12),
             a_row(make_route(pdk, length_um=3000.0), delay=3e-9, energy=4e-12)]
-    views = scored_view(a_problem(), rows, {"delay": 1e-9})
+    views = scored_view(a_weighted_problem(), rows, {"delay": 1e-9, "energy": 3e-12})
     front = write_pareto(tmp_path, views)
     assert front == 2
     csv_rows = list(csv.DictReader((tmp_path / "pareto.csv").open()))
@@ -134,7 +134,8 @@ def test_the_pareto_csv_carries_the_tested_limit(pdk, tmp_path):
                   max_tran_ns=0.3),
             a_row(make_route(pdk, length_um=2000.0), delay=2e-9, energy=2e-12,
                   max_tran_ns=0.5)]
-    write_pareto(tmp_path, scored_view(a_problem(), rows, {"delay": 1e-9}))
+    write_pareto(tmp_path, scored_view(a_weighted_problem(), rows,
+                                       {"delay": 1e-9, "energy": 3e-12}))
     csv_rows = list(csv.DictReader((tmp_path / "pareto.csv").open()))
     assert [r["max_tran_ns"] for r in csv_rows] == ["0.3", "0.5"]
 

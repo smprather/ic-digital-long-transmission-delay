@@ -27,7 +27,16 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -47,6 +56,7 @@ from PyQt6.QtWidgets import (
     QTableView,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -143,6 +153,7 @@ from longhaul.optimize import (
     OptimizeResult,
     Schedule,
     ScoredCandidate,
+    active_metrics,
     best_of,
     default_candidate_jobs,
     display,
@@ -212,7 +223,29 @@ WEIGHT_LABELS = (("delay", "Late variation delay"),
                  ("energy", "Energy"),
                  ("area", "Area"),
                  ("um_per_bit", "Signal pitch (µm/bit)"),
-                 ("worst_tran", "Worst transition"))
+                 ("worst_tran", "Worst transition"),
+                 ("ir_drop", "IR drop (%)"),
+                 ("tracks_per_bit", "Tracks / bit"))
+_CRITERIA_NAMES = {
+    "delay": "late variation delay",
+    "window": "arrival window",
+    "energy": "energy",
+    "area": "area",
+    "um_per_bit": "signal pitch (µm/bit)",
+    "worst_tran": "worst transition",
+    "ir_drop": "IR drop (%)",
+    "tracks_per_bit": "tracks/bit",
+}
+
+
+def _criteria_summary(metrics: tuple[str, ...]) -> str:
+    """Human-readable join of active criterion names for the Pareto caption."""
+    names = [_CRITERIA_NAMES.get(m, m) for m in metrics]
+    if not names:
+        return "selected criteria"
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
 
 
 class _WeightSlider(FloatSlider):
@@ -223,7 +256,7 @@ class _WeightSlider(FloatSlider):
                          grid, row, editable_max=False, wrap_label=True)
         self.setToolTip(
             "Objective weight (0 to 1 by 0.01). "
-            "Use Run or Apply new weights to use the edited objective.")
+            "Use Run or Apply criteria to use the edited objective.")
         self.setValue(float(value), preserve_exact=True)
 
     def setValue(self, value: float, *, preserve_exact: bool = False) -> None:
@@ -1337,8 +1370,10 @@ class OptimizeTab(QWidget):
         self._validation_error: str | None = None
 
         # -- objective -------------------------------------------------------------
+        self._active_criteria: set[str] = {"delay"}
         self.weight_sliders: dict[str, _WeightSlider] = {}
         self.weight_share_labels: dict[str, QLabel] = {}
+        self.weight_remove_buttons: dict[str, QToolButton] = {}
         self.weighted_box = QWidget()
         weights = QGridLayout(self.weighted_box)
         weights.setContentsMargins(0, 0, 0, 0)
@@ -1348,28 +1383,59 @@ class OptimizeTab(QWidget):
             self.weight_sliders[metric] = slider
             setattr(self, f"weight_{metric}", slider)
             share = QLabel("")
-            share.setMinimumWidth(54)
+            share.setMinimumWidth(46)
             share.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             share.setToolTip("Effective share of the objective (weight / sum)")
             self.weight_share_labels[metric] = share
             setattr(self, f"weight_{metric}_share", share)
             weights.addWidget(share, row, COL_VALUE + 1, alignment=Qt.AlignmentFlag.AlignVCenter)
+            remove = QToolButton()
+            remove.setText("×")
+            remove.setAutoRaise(True)
+            remove.setFixedSize(24, 24)
+            remove.setStyleSheet("QToolButton { padding: 0px; font-size: 14px; }")
+            remove.setToolTip(f"Remove {label} from objectives")
+            remove.setAccessibleName(f"Remove {label}")
+            remove.clicked.connect(
+                lambda _checked=False, m=metric: self.set_criterion_active(m, False))
+            self.weight_remove_buttons[metric] = remove
+            weights.addWidget(remove, row, COL_VALUE + 2, alignment=Qt.AlignmentFlag.AlignVCenter)
             slider.valueChanged.connect(self._on_weight_edited)
-        self.weight_apply_button = QPushButton("Apply new weights")
+        self.criteria_button = QPushButton("Criteria…")
+        self.criteria_button.setToolTip(
+            "Add or remove optimization criteria. Active criteria set both the "
+            "weighted objective and the table/export Pareto front.")
+        self.criteria_menu = QMenu(self.criteria_button)
+        self.criteria_actions: dict[str, QAction] = {}
+        for metric, label in WEIGHT_LABELS:
+            action = QAction(label, self.criteria_menu)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda checked, m=metric: self.set_criterion_active(m, checked))
+            self.criteria_menu.addAction(action)
+            self.criteria_actions[metric] = action
+        self.criteria_button.setMenu(self.criteria_menu)
+        self.criteria_menu.aboutToShow.connect(self._sync_criteria_menu)
+        self.weight_apply_button = QPushButton("Apply criteria")
         self.weight_apply_button.setEnabled(False)
         self.weight_apply_button.setToolTip(
-            "Rank the designs with the edited weights. A running search also "
+            "Rank the designs with the edited criteria. A running search also "
             "steers by them; after it ends, the designs already solved are "
             "re-ranked and nothing is simulated.")
         self.weight_apply_button.clicked.connect(self.apply_weights)
+        objective_header = QHBoxLayout()
+        objective_header.setContentsMargins(0, 0, 0, 0)
+        objective_header.addWidget(SectionHeading("Objectives", large=True))
+        objective_header.addStretch(1)
+        objective_header.addWidget(self.criteria_button)
         objective_box = QWidget()
         objective_layout = QVBoxLayout(objective_box)
         objective_layout.setContentsMargins(0, 0, 0, 0)
-        objective_layout.addWidget(SectionHeading(
-            "Weighted Objectives", large=True))
+        objective_layout.addLayout(objective_header)
         objective_layout.addWidget(self.weighted_box)
         objective_layout.addStretch(1)
+        self._sync_criteria_visibility()
         self._update_weight_shares()
 
         # -- knobs -----------------------------------------------------------------
@@ -2640,6 +2706,8 @@ class OptimizeTab(QWidget):
         for metric, slider in self.weight_sliders.items():
             slider.setValue(float(problem.weights.get(metric, 0.0)),
                             preserve_exact=True)
+        self._active_criteria = set(active_metrics(problem.weights)) or {"delay"}
+        self._sync_criteria_visibility()
         self._update_weight_shares()
         self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
         self.max_minutes.setText(
@@ -2854,6 +2922,47 @@ class OptimizeTab(QWidget):
             out[metric] = value
         return out
 
+    def _sync_criteria_menu(self) -> None:
+        only_one = len(self._active_criteria) <= 1
+        for metric, action in self.criteria_actions.items():
+            active = metric in self._active_criteria
+            action.setChecked(active)
+            action.setEnabled(not (active and only_one))
+
+    def _sync_criteria_visibility(self) -> None:
+        only_one = len(self._active_criteria) <= 1
+        for metric, slider in self.weight_sliders.items():
+            active = metric in self._active_criteria
+            slider._name_label.setVisible(active)
+            slider.track.setVisible(active)
+            slider._readout.setVisible(active)
+            self.weight_share_labels[metric].setVisible(active)
+            remove = self.weight_remove_buttons[metric]
+            remove.setVisible(active)
+            remove.setEnabled(not (active and only_one))
+        self._sync_criteria_menu()
+
+    def set_criterion_active(self, metric: str, active: bool) -> None:
+        """Enable or disable one criterion slider row (at least one stays active)."""
+        if metric not in self.weight_sliders:
+            return
+        slider = self.weight_sliders[metric]
+        if active:
+            self._active_criteria.add(metric)
+            if slider.value() <= 0.0:
+                others_positive = any(
+                    other != metric and s.value() > 0.0
+                    for other, s in self.weight_sliders.items())
+                slider.setValue(0.5 if others_positive else 1.0, preserve_exact=True)
+        else:
+            if len(self._active_criteria) <= 1 and metric in self._active_criteria:
+                self._sync_criteria_visibility()
+                return
+            self._active_criteria.discard(metric)
+            slider.setValue(0.0, preserve_exact=True)
+        self._sync_criteria_visibility()
+        self._on_weight_edited()
+
     def _on_weight_edited(self, *_args) -> None:
         """Live slider/entry feedback: shares and Apply enablement only."""
         if not self.running:
@@ -2920,6 +3029,8 @@ class OptimizeTab(QWidget):
             self._update_weight_apply_button()
             return
         self._run_weights = dict(weights)
+        self._active_criteria = set(active_metrics(weights)) or {"delay"}
+        self._sync_criteria_visibility()
         if self.running and self._live_weights is not None:
             try:
                 self._live_weights.apply(weights)
@@ -3466,6 +3577,15 @@ class OptimizeTab(QWidget):
             self.apply_button.setEnabled(False)
             return
 
+        active_set = set(active_metrics(
+            self._scoring_problem().weights if self._scoring_problem() is not None
+            else {"delay": 1.0}))
+        extra_bits = ""
+        if "ir_drop" in active_set:
+            ir = getattr(best, "ir_drop_pct", None)
+            extra_bits += f"IR drop {'n/a %' if ir is None else f'{ir:.2f}%'} · "
+        if "tracks_per_bit" in active_set:
+            extra_bits += f"Tracks / bit {_shown(_tracks_per_bit(best), 'tracks_per_bit')} · "
         design = (f"{best.route.layer} {best.route.family}_{best.route.drive} "
                   f"w={best.route.width_factor:g} s={best.route.spacing_factor:g}"
                   f"{' shielded' if best.route.shielded else ''} "
@@ -3475,6 +3595,7 @@ class OptimizeTab(QWidget):
                   f"Area {_shown(best.area_um2, 'area')} · "
                   f"Signal pitch {_shown(best.metric('um_per_bit'), 'um_per_bit')} · "
                   f"Worst transition {_shown(getattr(best, 'worst_tran_s', None), 'worst_tran')} · "
+                  f"{extra_bits}"
                   f"Objective {score_text(best.score)}")
         if limits_vary(result.rows):
             design += f" · limit {gui_format.format_limit_ns(best.max_tran_ns * 1e-9)}"
@@ -3690,8 +3811,12 @@ class OptimizeTab(QWidget):
     def _update_filter_status(self, listed: int) -> None:
         total = len(self.rows)
         # The bold key only means something once there is a row to be bold.
-        note = (" · bold = Pareto front over late variation delay, window, energy "
-                "and area (eligible designs)") if total else ""
+        scoring = self._scoring_problem()
+        front_metrics = (active_metrics(scoring.weights) if scoring is not None
+                         else ("delay",))
+        front_names = _criteria_summary(front_metrics)
+        note = (f" · bold = Pareto front over {front_names} (eligible designs)"
+                if total else "")
         count = gui_format.count_noun(total, "candidate")
         if self._column_filters:
             filters = summary(self._column_filters, self._filter_order())
@@ -4847,7 +4972,8 @@ def _study_inputs(problem: Problem) -> tuple:
 def _shown(value: float | None, metric: str) -> str:
     """A metric with its unit, through the GUI formatter; n/a stays n/a."""
     units = {"delay": "s", "window": "s", "energy": "J", "area": "um2",
-             "um_per_bit": "um/bit", "worst_tran": "s"}
+             "um_per_bit": "um/bit", "worst_tran": "s",
+             "ir_drop": "%", "tracks_per_bit": "tracks/bit"}
     unit = units[metric]
     if value is None:
         _, display_unit = display(metric, value)
@@ -4856,4 +4982,8 @@ def _shown(value: float | None, metric: str) -> str:
         return gui_format.format_time(value)
     if unit == "um/bit":
         return f"{value:.4g} µm/bit"
+    if unit == "%":
+        return f"{value:.2f}%"
+    if unit == "tracks/bit":
+        return f"{int(value) if float(value).is_integer() else value:g} tracks/bit"
     return gui_format.format_si(value, unit)

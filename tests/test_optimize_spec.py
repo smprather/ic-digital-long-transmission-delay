@@ -594,7 +594,8 @@ def test_the_window_weight_round_trips(pdk, tmp_path):
                         "[objective]\ndelay = 1.0\nwindow = 0.5\n")
     problem = load_problem(write(tmp_path, text))
     assert problem.weights == {"delay": 1.0, "window": 0.5, "energy": 0.0,
-                              "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
+                              "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0,
+                              "ir_drop": 0.0, "tracks_per_bit": 0.0}
     again = load_problem(write(tmp_path, dump_problem(problem), "window-again.toml"))
     assert again.weights == problem.weights
 

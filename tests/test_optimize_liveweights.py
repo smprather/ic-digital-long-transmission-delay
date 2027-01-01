@@ -37,7 +37,8 @@ def _problem(**kw):
         "free": {"drive": [1, 2], "width_factor": (1.0,),
                  "spacing_factor": (1.0,), "shielded": (False,)},
         "weights": {"delay": 1.0, "window": 0.0, "energy": 0.0, "area": 0.0,
-                    "um_per_bit": 0.0, "worst_tran": 0.0},
+                    "um_per_bit": 0.0, "worst_tran": 0.0,
+                    "ir_drop": 0.0, "tracks_per_bit": 0.0},
         "max_tran_ns": 0.5, "jobs": 2, "search": "pattern"}
     base.update(kw)
     return Problem(**base)
@@ -66,7 +67,8 @@ def _result(route, limit, *, delay=1e-9, energy=1e-12, feasible=True):
 
 def _full(**vals):
     out = {"delay": 0.0, "window": 0.0, "energy": 0.0, "area": 0.0,
-           "um_per_bit": 0.0, "worst_tran": 0.0}
+           "um_per_bit": 0.0, "worst_tran": 0.0,
+           "ir_drop": 0.0, "tracks_per_bit": 0.0}
     out.update(vals)
     return out
 
@@ -109,10 +111,8 @@ def test_live_weights_debounce_and_replay_plan():
 
 def test_weight_changes_round_trip_problem_toml(tmp_path):
     p = _problem(weight_changes=(
-        WeightChange(3, {"delay": 0.0, "window": 0.0, "energy": 1.0,
-                         "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}),
-        WeightChange(7, {"delay": 0.5, "window": 0.0, "energy": 0.5,
-                         "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}),
+        WeightChange(3, _full(energy=1.0)),
+        WeightChange(7, _full(delay=0.5, energy=0.5)),
     ))
     text = dump_problem(p)
     assert "[[optimize.weight_changes]]" in text
@@ -154,8 +154,7 @@ def test_pattern_moves_to_new_incumbent_after_weight_apply(pdk, tmp_path):
         found = search(schedule, p, solve_fn=fake, live_weights=ctl,
                        cancel=token, on_wave=on_wave)
     assert found.best is not None and found.best.route.drive == 2
-    assert found.weights == {"delay": 0.0, "window": 0.0, "energy": 1.0,
-                             "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
+    assert found.weights == _full(energy=1.0)
     assert len(found.weight_changes) == 1
     assert found.weight_changes[0].after_points >= 1
     assert found.refs.get("delay") and found.refs.get("energy")
@@ -247,8 +246,7 @@ def test_apply_does_not_cancel_in_flight_points(pdk, tmp_path):
 
 def test_search_replays_problem_weight_changes(pdk, tmp_path):
     tech = _tech(pdk, tmp_path, workers=2)
-    new_weights = {"delay": 0.0, "window": 0.0, "energy": 1.0,
-                   "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
+    new_weights = _full(energy=1.0)
     planar = WeightChange(1, new_weights)
     p = _problem(search="pattern", weight_changes=(planar,))
 
@@ -301,8 +299,7 @@ width_factor = { min = 1.0, max = 2.0, step = 0.5 }
     opt = tmp_path / "opt.toml"
     opt.write_text(problem_text)
     from helpers import route as make_route
-    new_weights = {"delay": 0.0, "window": 0.0, "energy": 1.0,
-                   "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
+    new_weights = _full(energy=1.0)
     change = WeightChange(3, new_weights)
     row = CandidateRow(route=make_route(pdk, drive=2), status="met",
                        max_tran_ns=0.5, n_stages=3, delay_late_s=2e-9,
@@ -333,8 +330,7 @@ width_factor = { min = 1.0, max = 2.0, step = 0.5 }
                                        "weights": new_weights}]
     # Loading the recorded problem and replaying its changes yields final weights.
     loaded = load_problem(out_dir / "optimize.toml")
-    assert loaded.weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
-                              "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
+    assert loaded.weights == _full(delay=1.0)
     assert loaded.final_weights == new_weights
 
 

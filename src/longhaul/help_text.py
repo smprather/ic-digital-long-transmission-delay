@@ -225,12 +225,14 @@ status bar also shows `LSF pilots <running>/<max_jobs> running · <pending>
 pending` (and `· <n> via files` when pilots fell back to the file queue).
 --resume re-expands stored patterns
 (an explicit --cache-from replaces them).
-The Optimize tab's weighted-objective sliders (0-1, step 0.01, with entry
-boxes and live % shares) edit the objective; while a run is active the
-pinned Apply new weights button commits edits (debounced until the next
-solve launch records [[optimize.weight_changes]]; pattern rescales from the
-new best, async batch resets its trust region without refitting the
-per-metric surrogates). Resume replays the recorded changes. The footer
+The Optimize tab's Objectives section lets you pick criteria via Criteria…
+(active criteria show 0-1 weight sliders, step 0.01, with entry boxes, live %
+shares, and remove × buttons) and drive both the weighted objective and the
+table/export Pareto front; while a run is active the pinned Apply criteria
+button commits edits (debounced until the next solve launch records
+[[optimize.weight_changes]]; pattern rescales from the new best, async batch
+resets its trust region without refitting the per-metric surrogates). Resume
+replays the recorded changes. The footer
 button says Stop sweep / Stop optimization for studies (finished work is
 kept) and Cancel for Solve, accurate solve and loading (nothing is kept).
 {_LOG_LINE}
@@ -574,7 +576,8 @@ Solve, sweep and optimize study files
                plan (routes, cache hits, estimated time) before solving.
 --opt FILE     [optimize] name/search/explore_fraction/jobs/sigma/max_minutes,
                [objective]
-               weights (delay, window, energy, area, um_per_bit, worst_tran),
+               weights (delay, window, energy, area, um_per_bit, worst_tran,
+               ir_drop, tracks_per_bit),
                [lock] anchored fields, [free] searched knobs — only
                vth, family, drive, layer, width_factor, spacing_factor,
                shielded and max_tran_ns may be free, and max_tran_ns

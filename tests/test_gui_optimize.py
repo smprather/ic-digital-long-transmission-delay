@@ -1480,17 +1480,26 @@ def test_run_and_cancel_stay_visible_at_a_short_window(win, qtbot):
 def test_delay_is_the_default_weight_and_every_term_is_visible(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    assert tab.problem().weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
-                                      "area": 0.0, "um_per_bit": 0.0, "worst_tran": 0.0}
-    for slider in tab.weight_sliders.values():
-        assert slider._name_label.isVisibleTo(tab)
-        assert slider.track.isVisibleTo(tab)
+    assert tab.problem().weights == {
+        "delay": 1.0, "window": 0.0, "energy": 0.0, "area": 0.0,
+        "um_per_bit": 0.0, "worst_tran": 0.0,
+        "ir_drop": 0.0, "tracks_per_bit": 0.0,
+    }
+    # Only the default active criterion starts visible; picking others shows them.
+    assert tab.weight_delay._name_label.isVisibleTo(tab)
+    assert tab.weight_delay.track.isVisibleTo(tab)
+    for metric, slider in tab.weight_sliders.items():
+        if metric != "delay":
+            assert not slider._name_label.isVisibleTo(tab)
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("0.75")
     tab.weight_um_per_bit.setText("0.5")
     tab.weight_worst_tran.setText("0.25")
-    assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 0.75,
-                                     "area": 0.0, "um_per_bit": 0.5, "worst_tran": 0.25}
+    assert tab.problem().weights == {
+        "delay": 0.0, "window": 0.0, "energy": 0.75, "area": 0.0,
+        "um_per_bit": 0.5, "worst_tran": 0.25,
+        "ir_drop": 0.0, "tracks_per_bit": 0.0,
+    }
     # Every search setting is visible; there is no tuning drawer.
     for widget in (tab.jobs, tab.max_minutes):
         assert widget.isVisibleTo(tab)
@@ -2931,8 +2940,7 @@ def test_remove_filters_is_grey_without_filters_and_restores_everything(
 def test_the_status_line_counts_rows_and_names_filters(qtbot, pdk, tmp_path):
     from longhaul.gui.table_filter import Excluded, Range
 
-    note = ("bold = Pareto front over late variation delay, window, energy "
-            "and area (eligible designs)")
+    note = "bold = Pareto front over late variation delay (eligible designs)"
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     assert tab.filter_status.text() == f"4 candidates · {note}"
     tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1", "Metal2"})))
@@ -2996,7 +3004,7 @@ def test_filters_survive_a_live_refresh_and_new_values_show(qtbot, pdk, tmp_path
     assert {view.route.layer for view in _visible(tab)} == {"Metal1", "Metal4"}
     assert tab.filter_status.text() == (
         "showing 2 of 4 · 1 filter (Routing layer) · bold = Pareto front over "
-        "late variation delay, window, energy and area (eligible designs)")
+        "late variation delay (eligible designs)")
 
 
 def test_filters_on_vanished_columns_are_dropped(qtbot, pdk, tmp_path):
@@ -3903,7 +3911,8 @@ def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path)
     draft = tab.problem()
     assert draft.weights == pytest.approx({
         "delay": 0.5, "window": 0.0, "energy": 1.0,
-        "area": 0.25, "um_per_bit": 0.0, "worst_tran": 0.0})
+        "area": 0.25, "um_per_bit": 0.0, "worst_tran": 0.0,
+        "ir_drop": 0.0, "tracks_per_bit": 0.0})
     assert tab.weight_delay.value() == 0.5
     assert tab.weight_energy.value() == 1.0
     assert tab.weight_energy.maximum() == 1.0
@@ -3914,8 +3923,10 @@ def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path)
     assert [change.after_points for change in draft.weight_changes] == [2, 4]
     assert draft.weight_changes[0].weights == pytest.approx({
         "delay": 0.0, "window": 0.0, "energy": 1.0,
-        "area": 1.0 / 3.0, "um_per_bit": 0.0, "worst_tran": 0.0})
-    assert draft.weight_changes[1].weights == schedule[1].weights
+        "area": 1.0 / 3.0, "um_per_bit": 0.0, "worst_tran": 0.0,
+        "ir_drop": 0.0, "tracks_per_bit": 0.0})
+    assert draft.weight_changes[1].weights == {
+        **schedule[1].weights, "ir_drop": 0.0, "tracks_per_bit": 0.0}
 
     saved_path = tmp_path / "saved.optimize.toml"
     tab.save_to(saved_path)
@@ -3926,6 +3937,8 @@ def test_loading_legacy_weights_normalizes_objective_and_schedule(win, tmp_path)
 
 def test_weight_slider_layout_keeps_labels_and_tracks_aligned(win, qtbot):
     tab = win.optimize_tab
+    for metric in list(tab.weight_sliders):
+        tab.set_criterion_active(metric, True)
     win.main_tabs.setCurrentWidget(tab)
     with qtbot.waitExposed(win):
         win.show()
@@ -4306,7 +4319,8 @@ def test_resume_replays_recorded_weight_changes(qtbot, pdk, tmp_path):
 
     changes = [WeightChange(
         1, {"delay": 0.0, "window": 0.0, "energy": 1.0, "area": 0.0,
-            "um_per_bit": 0.0, "worst_tran": 0.0})]
+            "um_per_bit": 0.0, "worst_tran": 0.0,
+            "ir_drop": 0.0, "tracks_per_bit": 0.0})]
 
     def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
              on_row=None, refs=None,
@@ -4377,7 +4391,8 @@ def test_saving_a_loaded_study_keeps_its_objective_not_the_previous_runs_weights
     from longhaul.optimize_spec import WeightChange, load_problem
 
     changed = {"delay": 0.0, "window": 0.0, "energy": 1.0, "area": 0.0,
-               "um_per_bit": 0.0, "worst_tran": 0.0}
+               "um_per_bit": 0.0, "worst_tran": 0.0,
+               "ir_drop": 0.0, "tracks_per_bit": 0.0}
 
     def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
              on_row=None, refs=None, **kwargs):
@@ -4633,3 +4648,70 @@ def test_optimize_sidebar_splits_weights_and_config_with_vertical_splitter(win):
     assert not tab.settings_scroll.isAncestorOf(tab.weighted_box)
     assert not tab.config_split.isAncestorOf(tab.run_button)
     assert not tab.config_split.isAncestorOf(tab.weight_apply_button)
+
+
+def test_criteria_picker_adds_removes_guards_last_and_updates_pareto_caption(win):
+    from longhaul.optimize import CandidateRow
+
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    tab.show()
+
+    # Fresh Optimize tab starts with only Late variation delay active.
+    assert tab._active_criteria == {"delay"}
+    assert tab.weight_delay._name_label.isVisibleTo(tab)
+    assert not tab.weight_ir_drop._name_label.isVisibleTo(tab)
+    assert not tab.weight_tracks_per_bit._name_label.isVisibleTo(tab)
+    assert not tab.weight_remove_buttons["delay"].isEnabled()
+    tab._sync_criteria_menu()
+    assert tab.criteria_actions["delay"].isChecked()
+    assert not tab.criteria_actions["delay"].isEnabled()
+
+    # Adding IR drop and Tracks / bit starts them at 0.5 and reveals their rows.
+    tab.set_criterion_active("ir_drop", True)
+    tab.set_criterion_active("tracks_per_bit", True)
+    assert tab.weight_ir_drop.value() == pytest.approx(0.5)
+    assert tab.weight_tracks_per_bit.value() == pytest.approx(0.5)
+    assert tab.weight_ir_drop._name_label.isVisibleTo(tab)
+    assert tab.weight_tracks_per_bit._name_label.isVisibleTo(tab)
+    assert tab.weight_remove_buttons["delay"].isEnabled()
+
+    # Dragging an active slider to 0.0 keeps it visible until Apply criteria.
+    tab.weight_tracks_per_bit.setValue(0.0)
+    assert "tracks_per_bit" in tab._active_criteria
+    assert tab.weight_tracks_per_bit._name_label.isVisibleTo(tab)
+
+    # Removing via × immediately hides the row and zeros its weight.
+    tab.weight_remove_buttons["ir_drop"].click()
+    assert "ir_drop" not in tab._active_criteria
+    assert not tab.weight_ir_drop._name_label.isVisibleTo(tab)
+    assert tab.weight_ir_drop.value() == 0.0
+
+    # Refuses removing the last active criterion.
+    tab.set_criterion_active("tracks_per_bit", False)
+    tab.set_criterion_active("delay", False)
+    assert tab._active_criteria == {"delay"}
+    assert tab.weight_delay._name_label.isVisibleTo(tab)
+
+    # Apply criteria drops a zeroed row and updates the dynamic Pareto caption.
+    tab.set_criterion_active("ir_drop", True)
+    tab.weight_tracks_per_bit.setValue(0.0)
+    tab._active_criteria.add("tracks_per_bit")
+    tab._sync_criteria_visibility()
+    route = tab.problem().base_route(tab.tech.cfg, tab.tech.catalog, tab.tech.stack)
+    tab._problem = tab.problem()
+    tab._run_weights = {"delay": 1.0}
+    tab._refs = {"delay": 1e-9, "ir_drop": 4.0, "tracks_per_bit": 2.0}
+    tab.rows = [CandidateRow(
+        route=route, status="met", max_tran_ns=tab._problem.max_tran_ns,
+        delay_late_s=1e-9, energy_cycle_j=1e-12, area_um2=10.0,
+        ir_drop_pct=4.0, tracks_per_bit=2)]
+    tab.apply_weights()
+    assert "tracks_per_bit" not in tab._active_criteria
+    assert not tab.weight_tracks_per_bit._name_label.isVisibleTo(tab)
+    assert "late variation delay and IR drop (%)" in tab.filter_status.text()
+
+    # Re-enable tracks_per_bit and verify caption tracks active criteria.
+    tab.set_criterion_active("tracks_per_bit", True)
+    tab.apply_weights()
+    assert "tracks/bit" in tab.filter_status.text()

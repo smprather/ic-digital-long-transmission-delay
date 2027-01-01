@@ -61,7 +61,8 @@ KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) 
 LOCKABLE = KNOBS + FIXED_FIELDS
 NUMERIC = ("width_factor", "spacing_factor")
 CATEGORICAL = ("vth", "family", "drive", "layer", "shielded")
-METRICS = ("delay", "window", "energy", "area", "um_per_bit", "worst_tran")
+METRICS = ("delay", "window", "energy", "area", "um_per_bit", "worst_tran",
+           "ir_drop", "tracks_per_bit")
 SEARCH_MODES = ("pattern", "batch")
 _SEARCH_KEYS = ("seed_max",)
 _LEGACY_SEARCH_KEYS = ("tol", "restarts")

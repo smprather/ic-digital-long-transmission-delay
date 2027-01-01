@@ -2237,13 +2237,17 @@ jobs = 12             # candidates in flight
 # The score is sum(weight * metric / the locked base design's metric).
 # delay is the late variation delay; window is late - early; um_per_bit is the
 # signal pitch (um/bit: k * track pitch, doubled when shielded); worst_tran is
-# the measured worst transition across all stages.
+# the measured worst transition across all stages; ir_drop is the peak IR drop
+# in percent; tracks_per_bit is the bus tracks per bit. Active (> 0) criteria
+# also define the table and export Pareto front.
 delay = 1.0
 window = 0.0
 energy = 0.0
 area = 0.0
 um_per_bit = 0.0
 worst_tran = 0.0
+ir_drop = 0.0
+tracks_per_bit = 0.0
 
 [lock]
 # Omitted RouteInputs fields inherit config.toml defaults; `max_tran_ns` must
