@@ -1,0 +1,3 @@
+#!/bin/bash
+
+uv run longhaul gui --config configs/sg13cmos5l_slow.toml --opt optimize.toml --solve solve.toml --sweep sweep.toml
