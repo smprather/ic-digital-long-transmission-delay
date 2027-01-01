@@ -476,3 +476,66 @@ def test_maximin_picks_the_farthest_unevaluated_point(pdk, tmp_path):
         tie_encoding, tie_problem, np.random.default_rng(9), {center},
         [center], tie_domain)
     assert first_pick in left_right and first_pick == same_pick
+
+
+def test_maximin_and_surrogate_ignore_out_of_domain_categorical_refs(
+        pdk, tmp_path):
+    import pytest
+
+    import longhaul.batch_search as bs
+
+    # Build an out-of-domain candidate with a categorical value (shielded=True)
+    # that is absent from the narrowed problem's grid (shielded=(False,)).
+    wide_problem = _problem(
+        free={"drive": [1], "width_factor": (1.0, 2.0, 3.0),
+              "spacing_factor": (1.0,), "shielded": (False, True)})
+    narrow_problem = _problem(
+        free={"drive": [1], "width_factor": (1.0, 2.0, 3.0),
+              "spacing_factor": (1.0,), "shielded": (False,)})
+    tech = _tech(pdk, tmp_path, workers=2)
+    wide_enc = Encoding(wide_problem, tech)
+    narrow_enc = Encoding(narrow_problem, tech)
+    full = bs._grid_domain(narrow_enc, narrow_problem)
+
+    out_of_domain = wide_enc.candidate(
+        {"drive": 1, "width_factor": 2.0, "spacing_factor": 1.0,
+         "shielded": True})
+    in_domain_low = narrow_enc.candidate(
+        {"drive": 1, "width_factor": 1.0, "spacing_factor": 1.0,
+         "shielded": False})
+    in_domain_high = narrow_enc.candidate(
+        {"drive": 1, "width_factor": 3.0, "spacing_factor": 1.0,
+         "shielded": False})
+
+    with pytest.raises(ValueError, match="shielded value True is not in its grid"):
+        narrow_enc.encode(out_of_domain)
+
+    # With both an out-of-domain ref and an in-domain ref, maximin skips the
+    # out-of-domain ref and picks the point farthest from the in-domain ref.
+    picked = bs._maximin_candidate(
+        narrow_enc, narrow_problem, np.random.default_rng(3),
+        {in_domain_low, out_of_domain}, [out_of_domain, in_domain_low], full)
+    assert picked == in_domain_high
+
+    # With only out-of-domain refs, maximin falls back to a valid in-domain pick.
+    picked_only_ood = bs._maximin_candidate(
+        narrow_enc, narrow_problem, np.random.default_rng(3),
+        {out_of_domain}, [out_of_domain], full)
+    assert picked_only_ood in full
+
+    # Global maximin exploration and surrogate fitting both ignore out-of-domain
+    # rows, blocked identities, and pending identities.
+    rows = [
+        CandidateRow(route=in_domain_low.route, status="met",
+                     max_tran_ns=in_domain_low.max_tran_ns, delay_late_s=1e-9),
+        CandidateRow(route=out_of_domain.route, status="met",
+                     max_tran_ns=out_of_domain.max_tran_ns, delay_late_s=0.8e-9),
+    ]
+    refs = {"delay": 1e-9}
+    surrogate = bs.MetricSurrogates(narrow_enc)
+    surrogate.fit(narrow_problem, rows, refs, in_domain_low, [out_of_domain])
+    chosen = bs._global_explore_candidate(
+        narrow_enc, narrow_problem, type("Run", (), {"rows": rows, "refs": refs})(),
+        surrogate, np.random.default_rng(3), {in_domain_low, out_of_domain},
+        full, "maximin")
+    assert chosen == in_domain_high

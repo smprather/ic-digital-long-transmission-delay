@@ -701,7 +701,15 @@ class MetricSurrogates:
         domain_rows = [row for row in rows
                        if optimize.in_domain(problem, row.route, row.max_tran_ns)]
         feasible = [row for row in domain_rows if row.feasible]
-        X_pending = self._encode_pending(pending)
+        domain_pending = [
+            item for item in pending
+            if optimize.in_domain(
+                problem,
+                (item.identity if hasattr(item, "identity") else item).route,
+                (item.identity if hasattr(item, "identity") else item).max_tran_ns,
+            )
+        ]
+        X_pending = self._encode_pending(domain_pending)
         self.metric_gps = {}
         for metric in METRICS:
             pairs = []
@@ -1187,6 +1195,8 @@ def _maximin_candidate(encoding: Encoding, problem: Problem,
     for item in references:
         identity = item.identity if hasattr(item, "identity") else item
         if identity in seen_refs:
+            continue
+        if not optimize.in_domain(problem, identity.route, identity.max_tran_ns):
             continue
         seen_refs.add(identity)
         unique_refs.append(identity)
