@@ -131,6 +131,8 @@ class JobCoordinator(QObject):
             return False
         if job.cancelling or job.token.cancelled:
             return False
+        if job.progress == message:
+            return True
         job.progress = message
         self.progress_changed.emit()
         return True

@@ -272,3 +272,30 @@ def column_value(value: float | None, scale: float, decimals: int = 1) -> str:
 
 def format_multiplier(value: float, decimals: int = 1) -> str:
     return f"{value:.{decimals}f} × min"
+
+
+def format_clock(seconds: float) -> str:
+    """Format elapsed wall time as ``M:SS`` (or ``H:MM:SS`` past one hour)."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def is_unfinished_status(text: str) -> bool:
+    """True when a saved status string represents a run still in progress."""
+    lowered = text.strip().lower()
+    if not lowered:
+        return False
+    terminal_prefixes = (
+        "done",
+        "stopped",
+        "aborted",
+        "error:",
+        "converged",
+        "interrupted run recovered:",
+        "cancelled",
+    )
+    return not lowered.startswith(terminal_prefixes)

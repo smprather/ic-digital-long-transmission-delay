@@ -250,54 +250,52 @@ def test_sweep_tab_grid_and_enlarged_plot_hover(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     qtbot.waitUntil(lambda: "delay_late_s" in tab._painted_names, timeout=5000)
 
-    canvas = tab.plot_canvases["delay_late_s"]
-    canvas.draw()
-    hover = tab._plot_hovers["delay_late_s"]
-    assert len(hover._points) == 3
+    panel = tab.plot_panels["delay_late_s"]
+    assert len(panel._plotted) == 3
 
     # Moving onto the middle marker shows the hover card with its X & Y values.
-    px, py = _marker_px(hover, 1)
-    hover._on_motion(SimpleNamespace(x=px, y=py, button=None))
+    scene_pos = panel._marker_scene_pos(panel._plotted[1])
+    vp_pos = panel.plot.mapFromScene(scene_pos)
+    panel._update_hover(vp_pos.toPointF())
     assert tab._hover_card.isVisible()
-    assert len(hover.hovered_points()) == 1
-    assert hover.hovered_points()[0].point.point.x == pytest.approx(2000.0)
+    assert len(panel._hovered) == 1
+    assert panel._plotted[panel._hovered[0]].point.point.x == pytest.approx(2000.0)
     card_text = tab._hover_card.text()
     assert "2000" in card_text or "2 mm" in card_text
     assert "Stages" in card_text
 
     # Moving far away hides the hover card.
-    hover._on_motion(SimpleNamespace(x=0.0, y=0.0, button=None))
+    panel._update_hover(panel.plot.mapFromScene(scene_pos + type(scene_pos)(2000.0, 2000.0)).toPointF())
     assert not tab._hover_card.isVisible()
-    assert hover.hovered_points() == ()
+    assert panel._hovered == ()
 
-    # Leaving the figure hides an active card.
-    hover._on_motion(SimpleNamespace(x=px, y=py, button=None))
+    # Leaving the panel hides an active card.
+    panel._update_hover(vp_pos.toPointF())
     assert tab._hover_card.isVisible()
-    hover._on_leave()
+    panel.hide_card()
     assert not tab._hover_card.isVisible()
 
     # Switching hover to a second plot is not clobbered by a leave from the first.
-    canvas2 = tab.plot_canvases["n_stages"]
-    canvas2.draw()
-    hover2 = tab._plot_hovers["n_stages"]
-    px2, py2 = _marker_px(hover2, 0)
-    hover._on_motion(SimpleNamespace(x=px, y=py, button=None))
-    hover2._on_motion(SimpleNamespace(x=px2, y=py2, button=None))
-    hover._on_leave()
+    panel2 = tab.plot_panels["n_stages"]
+    scene_pos2 = panel2._marker_scene_pos(panel2._plotted[0])
+    vp_pos2 = panel2.plot.mapFromScene(scene_pos2)
+    panel._update_hover(vp_pos.toPointF())
+    panel2._update_hover(vp_pos2.toPointF())
+    panel.hide_card()
     assert tab._hover_card.isVisible()
-    assert tab._hover_card._owner is hover2
-    hover2._on_leave()
+    assert tab._hover_card._owner is panel2
+    panel2.hide_card()
     assert not tab._hover_card.isVisible()
 
     # Enlarged dialog also supports hover independently.
     dialog = tab.enlarge("delay_late_s")
-    qtbot.waitUntil(lambda: len(dialog._sweep_hover._points) == 3, timeout=5000)
-    dhover = dialog._sweep_hover
-    dhover.canvas.draw()
-    dpx, dpy = _marker_px(dhover, 2)
-    dhover._on_motion(SimpleNamespace(x=dpx, y=dpy, button=None))
-    assert dhover.card.isVisible()
-    assert dhover.hovered_points()[0].point.point.x == pytest.approx(3000.0)
+    qtbot.waitUntil(lambda: len(dialog.panel._plotted) == 3, timeout=5000)
+    dpanel = dialog.panel
+    d_scene = dpanel._marker_scene_pos(dpanel._plotted[2])
+    d_vp = dpanel.plot.mapFromScene(d_scene)
+    dpanel._update_hover(d_vp.toPointF())
+    assert dpanel.hover_card.isVisible()
+    assert dpanel._plotted[dpanel._hovered[0]].point.point.x == pytest.approx(3000.0)
     dialog.close()
 
 

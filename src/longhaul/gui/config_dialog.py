@@ -4,7 +4,8 @@ import math
 import os
 from collections.abc import Mapping
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,12 +19,15 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, arrange
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, SWEEP_COLUMN_IDS, arrange
 from longhaul.config import (
     DEFAULT_MESH,
     REDUCE_ALGORITHMS,
@@ -36,6 +40,153 @@ from longhaul.config import (
 from longhaul.config_update import update_reduce_settings
 from longhaul.errors import ConfigError
 from longhaul.gui.editor import editor_tooltip, open_in_editor
+from longhaul.gui.theme import current_theme
+
+_HANDLE_WIDTH = 28
+
+
+class _ColumnGripDelegate(QStyledItemDelegate):
+    """Draw a 6-dot drag grip handle on the right edge of each column row."""
+
+    def __init__(self, list_widget: _ColumnListWidget) -> None:
+        super().__init__(list_widget)
+        self._list = list_widget
+
+    def paint(self, painter: QPainter | None, option: QStyleOptionViewItem, index) -> None:
+        if painter is None:
+            return
+        full_rect = option.rect
+        text_option = QStyleOptionViewItem(option)
+        text_option.rect = full_rect.adjusted(0, 0, -_HANDLE_WIDTH, 0)
+        super().paint(painter, text_option, index)
+
+        handle_rect = QRect(
+            full_rect.right() - _HANDLE_WIDTH + 1,
+            full_rect.top(),
+            _HANDLE_WIDTH,
+            full_rect.height(),
+        )
+        theme = current_theme()
+        hovered = (index.row() == self._list._hover_handle_row)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        color = QColor(theme.ink if (hovered or selected) else theme.muted)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        cx = handle_rect.center().x()
+        cy = handle_rect.center().y()
+        for dx in (-3.0, 3.0):
+            for dy in (-4.5, 0.0, 4.5):
+                painter.drawEllipse(round(cx + dx - 1.5), round(cy + dy - 1.5), 3, 3)
+        painter.restore()
+
+
+class _ColumnListWidget(QListWidget):
+    """Checklist whose rows reorder strictly by dragging the right-side grip handle."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hover_handle_row = -1
+        self._dragging_handle = False
+        self.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        viewport = self.viewport()
+        assert viewport is not None
+        viewport.setMouseTracking(True)
+        viewport.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setItemDelegate(_ColumnGripDelegate(self))
+
+    def handle_rect(self, row: int) -> QRect:
+        """Rect of the right-side drag handle for ``row``, in viewport coordinates."""
+        index = self.model().index(row, 0) if self.model() is not None else None
+        if index is None or not index.isValid():
+            return QRect()
+        rect = self.visualRect(index)
+        if not rect.isValid():
+            return QRect()
+        return QRect(
+            rect.right() - _HANDLE_WIDTH + 1,
+            rect.top(),
+            _HANDLE_WIDTH,
+            rect.height(),
+        )
+
+    def _row_at_handle(self, pos: QPoint) -> int:
+        index = self.indexAt(pos)
+        if not index.isValid():
+            return -1
+        rect = self.visualRect(index)
+        if rect.right() - _HANDLE_WIDTH + 1 <= pos.x() <= rect.right():
+            return index.row()
+        return -1
+
+    def _set_cursor_for(self, pos: QPoint) -> None:
+        viewport = self.viewport()
+        if viewport is None:
+            return
+        row = self._row_at_handle(pos)
+        if row != self._hover_handle_row:
+            self._hover_handle_row = row
+            viewport.update()
+        if self._dragging_handle:
+            viewport.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif row >= 0:
+            viewport.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            viewport.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def mouseMoveEvent(self, event) -> None:
+        self._set_cursor_for(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_handle_row != -1:
+            self._hover_handle_row = -1
+            viewport = self.viewport()
+            if viewport is not None:
+                viewport.update()
+        if not self._dragging_handle:
+            viewport = self.viewport()
+            if viewport is not None:
+                viewport.setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        pos = event.position().toPoint()
+        on_handle = (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._row_at_handle(pos) >= 0
+        )
+        self._dragging_handle = on_handle
+        self._set_cursor_for(pos)
+        super().mousePressEvent(event)
+
+    def startDrag(self, supportedActions) -> None:
+        if not self._dragging_handle:
+            return
+        try:
+            super().startDrag(supportedActions)
+        finally:
+            self._dragging_handle = False
+            viewport = self.viewport()
+            if viewport is not None:
+                pos = viewport.mapFromGlobal(viewport.cursor().pos())
+                self._set_cursor_for(pos)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._dragging_handle = False
+        super().mouseReleaseEvent(event)
+        self._set_cursor_for(event.position().toPoint())
+
+    def dropEvent(self, event) -> None:
+        self._dragging_handle = False
+        super().dropEvent(event)
+        self._set_cursor_for(event.position().toPoint())
 
 _ALGO_LABELS = {
     "none": "none (full unreduced RC netlist)",
@@ -371,32 +522,40 @@ class ExecutionSettingsPage(QScrollArea):
 
 
 class OptimizeTablePage(QWidget):
-    """Settings page for `[gui]` Optimize results table columns."""
+    """Settings page for `[gui]` Optimize or Sweep results table columns."""
 
     edited = pyqtSignal()
 
-    HINT = "Drag to reorder; uncheck to hide. Rank is always first."
+    HINT = "Drag the handle on the right to reorder; uncheck to hide. Rank is always first."
 
-    def __init__(self, cfg: Config, parent: QWidget | None = None,
-                 labels: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        parent: QWidget | None = None,
+        labels: Mapping[str, str] | None = None,
+        *,
+        column_ids: tuple[str, ...] = OPTIMIZE_COLUMN_IDS,
+        order_key: str = "optimize_column_order",
+        hidden_key: str = "optimize_hidden_columns",
+        table_name: str = "Optimize",
+        hint: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self._loading = False
         self._labels: dict[str, str] = dict(labels or {})
+        self._column_ids = column_ids
+        self._order_key = order_key
+        self._hidden_key = hidden_key
         layout = QVBoxLayout(self)
-        intro = QLabel("Choose which columns the <b>Optimize</b> results table "
-                       "shows, and their order.")
+        intro = QLabel(
+            f"Choose which columns the <b>{table_name}</b> results table "
+            "shows, and their order."
+        )
         intro.setWordWrap(True)
         layout.addWidget(intro)
-        self.list = QListWidget(self)
-        self.list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
-        self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
-        self.list.setCursor(Qt.CursorShape.OpenHandCursor)
-        viewport = self.list.viewport()
-        assert viewport is not None
-        viewport.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.list = _ColumnListWidget(self)
         layout.addWidget(self.list, 1)
-        self.hint_label = QLabel(self.HINT)
+        self.hint_label = QLabel(self.HINT if hint is None else hint)
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
         self.load_from(cfg, labels)
@@ -437,8 +596,8 @@ class OptimizeTablePage(QWidget):
             self.list.blockSignals(True)
             self.list.clear()
             order, hidden = arrange(
-                OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
-                cfg.optimize_column_order, cfg.optimize_hidden_columns)
+                self._column_ids, self._column_ids,
+                getattr(cfg, self._order_key), getattr(cfg, self._hidden_key))
             hidden = set(hidden)
             if order and not (set(order) - hidden):
                 hidden.discard(order[0])
@@ -468,8 +627,8 @@ class OptimizeTablePage(QWidget):
             if item.checkState() != Qt.CheckState.Checked:
                 hidden.append(key)
         return {
-            "optimize_column_order": order,
-            "optimize_hidden_columns": hidden,
+            self._order_key: order,
+            self._hidden_key: hidden,
         }
 
 
@@ -480,7 +639,8 @@ class ConfigDialog(QDialog):
 
     def __init__(self, parent, *, cfg: Config,
                  on_apply=None, on_validate=None,
-                 column_labels=None) -> None:
+                 column_labels=None,
+                 sweep_column_labels=None) -> None:
         super().__init__(parent)
         self.setObjectName("configDialog")
         self.setModal(False)
@@ -490,6 +650,7 @@ class ConfigDialog(QDialog):
         self._on_apply = on_apply
         self._on_validate = on_validate
         self._column_labels = column_labels
+        self._sweep_column_labels = sweep_column_labels
 
         layout = QVBoxLayout(self)
         path_row = QHBoxLayout()
@@ -569,6 +730,16 @@ class ConfigDialog(QDialog):
         self.optimize_table_page = OptimizeTablePage(
             cfg, self, labels=self._column_label_map())
         self.tabs.addTab(self.optimize_table_page, "Optimize Table")
+        self.sweep_table_page = OptimizeTablePage(
+            cfg, self,
+            labels=self._sweep_column_label_map(),
+            column_ids=SWEEP_COLUMN_IDS,
+            order_key="sweep_column_order",
+            hidden_key="sweep_hidden_columns",
+            table_name="Sweep",
+            hint="Drag the handle on the right to reorder; uncheck to hide. # is always first.",
+        )
+        self.tabs.addTab(self.sweep_table_page, "Sweep Table")
         layout.addWidget(self.tabs, 1)
 
         self.status_label = QLabel("")
@@ -606,6 +777,7 @@ class ConfigDialog(QDialog):
         self.reduce_page.edited.connect(self._clear_status)
         self.execution_page.edited.connect(self._clear_status)
         self.optimize_table_page.edited.connect(self._clear_status)
+        self.sweep_table_page.edited.connect(self._clear_status)
         self.probe_window_edit.textChanged.connect(self._clear_status)
         for edit in (self.stimulus_ramp_edit, self.max_tran_range_low_edit,
                      self.max_tran_range_high_edit, self.mesh_edit,
@@ -618,6 +790,13 @@ class ConfigDialog(QDialog):
             return dict(self._column_labels())
         if isinstance(self._column_labels, Mapping):
             return dict(self._column_labels)
+        return {}
+
+    def _sweep_column_label_map(self) -> dict[str, str]:
+        if callable(self._sweep_column_labels):
+            return dict(self._sweep_column_labels())
+        if isinstance(self._sweep_column_labels, Mapping):
+            return dict(self._sweep_column_labels)
         return {}
 
     def _refresh_save_enabled(self) -> None:
@@ -661,13 +840,15 @@ class ConfigDialog(QDialog):
         self.tran_step_divisor_edit.setText(f"{cfg.tran_step_divisor.default:g}")
         self.mesh_rc_fraction_edit.setText(f"{cfg.mesh_rc_fraction.default:g}")
         self.optimize_table_page.load_from(cfg, self._column_label_map())
+        self.sweep_table_page.load_from(cfg, self._sweep_column_label_map())
         self._refresh_save_enabled()
 
     def refresh_columns_from(self, cfg: Config) -> None:
-        """Reload only the Optimize Table page, keeping other tabs' edits."""
+        """Reload only the table column pages, keeping other tabs' edits."""
         self._cfg = cfg
         self.path_label.setText(f"Config file: {cfg.path}")
         self.optimize_table_page.load_from(cfg, self._column_label_map())
+        self.sweep_table_page.load_from(cfg, self._sweep_column_label_map())
         self._refresh_save_enabled()
 
     def _reset(self) -> None:
@@ -742,6 +923,7 @@ class ConfigDialog(QDialog):
                 f"between 0 and 1, got {fraction!r}")
         return {**self.reduce_page.values(), **self.execution_page.values(),
                 **self.optimize_table_page.values(),
+                **self.sweep_table_page.values(),
                 "probe_window": probe_window,
                 "stimulus_ramp_ns": stimulus_ramp,
                 "max_tran_range_ns": (low, high),
@@ -790,6 +972,8 @@ class ConfigDialog(QDialog):
                 execution_lsf=values["execution_lsf"],
                 optimize_column_order=values["optimize_column_order"],
                 optimize_hidden_columns=values["optimize_hidden_columns"],
+                sweep_column_order=values["sweep_column_order"],
+                sweep_hidden_columns=values["sweep_hidden_columns"],
             )
             self._apply_settings(values)
         except (ConfigError, OSError, ValueError) as exc:

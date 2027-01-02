@@ -7,7 +7,6 @@ from dataclasses import replace
 
 import pytest
 from helpers import canned_result, fake_solve, fake_sweep_solve, fake_tech, keep_alive
-from matplotlib.backend_bases import MouseEvent
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog
 from test_gui import make_fake
@@ -37,12 +36,12 @@ def test_the_window_has_solve_and_sweep_tabs(win):
 def test_sweep_plot_surfaces_are_dark_before_any_results(win):
     tab = win.sweep_tab
     tab.refresh_plots()
-    name, canvas = next(iter(tab.plot_canvases.items()))
+    name, panel = next(iter(tab.plot_panels.items()))
     dialog = tab.enlarge(name)
     try:
-        assert max(canvas.figure.get_facecolor()[:3]) < 0.25
-        enlarged = dialog.layout().itemAt(0).widget()
-        assert enlarged.figure.get_facecolor() == canvas.figure.get_facecolor()
+        bg = panel.plot.backgroundBrush().color()
+        assert max(bg.redF(), bg.greenF(), bg.blueF()) < 0.25
+        assert dialog.panel.plot.backgroundBrush().color() == bg
     finally:
         dialog.close()
 
@@ -423,9 +422,9 @@ def test_run_streams_points_into_the_plots(win, qtbot):
     configure(tab)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert len(tab.points) == 6 and tab.status_label.text().startswith("done: 6 points")
-    ax = tab.plot_canvases["delay_base_s"].figure.axes[0]
-    assert [a for a in ax.get_children() if a.get_gid() == "curve:1"]
+    assert len(tab.points) == 6 and tab.status_label.text().startswith("Done: 6 points finished")
+    assert tab.plot_panels["delay_base_s"].has_data()
+    assert len(tab.plot_panels["delay_base_s"]._plotted) == 6
     (run,) = (win.tech.cache_dir / "sweeps").iterdir()
     assert len((run / "points.csv").read_text().splitlines()) == 7
 
@@ -454,14 +453,43 @@ def test_running_status_counts_active_simulations(qtbot, pdk, tmp_path):
     try:
         assert started.wait(5)
         qtbot.waitUntil(
-            lambda: w.sweep_tab.status_label.text() == (
-                "running: 0 of 6 points · 2/2 simulations"),
+            lambda: w.sweep_tab.status_label.text().startswith(
+                "0 of 6 finished · 2 of 2 ngspice jobs running · "),
             timeout=5000)
         job = w.jobs.job("sweep")
-        assert job is not None and job.progress == "0 of 6 points · 2/2 simulations"
+        assert job is not None and job.progress == (
+            "0 of 6 finished · 2 of 2 ngspice jobs running")
     finally:
         release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+
+
+def test_running_status_throttles_to_at_most_once_per_second(qtbot, pdk, tmp_path):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.sweep_tab
+    tab._total = 10
+    tab._capacity = 4
+    tab._last_status_at = 0.0
+    repaints = []
+    orig = tab.status_label.setText
+    tab.status_label.setText = lambda t: (repaints.append(t), orig(t))  # type: ignore[method-assign]
+
+    tab._simulations = 1
+    tab._set_running_status()
+    assert len(repaints) == 1
+    # Rapid burst inside 1 second is suppressed and deferred to _status_timer.
+    for sims in (2, 3, 4):
+        tab._simulations = sims
+        tab._set_running_status()
+    assert len(repaints) == 1
+    assert tab._status_timer.isActive()
+    # Once >= 1 second has elapsed, the flush updates once with the latest value.
+    tab._last_status_at -= 1.05
+    tab._status_timer.stop()
+    tab._set_running_status()
+    assert len(repaints) == 2
+    assert "4 of 4 ngspice jobs running" in repaints[-1]
 
 
 def test_stop_kills_an_in_flight_simulation(qtbot, pdk, tmp_path):
@@ -490,7 +518,7 @@ def test_stop_kills_an_in_flight_simulation(qtbot, pdk, tmp_path):
     w.cancel_button.click()
     assert cancelled.wait(2), "the in-flight simulation did not see its cancel token set"
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
-    assert w.sweep_tab.status_label.text().startswith("stopped after 0")
+    assert w.sweep_tab.status_label.text().startswith("Stopped after 0 of 6 finished")
 
 
 def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
@@ -507,7 +535,7 @@ def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert [p.status for p in w.sweep_tab.points][:2] == ["met", "met"]
-    assert w.sweep_tab.status_label.text() == "stopped after 2 of 6 points"
+    assert w.sweep_tab.status_label.text().startswith("Stopped after 2 of 6 finished")
 
 
 def test_the_main_tab_solves_during_a_sweep(qtbot, pdk, tmp_path):
@@ -703,33 +731,20 @@ def test_closing_the_window_mid_sweep_cancels_it(qtbot, pdk, tmp_path):
     assert worker.isFinished() and worker.token.cancelled
 
 
-def test_enlarged_plot_applies_constrained_layout_once_shown(win, qtbot):
-    import warnings
-
-    from matplotlib.layout_engine import ConstrainedLayoutEngine
-
+def test_enlarged_plot_renders_with_legend_and_selection(win, qtbot):
     win.show()
     win.main_tabs.setCurrentIndex(1)
     configure(win.sweep_tab)
     win.sweep_tab.add_metric("n_stages")
     win.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
-    name = "n_stages"
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        dialog = win.sweep_tab.enlarge(name)
-        qtbot.waitUntil(
-            lambda: isinstance(dialog.layout().itemAt(0).widget()
-                               .figure.get_layout_engine(),
-                               ConstrainedLayoutEngine),
-            timeout=5000)
-    assert not [w for w in caught if "constrained_layout" in str(w.message)]
+    dialog = win.sweep_tab.enlarge("n_stages")
+    assert dialog.panel.has_data()
+    assert dialog.legend.isVisible()
     dialog.close()
 
 
 def test_sweep_finished_on_a_hidden_tab_redraws_when_shown(win, qtbot):
-    from matplotlib.layout_engine import ConstrainedLayoutEngine
-
     win.show()
     win.main_tabs.setCurrentIndex(1)
     configure(win.sweep_tab)
@@ -740,28 +755,32 @@ def test_sweep_finished_on_a_hidden_tab_redraws_when_shown(win, qtbot):
 
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-
-    def all_constrained():
-        figures = [c.figure for c in tab.plot_canvases.values()]
-        figures.append(tab.legend_figure)
-        return bool(tab.plot_canvases) and all(
-            isinstance(f.get_layout_engine(), ConstrainedLayoutEngine)
-            for f in figures)
-
-    qtbot.waitUntil(all_constrained, timeout=5000)
+    qtbot.waitUntil(
+        lambda: bool(tab.plot_panels) and all(p.has_data() for p in tab.plot_panels.values()),
+        timeout=5000,
+    )
     assert not tab._plots_dirty
 
 
-def test_clicking_a_plot_enlarges_it(win, qtbot):
+def test_clicking_a_plot_point_selects_row_and_highlights_all_panels(win, qtbot):
+    win.show()
     win.main_tabs.setCurrentIndex(1)
     configure(win.sweep_tab)
     win.sweep_tab.add_metric("n_stages")
     win.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
-    canvas = win.sweep_tab.plot_canvases["n_stages"]
-    MouseEvent("button_press_event", canvas, 10, 10, button=1)._process()
-    dialog = win.sweep_tab.findChild(QDialog)
-    assert dialog is not None and dialog.isVisible()
+    tab = win.sweep_tab
+    target = tab.points[0]
+    dialog = tab.enlarge("n_stages")
+    try:
+        tab.plot_panels["n_stages"].pointClicked.emit(target)
+        selected = tab.results_table.selected_point()
+        assert selected is not None
+        assert selected.point == target.point
+        for panel in (*tab.plot_panels.values(), dialog.panel):
+            assert len(panel._selection_ring.getData()[0]) == 1
+    finally:
+        dialog.close()
 
 
 def test_export_writes_pngs_csv_and_html(win, qtbot, tmp_path):
@@ -926,7 +945,7 @@ def test_metrics_are_added_one_at_a_time(win):
     tab.add_metric("n_stages")
     tab.add_metric("n_stages")
     assert tab.chosen_metrics() == ("delay_base_s", "n_stages")
-    assert set(tab.plot_canvases) == {"delay_base_s", "n_stages"}
+    assert set(tab.plot_panels) == {"delay_base_s", "n_stages"}
 
 
 def test_grouping_sits_behind_the_first_axis(win):
@@ -1105,7 +1124,7 @@ def test_editing_the_draft_cannot_relabel_or_export_the_run_as_current(win, qtbo
     tab.set_max_points(9)
     assert not tab.run_is_current
     assert "draft" in tab.draft_label.text().lower()
-    assert tab.status_label.text().startswith("done: 6 points")
+    assert tab.status_label.text().startswith("Done: 6 points finished")
     tab.export_to(tmp_path / "exp")
     exported = load_sweep(tmp_path / "exp" / "sweep.toml")
     assert exported.max_points == 6
@@ -1151,9 +1170,8 @@ def test_failed_sweep_worker_restores_the_previous_plots(win, qtbot, tmp_path, m
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert "cannot write manifest" in tab.status_label.text()
     assert tab.last_run is good
-    assert tuple(tab.plot_canvases) == ("n_stages",)
-    ax = tab.plot_canvases["n_stages"].figure.axes[0]
-    assert [a for a in ax.get_children() if a.get_gid() == "curve:1"]
+    assert tuple(tab.plot_panels) == ("n_stages",)
+    assert tab.plot_panels["n_stages"].has_data()
     tab.export_to(tmp_path / "export")
     assert load_sweep(tmp_path / "export" / "sweep.toml").outputs == good.spec.outputs
 
@@ -1188,9 +1206,9 @@ def test_the_plot_grid_fits_the_window_width_with_four_metrics(win, qtbot):
         tab.add_metric(name)
     tab.refresh_plots()
     qtbot.wait(50)
-    assert len(tab.plot_canvases) == 4
+    assert len(tab.plot_panels) == 4
     assert tab.plot_columns() == 2
-    assert min(c.width() for c in tab.plot_canvases.values()) >= MIN_PLOT_WIDTH
+    assert min(c.width() for c in tab.plot_panels.values()) >= MIN_PLOT_WIDTH
     assert tab.plot_grid_width() <= tab.plot_viewport_width() + 1
 
 
@@ -1201,13 +1219,13 @@ def test_adding_a_second_metric_redistributes_plot_width_evenly(win, qtbot):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     tab.refresh_plots()
-    first = next(iter(tab.plot_canvases.values()))
+    first = next(iter(tab.plot_panels.values()))
     qtbot.waitUntil(lambda: first.width() > 2 * MIN_PLOT_WIDTH)
 
     tab.add_metric("ir_drop_pct")
-    assert len(tab.plot_canvases) == 2
+    assert len(tab.plot_panels) == 2
     assert tab.plot_columns() == 2
-    second = tab.plot_canvases["ir_drop_pct"]
+    second = tab.plot_panels["ir_drop_pct"]
     qtbot.waitUntil(lambda: first.width() + second.width() <= tab.plot_viewport_width())
     assert abs(first.width() - second.width()) <= 1
 
@@ -1216,7 +1234,7 @@ def test_adding_a_second_metric_redistributes_plot_width_evenly(win, qtbot):
         if item.data(Qt.ItemDataRole.UserRole) == "ir_drop_pct":
             item.setCheckState(Qt.CheckState.Unchecked)
             break
-    assert len(tab.plot_canvases) == 1
+    assert len(tab.plot_panels) == 1
     qtbot.waitUntil(lambda: first.width() > 2 * MIN_PLOT_WIDTH)
 
 
@@ -1224,10 +1242,10 @@ def test_the_legend_takes_no_space_until_there_is_something_to_say(win, qtbot):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     configure(tab)
-    assert tab.legend_canvas.isHidden()
+    assert tab.legend_widget.isHidden()
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert not tab.legend_canvas.isHidden()
+    assert not tab.legend_widget.isHidden()
 
 
 def test_enlarge_is_an_explicit_action_that_keeps_the_output_name(win, qtbot):
@@ -1263,8 +1281,8 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
     qtbot.waitUntil(lambda: not tab.running and w.solve_state == "met", timeout=5000)
     qtbot.wait(50)
     assert len(calls) == 6
-    assert tuple(tab.plot_canvases) == ("delay_base_s",)
-    delay_canvas = tab.plot_canvases["delay_base_s"]
+    assert tuple(tab.plot_panels) == ("delay_base_s",)
+    delay_panel = tab.plot_panels["delay_base_s"]
     geometry_before = tab.geometry_label.text()
     preview_before = tab.preview_label.text()
     count_before = tab.point_count_label.text()
@@ -1287,11 +1305,10 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
 
     assert len(calls) == 6
     assert not tab.running
-    assert tuple(tab.plot_canvases) == ("delay_base_s", "delay_per_um_s", "n_stages")
-    assert tab.plot_canvases["delay_base_s"] is delay_canvas
+    assert tuple(tab.plot_panels) == ("delay_base_s", "delay_per_um_s", "n_stages")
+    assert tab.plot_panels["delay_base_s"] is delay_panel
     for name in ("delay_base_s", "delay_per_um_s", "n_stages"):
-        ax = tab.plot_canvases[name].figure.axes[0]
-        assert [a for a in ax.get_children() if a.get_gid() == "curve:1"], name
+        assert tab.plot_panels[name].has_data(), name
     assert tab.run_is_current and tab.draft_label.text() == ""
     assert tab.geometry_label.text() == geometry_before
     assert tab.preview_label.text() == preview_before
@@ -1312,10 +1329,10 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
     # Unchecking all metrics hides plots and legend; re-checking restores immediately.
     for i in range(tab.outputs_list.count()):
         tab.outputs_list.item(i).setCheckState(Qt.CheckState.Unchecked)
-    assert tab.plot_canvases == {}
+    assert tab.plot_panels == {}
     assert not tab.enlarge_button.isEnabled()
     assert not tab.enlarge_combo.isEnabled()
-    assert tab.legend_canvas.isHidden()
+    assert tab.legend_widget.isHidden()
     assert not tab.plot_hint.isHidden()
     assert tab.geometry_label.text() == geometry_before
     assert tab.preview_label.text() == preview_before
@@ -1326,11 +1343,10 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
 
     tab.add_metric("delay_late_s")
     qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
-    assert tuple(tab.plot_canvases) == ("delay_late_s",)
+    assert tuple(tab.plot_panels) == ("delay_late_s",)
     assert tab.enlarge_button.isEnabled()
-    assert not tab.legend_canvas.isHidden()
-    ax = tab.plot_canvases["delay_late_s"].figure.axes[0]
-    assert [a for a in ax.get_children() if a.get_gid() == "curve:1"]
+    assert not tab.legend_widget.isHidden()
+    assert tab.plot_panels["delay_late_s"].has_data()
     assert len(calls) == 6
 
 
@@ -1347,14 +1363,13 @@ def test_adding_metric_while_running_is_included_at_completion(qtbot, pdk, tmp_p
     qtbot.waitUntil(lambda: len(tab.points) == 2, timeout=5000)
 
     tab.add_metric("n_stages")
-    assert tuple(tab.plot_canvases) == ("delay_base_s", "n_stages")
+    assert tuple(tab.plot_panels) == ("delay_base_s", "n_stages")
 
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tuple(tab.plot_canvases) == ("delay_base_s", "n_stages")
+    assert tuple(tab.plot_panels) == ("delay_base_s", "n_stages")
     for name in ("delay_base_s", "n_stages"):
-        ax = tab.plot_canvases[name].figure.axes[0]
-        assert [a for a in ax.get_children() if a.get_gid() == "curve:1"], name
+        assert tab.plot_panels[name].has_data(), name
 
 
 def test_added_metrics_after_sweep_survive_capture_and_restore(qtbot, pdk, tmp_path):
@@ -1376,11 +1391,10 @@ def test_added_metrics_after_sweep_survive_capture_and_restore(qtbot, pdk, tmp_p
     w2.sweep_tab.restore_state(state)
     tab2 = w2.sweep_tab
     assert tab2.chosen_metrics() == ("delay_base_s", "n_stages")
-    assert tuple(tab2.plot_canvases) == ("delay_base_s", "n_stages")
+    assert tuple(tab2.plot_panels) == ("delay_base_s", "n_stages")
     assert tab2.run_is_current and tab2.draft_label.text() == ""
     for name in ("delay_base_s", "n_stages"):
-        ax = tab2.plot_canvases[name].figure.axes[0]
-        assert [a for a in ax.get_children() if a.get_gid() == "curve:1"], name
+        assert tab2.plot_panels[name].has_data(), name
 
 
 def test_a_preview_for_an_older_revision_is_discarded(win, qtbot):
@@ -1559,7 +1573,7 @@ def test_cancelling_a_run_during_estimation_keeps_the_previous_run(win, qtbot, m
     finally:
         finished.set()
         qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.status_label.text().startswith("stopped after 0")
+    assert tab.status_label.text().startswith("Stopped after 0 of 6 finished")
     assert tab.last_run is previous
 
 
@@ -1832,7 +1846,7 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     tab = w.sweep_tab
     w.cancel_button.click()
     # Feedback is synchronous with the click, while the worker still drains.
-    assert tab.status_label.text().startswith("stopping")
+    assert tab.status_label.text().startswith("Stopping…")
     assert not tab._redraw_timer.isActive()
     assert not w.cancel_button.isEnabled()
     assert w.cancel_button.text() == "Stopping…"
@@ -1840,7 +1854,7 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
-    assert tab.status_label.text() == "stopped after 2 of 6 points"
+    assert tab.status_label.text().startswith("Stopped after 2 of 6 finished")
 
 
 def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
@@ -1848,11 +1862,11 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     tab = w.sweep_tab
     w.cancel_button.click()
     # The tab owned by the stopped job hears about it too, synchronously.
-    assert tab.status_label.text().startswith("stopping")
+    assert tab.status_label.text().startswith("Stopping…")
     assert not tab._redraw_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.status_label.text() == "stopped after 2 of 6 points"
+    assert tab.status_label.text().startswith("Stopped after 2 of 6 finished")
 
 
 def test_abort_on_failure_shows_the_status(qtbot, pdk, tmp_path):
@@ -1874,7 +1888,7 @@ def test_abort_on_failure_shows_the_status(qtbot, pdk, tmp_path):
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     text = w.sweep_tab.status_label.text()
-    assert text.startswith("aborted at the first failure after 2 of 6 points:")
+    assert text.startswith("Stopped on first failure after 2 of 6 finished:")
     assert "boom" in text
     assert len(w.sweep_tab.points) == 2
 
@@ -1979,47 +1993,8 @@ def test_vdd_boost_is_a_sweep_axis_and_an_editable_fixed(win):
     assert "extrapolat" not in text.lower()
 
 
-def test_a_collapsed_canvas_never_spins_the_flush_timer(win, qtbot):
-    from matplotlib.layout_engine import ConstrainedLayoutEngine
-
-    win.show()
-    win.main_tabs.setCurrentIndex(1)
-    configure(win.sweep_tab)
-    win.sweep_tab.run_button.click()
-    qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
-    tab = win.sweep_tab
-    canvas = next(iter(tab.plot_canvases.values()))
-    canvas.setMinimumSize(0, 0)
-    canvas.resize(0, 200)
-    assert canvas.width() == 0
-
-    redraws = []
-    real_redraw = tab._redraw
-
-    def counting_redraw():
-        redraws.append(1)
-        real_redraw()
-
-    tab._redraw = counting_redraw
-    tab._redraw()
-    assert tab._plots_dirty
-    for _ in range(5):
-        qtbot.wait(20)
-    assert not tab._flush_scheduled
-    settled = len(redraws)
-    assert settled <= 2, f"the flush timer spun _redraw {settled} times"
-    qtbot.wait(100)
-    assert len(redraws) == settled, "the flush timer kept spinning _redraw"
-    assert not tab._flush_scheduled
-
-    canvas.resize(400, 300)
-    qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
-    assert isinstance(canvas.figure.get_layout_engine(),
-                      ConstrainedLayoutEngine)
-
-
-def test_enlarge_closed_before_its_deferred_paint_does_not_raise(win, qtbot):
-    from PyQt6.QtCore import QEvent, QTimer
+def test_enlarge_dialog_cleans_up_on_close(win, qtbot):
+    from PyQt6.QtCore import QEvent
     from PyQt6.QtWidgets import QApplication
 
     win.show()
@@ -2029,18 +2004,52 @@ def test_enlarge_closed_before_its_deferred_paint_does_not_raise(win, qtbot):
     qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
 
     dialog = win.sweep_tab.enlarge("delay_base_s")
-    timers = dialog.findChildren(QTimer)
-    assert timers and all(t.isSingleShot() for t in timers)
+    assert dialog in win.sweep_tab._dialogs
 
     dialog.close()
     dialog.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     QApplication.processEvents()
     qtbot.wait(50)
-    assert dialog not in [d for d, _fig, _name in win.sweep_tab._dialogs]
-    from PyQt6 import sip
+    assert dialog not in win.sweep_tab._dialogs
 
-    assert sip.isdeleted(timers[0])  # destroyed with the dialog, never fired
+
+def test_send_unsolvable_sweep_row_to_solve_tab(qtbot, pdk, tmp_path):
+    def failing_sweep(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        if route.length_um == 2000.0:
+            return replace(
+                canned_result(route, max_tran_ns, sweep_id=sweep_id),
+                status="cannot_meet",
+                n_stages=None,
+                probe=None,
+                error="cannot meet transition limit",
+            )
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=failing_sweep)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    tab = w.sweep_tab
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+    unsolvable = [p for p in tab.points if p.status == "cannot_meet"]
+    assert unsolvable
+    # Simulate user selecting the row in the results table (emits pointSelected -> plot ring).
+    table = tab.results_table.table
+    target_row = next(
+        r for r in range(table.rowCount())
+        if table.item(r, 1) is not None and table.item(r, 1).text() == "cannot_meet"
+    )
+    table.selectRow(target_row)
+    for panel in tab.plot_panels.values():
+        assert len(panel._selection_ring.getData()[0]) == 1
+
+    tab.results_table.solveRequested.emit(unsolvable[0])
+    assert w.main_tabs.currentIndex() == 0
+    assert w.route().length_um == unsolvable[0].route.length_um
 
 
 def test_vdd_boost_label_hides_while_swept_and_clears_when_invalid(win):

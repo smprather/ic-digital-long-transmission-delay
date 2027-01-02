@@ -205,7 +205,7 @@ LEFT_WIDTH = 470
 REFRESH_MS = 400  # the baseline pace at which a burst of waves rebuilds the table and plot
 REMOTE_REFRESH_MS = 1000  # calmer baseline over forwarded/remote X11 displays
 MAX_REFRESH_MS = 2000  # the slowest adaptive pace on a loaded machine
-PROGRESS_MS = 250  # minimum interval between progress-only status_label repaints
+PROGRESS_MS = 1000  # minimum interval between progress-only status_label repaints
 MAX_SHOWN_CHOICES = 6  # a list knob's choice box scrolls past this many rows
 FILTERS = ("Feasible", "Failed", "All")
 RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every row
@@ -2018,6 +2018,9 @@ class OptimizeTab(QWidget):
         self._progress_timer.setSingleShot(True)
         self._progress_timer.setInterval(PROGRESS_MS)
         self._progress_timer.timeout.connect(self._flush_progress)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._on_status_flush)
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(TICK_MS)
         self._tick_timer.timeout.connect(self._on_rate_tick)
@@ -3398,6 +3401,7 @@ class OptimizeTab(QWidget):
             return
         self._refresh_timer.stop()
         self._progress_timer.stop()
+        self._status_timer.stop()
         self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
@@ -3456,7 +3460,7 @@ class OptimizeTab(QWidget):
         self.log_label.setText(format_log_link(worker.log_path))
         self.log_label.setVisible(True)
         self.run_button.setEnabled(False)
-        self._update_running_status()
+        self._update_running_status(force=True)
         self._tick_timer.start()
         worker.start()
         save_state = getattr(self.main, "save_session_state", None)
@@ -3475,12 +3479,15 @@ class OptimizeTab(QWidget):
         overwrite the cancelling state."""
         self._refresh_timer.stop()
         self._progress_timer.stop()
+        self._status_timer.stop()
         self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
         set_running_indicator(self.status_label, True)
+        waiting = (
+            f" · waiting on {self._in_flight}" if self._in_flight > 0 else "")
         self._set_status_text(
-            f"stopping: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
+            f"Stopping… {gui_format.count_noun(len(self.rows), 'point')} done{waiting}")
 
     def refresh_job_limit(self) -> None:
         self.jobs.setPlaceholderText(f"Auto ({default_candidate_jobs(self.tech)})")
@@ -3515,6 +3522,12 @@ class OptimizeTab(QWidget):
         # recomputes the running summary (e.g. the rate) instead of painting
         # that string into the status line.
         self._pending_progress = None
+        worker = self._worker
+        if worker is None or worker.token.cancelled:
+            return
+        self._update_running_status()
+
+    def _on_status_flush(self) -> None:
         worker = self._worker
         if worker is None or worker.token.cancelled:
             return
@@ -3617,11 +3630,11 @@ class OptimizeTab(QWidget):
             worker.on_progress(message)
             self.drain()
 
-    def _running_rate_text(self, now: float | None = None) -> str:
+    def _running_rate_text(self, now: float | None = None) -> str | None:
         current = self._now() if now is None else now
         rate = None if self._rate is None else self._rate.seconds_per_point(current)
         if rate is None:
-            return f"{gui_format.EM_DASH} s/point"
+            return None
         return f"{rate:.1f} s/point"
 
     def _record_weight_change(self, change: WeightChange) -> None:
@@ -3638,17 +3651,26 @@ class OptimizeTab(QWidget):
                 self._problem, weight_changes=tuple(self._weight_changes))
         self._update_weight_apply_button()
 
-    def _update_running_status(self, now: float | None = None) -> None:
+    def _update_running_status(self, now: float | None = None, *, force: bool = False) -> None:
         current = self._now() if now is None else now
         notice = self._weight_notice
+        notice_expired = notice is not None and current >= notice[1]
+        wall = time.monotonic()
+        if not force and not notice_expired and self._last_status_at > 0.0:
+            since = wall - self._last_status_at
+            if since < 1.0:
+                if not self._status_timer.isActive():
+                    self._status_timer.start(max(1, math.ceil((1.0 - since) * 1000)))
+                return
+        self._status_timer.stop()
         if notice is not None and current < notice[1]:
             set_running_indicator(self.status_label, True)
             self._set_status_text(notice[0])
             if self._worker is not None:
                 self.main.jobs.report(
                     self._worker.job.id,
-                    f"{gui_format.count_noun(len(self.rows), 'point')} · "
-                    f"{self._simulations}/{self._capacity} simulations")
+                    f"{gui_format.count_noun(len(self.rows), 'point')} done · "
+                    f"{self._simulations} of {self._capacity} ngspice jobs")
             return
         if notice is not None:
             self._weight_notice = None
@@ -3656,20 +3678,30 @@ class OptimizeTab(QWidget):
         cached = self._cached_points
         cached_part = f" ({cached:,} cached)" if cached else ""
         set_running_indicator(self.status_label, True)
-        self._set_status_text(
-            f"running: {gui_format.count_noun(points, 'point')} solved{cached_part} · "
-            f"{gui_format.count_noun(self._in_flight, 'point')} in flight · "
-            f"{self._simulations}/{self._capacity} simulations · "
-            f"{self._running_rate_text(current)}")
+        if points == 0 and self._in_flight == 0 and self._simulations == 0:
+            status_text = "Starting optimize… (0 points done)"
+            footer_text = "Starting optimize…"
+        else:
+            parts = [f"{gui_format.count_noun(points, 'point')} done{cached_part}"]
+            if self._in_flight > 0:
+                parts.append(f"{self._in_flight} in progress")
+            if self._simulations > 0 or points == 0:
+                parts.append(
+                    f"{self._simulations} of {self._capacity} ngspice jobs running")
+            rate = self._running_rate_text(current)
+            if rate is not None:
+                parts.append(rate)
+            status_text = " · ".join(parts)
+            footer_text = (
+                f"{gui_format.count_noun(points, 'point')} done · "
+                f"{self._simulations} of {self._capacity} ngspice jobs")
+        self._set_status_text(status_text)
         if self._worker is not None:
-            self.main.jobs.report(
-                self._worker.job.id,
-                f"{gui_format.count_noun(points, 'point')} · "
-                f"{self._simulations}/{self._capacity} simulations")
+            self.main.jobs.report(self._worker.job.id, footer_text)
 
     def _cancelled_summary(self, points: int, fresh: int, elapsed: float,
                            slot_part: str | None = None) -> str:
-        parts = [f"stopped: {gui_format.count_noun(points, 'point')} kept"]
+        parts = [f"Stopped: {gui_format.count_noun(points, 'point')} kept"]
         if fresh > 0:
             parts.append(f"{elapsed / fresh:.1f} s/point")
         if slot_part is not None:
@@ -3680,13 +3712,13 @@ class OptimizeTab(QWidget):
         points, cached, fresh = point_counts(result.rows)
         slot_pct = result.slot_use_pct
         slot_part = (None if slot_pct is None
-                     else f"{slot_pct:.0f}% of simulation slots busy")
+                     else f"{slot_pct:.0f}% of ngspice slots busy")
         if result.stopped == "cancelled":
             return self._cancelled_summary(points, fresh, elapsed, slot_part)
         stopped_label = STOP_LABELS.get(result.stopped, result.stopped)
         cached_part = f" ({cached:,} cached)" if cached else ""
         parts = [stopped_label,
-                 f"{gui_format.count_noun(points, 'point')} solved{cached_part}"]
+                 f"{gui_format.count_noun(points, 'point')} done{cached_part}"]
         if fresh > 0:
             parts.append(f"{elapsed / fresh:.1f} s/point")
         if slot_part is not None:
@@ -3716,6 +3748,7 @@ class OptimizeTab(QWidget):
         self._finished_at = self._now()
         self._refresh_timer.stop()
         self._progress_timer.stop()
+        self._status_timer.stop()
         self._tick_timer.stop()
         self._pending_progress = None
         self._refresh_pending = False
@@ -4915,7 +4948,7 @@ class OptimizeTab(QWidget):
             if self.result is None:
                 status_text = run_data.get("status_text")
                 if isinstance(status_text, str):
-                    if status_text.startswith("running:"):
+                    if gui_format.is_unfinished_status(status_text):
                         status_text = (
                             f"interrupted run recovered: "
                             f"{gui_format.count_noun(len(self.rows), 'point')} kept"

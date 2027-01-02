@@ -26,7 +26,7 @@ from tomlkit import nl as toml_nl
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
-from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, SWEEP_COLUMN_IDS, known_ids
 from longhaul.config import (
     GUI_LENGTH_UNITS,
     GUI_THEMES,
@@ -51,6 +51,12 @@ _GUI_COLUMN_COMMENTS = {
     "optimize_hidden_columns": (
         "Optimize results table column ids hidden from view\n"
         "(Rank is always shown)."),
+    "sweep_column_order": (
+        "Sweep results table column ids, first to last.\n"
+        "Ids left out keep their default order."),
+    "sweep_hidden_columns": (
+        "Sweep results table column ids hidden from view\n"
+        "(# is always shown)."),
 }
 
 
@@ -476,17 +482,22 @@ def _write_validated_config(path: Path, original: str, updated: str) -> Path | N
 
 
 def _drop_unknown_gui_columns(text: str) -> tuple[str, tuple[str, ...]]:
-    """Remove unknown ids from `[gui]` Optimize column lists, keeping the rest."""
+    """Remove unknown ids from `[gui]` Optimize and Sweep column lists."""
     doc = tomlkit.parse(text)
     gui = doc.get("gui")
     if not isinstance(gui, dict):
         return text, ()
     dropped: list[str] = []
-    for key in ("optimize_column_order", "optimize_hidden_columns"):
+    for key, valid in (
+        ("optimize_column_order", OPTIMIZE_COLUMN_IDS),
+        ("optimize_hidden_columns", OPTIMIZE_COLUMN_IDS),
+        ("sweep_column_order", SWEEP_COLUMN_IDS),
+        ("sweep_hidden_columns", SWEEP_COLUMN_IDS),
+    ):
         if key not in gui or not isinstance(gui[key], list):
             continue
         values = [str(item) for item in gui[key]]
-        kept, unknown = known_ids(values, OPTIMIZE_COLUMN_IDS)
+        kept, unknown = known_ids(values, valid)
         if unknown:
             dropped.extend(unknown)
             _set_key_preserving_comments(gui, key, list(kept))
@@ -571,32 +582,39 @@ def update_config_cli(path: Path) -> None:
         print(f"updated {path}: {'; '.join(changes)}{suffix}")
 
 
-def _write_gui_columns(
-    doc: Any, order: Sequence[str], hidden: Sequence[str]
+def _write_gui_column_pair(
+    doc: Any,
+    order_key: str,
+    hidden_key: str,
+    order: Sequence[str],
+    hidden: Sequence[str],
 ) -> None:
-    """Set the two `[gui]` Optimize column lists, adding comments for new keys."""
+    """Set two `[gui]` column list keys, adding comments for new keys."""
     order_values = list(order)
     hidden_values = list(hidden)
-    for key, values in (("optimize_column_order", order_values),
-                        ("optimize_hidden_columns", hidden_values)):
+    for key, values in ((order_key, order_values), (hidden_key, hidden_values)):
         if not all(isinstance(item, str) for item in values):
             raise ConfigError(f"config key gui.{key} must be a list of strings")
     if "gui" not in doc:
         _append_table(doc, ("gui",), [
-            Option("gui.optimize_column_order", order_values,
-                   _GUI_COLUMN_COMMENTS["optimize_column_order"]),
-            Option("gui.optimize_hidden_columns", hidden_values,
-                   _GUI_COLUMN_COMMENTS["optimize_hidden_columns"]),
+            Option(f"gui.{order_key}", order_values, _GUI_COLUMN_COMMENTS[order_key]),
+            Option(f"gui.{hidden_key}", hidden_values, _GUI_COLUMN_COMMENTS[hidden_key]),
         ])
         return
     gui = _ensure_toml_table(doc, "gui")
-    for key, values in (("optimize_column_order", order_values),
-                        ("optimize_hidden_columns", hidden_values)):
+    for key, values in ((order_key, order_values), (hidden_key, hidden_values)):
         if key in gui:
             gui[key] = values
         else:
-            _add_key(gui, Option(f"gui.{key}", values,
-                                 _GUI_COLUMN_COMMENTS[key]))
+            _add_key(gui, Option(f"gui.{key}", values, _GUI_COLUMN_COMMENTS[key]))
+
+
+def _write_gui_columns(
+    doc: Any, order: Sequence[str], hidden: Sequence[str]
+) -> None:
+    """Set the two `[gui]` Optimize column lists, adding comments for new keys."""
+    _write_gui_column_pair(
+        doc, "optimize_column_order", "optimize_hidden_columns", order, hidden)
 
 
 def update_gui_columns(
@@ -842,6 +860,8 @@ def update_reduce_settings(
     deck_timeout_min: float | None = None,
     optimize_column_order: Sequence[str] | None = None,
     optimize_hidden_columns: Sequence[str] | None = None,
+    sweep_column_order: Sequence[str] | None = None,
+    sweep_hidden_columns: Sequence[str] | None = None,
 ) -> None:
     """Write the GUI's reducer, stage search, execution and table settings together.
 
@@ -1033,6 +1053,25 @@ def update_reduce_settings(
             else list(optimize_column_order),
             existing_hidden if optimize_hidden_columns is None
             else list(optimize_hidden_columns),
+        )
+    if sweep_column_order is not None or sweep_hidden_columns is not None:
+        gui = doc.get("gui")
+        existing_s_order = (list(gui["sweep_column_order"])
+                            if isinstance(gui, dict)
+                            and isinstance(gui.get("sweep_column_order"), list)
+                            else [])
+        existing_s_hidden = (list(gui["sweep_hidden_columns"])
+                             if isinstance(gui, dict)
+                             and isinstance(gui.get("sweep_hidden_columns"), list)
+                             else [])
+        _write_gui_column_pair(
+            doc,
+            "sweep_column_order",
+            "sweep_hidden_columns",
+            existing_s_order if sweep_column_order is None
+            else list(sweep_column_order),
+            existing_s_hidden if sweep_hidden_columns is None
+            else list(sweep_hidden_columns),
         )
     _write_validated_config(path, original, tomlkit.dumps(doc))
 

@@ -800,7 +800,7 @@ def test_stop_kills_an_in_flight_simulation(qtbot, pdk, tmp_path):
     w.cancel_button.click()
     assert cancelled.wait(2), "the in-flight simulation did not see its cancel token set"
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.status_label.text().startswith("stopped")
+    assert tab.status_label.text().startswith("Stopped")
 
 
 def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path):
@@ -833,7 +833,7 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     # Stop is its own outcome, and the rows that finished stay on screen.
-    assert tab.status_label.text().startswith("stopped:")
+    assert tab.status_label.text().startswith("Stopped:")
     assert "2 points kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
 
@@ -2479,7 +2479,7 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     w.cancel_button.click()
     # Feedback is synchronous with the click, while the worker still drains.
-    assert tab.status_label.text().startswith("stopping")
+    assert tab.status_label.text().startswith("Stopping…")
     assert not tab._refresh_timer.isActive()
     assert not w.cancel_button.isEnabled()
     assert w.cancel_button.text() == "Stopping…"
@@ -2492,12 +2492,12 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     assert worker is not None
     worker.on_progress("wave 9")
     qtbot.wait(100)
-    assert tab.status_label.text().startswith("stopping")
+    assert tab.status_label.text().startswith("Stopping…")
     assert w.activity_text == "optimize stopping…"
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
-    assert tab.status_label.text().startswith("stopped:")
+    assert tab.status_label.text().startswith("Stopped:")
     assert "2 points kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
 
@@ -2508,7 +2508,7 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     w.cancel_button.click()
     # The tab owned by the stopped job hears about it too, synchronously.
-    assert tab.status_label.text().startswith("stopping")
+    assert tab.status_label.text().startswith("Stopping…")
     assert not tab._refresh_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
@@ -2591,11 +2591,11 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
     qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
     qtbot.waitUntil(
         lambda: tab.status_label.text() == (
-            "running: 2 points solved (1 cached) · 4 points in flight · "
-            "22/24 simulations · 0.0 s/point"),
+            "2 points done (1 cached) · 4 in progress · "
+            "22 of 24 ngspice jobs running · 0.0 s/point"),
         timeout=5000)
     job = w.jobs.job("optimize")
-    assert job is not None and job.progress == "2 points · 22/24 simulations"
+    assert job is not None and job.progress == "2 points done · 22 of 24 ngspice jobs"
 
     clock[0] = 30.0
     resume_finish.set()
@@ -2603,25 +2603,25 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
     qtbot.waitUntil(lambda: tab.results.rowCount() == 3, timeout=5000)
     qtbot.waitUntil(
         lambda: tab.status_label.text() == (
-            "running: 3 points solved (1 cached) · 2 points in flight · "
-            "10/24 simulations · 15.0 s/point"),
+            "3 points done (1 cached) · 2 in progress · "
+            "10 of 24 ngspice jobs running · 15.0 s/point"),
         timeout=5000)
-    assert job.progress == "3 points · 10/24 simulations"
+    assert job.progress == "3 points done · 10 of 24 ngspice jobs"
 
     # A 1 s tick with no new completion makes the stalled rate climb.
     clock[0] = 40.0
     tab._tick_timer.timeout.emit()
     qtbot.waitUntil(
         lambda: tab.status_label.text() == (
-            "running: 3 points solved (1 cached) · 2 points in flight · "
-            "10/24 simulations · 20.0 s/point"),
+            "3 points done (1 cached) · 2 in progress · "
+            "10 of 24 ngspice jobs running · 20.0 s/point"),
         timeout=5000)
 
     finish.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.status_label.text() == (
-        "done: nothing left to try · 3 points solved (1 cached) · 20.0 s/point · "
-        "64% of simulation slots busy")
+        "done: nothing left to try · 3 points done (1 cached) · 20.0 s/point · "
+        "64% of ngspice slots busy")
 
 
 def test_finished_summary_omits_rate_without_fresh_points(qtbot, pdk, tmp_path):
@@ -2645,7 +2645,7 @@ def test_finished_summary_omits_rate_without_fresh_points(qtbot, pdk, tmp_path):
     w.optimize_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
     assert w.optimize_tab.status_label.text() == (
-        "done: nothing left to try · 1 point solved (1 cached)")
+        "done: nothing left to try · 1 point done (1 cached)")
 
 
 # -- Phase 3: cell reuse and the live sorting policy ----------------------------
@@ -4204,7 +4204,7 @@ def test_weights_notice_shows_for_ten_seconds_and_log_has_info(
     # Ten seconds later the notice expires and the running summary returns.
     now[0] += 11.0
     tab._on_rate_tick()
-    assert tab.status_label.text().startswith("running:")
+    assert "point done" in tab.status_label.text()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab._weight_changes[0].after_points == 1

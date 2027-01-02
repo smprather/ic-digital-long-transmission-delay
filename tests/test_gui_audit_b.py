@@ -204,11 +204,11 @@ def test_optimize_header_states_the_run_once_and_bottom_bar_keeps_progress(
     name = tab._problem.name
     assert tab.run_label.text() == f"running {name!r}..."
     assert "running" not in tab.summary_label.text().lower()
-    assert tab.status_label.text().startswith("running:")
+    assert "point done" in tab.status_label.text() or "Starting optimize…" in tab.status_label.text()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.run_label.text() == f"run {name!r}: 1 candidate · converged"
-    assert tab.status_label.text().startswith("converged · 1 point solved")
+    assert tab.status_label.text().startswith("converged · 1 point done")
     assert "probe" not in tab.status_label.text()
     assert tab.filter_status.text().startswith("1 candidate · bold = Pareto front")
 
@@ -287,7 +287,7 @@ def test_sweep_legend_row_hides_for_one_series(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.last_run is not None
     assert len(tab.last_run.plan.curves) == 1
-    assert tab.legend_canvas.isHidden()
+    assert tab.legend_widget.isHidden()
 
 
 # --- item 12: Optimize text ---------------------------------------------------
@@ -306,7 +306,7 @@ def test_sweep_single_point_and_route_are_singular(qtbot, win):
     assert "(1 point)" in preview and "1 curve" in preview and "1 value" in preview
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.status_label.text().startswith("done: 1 point")
+    assert tab.status_label.text().startswith("Done: 1 point finished")
     summary = tab.summary_label.text()
     assert "1 route" in summary and "1 of 1 point plotted" in summary
     # Counted in points, like the status line's cache hits; the preview counts

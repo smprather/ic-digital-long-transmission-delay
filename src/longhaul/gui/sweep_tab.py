@@ -4,7 +4,6 @@ import html
 import math
 import threading
 import time
-import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
@@ -12,9 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import cast
 
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
-from PyQt6.QtCore import QEvent, QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -32,6 +29,7 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -39,7 +37,6 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul import outputs
-from longhaul.config import Range
 from longhaul.errors import (
     Cancelled,
     ConfigError,
@@ -51,9 +48,7 @@ from longhaul.execution import simulation_slots
 from longhaul.gui import format as gui_format
 from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.jobs import SWEEP, Job
-from longhaul.gui.log_viewer import bind_log_links
 from longhaul.gui.labels import (
-    SETTING_UNITS,
     axis_error,
     layer_choice_label,
     layer_rule_prose,
@@ -67,15 +62,20 @@ from longhaul.gui.labels import (
 from longhaul.gui.labels import (
     error_text as gui_error_text,
 )
+from longhaul.gui.log_viewer import bind_log_links
 from longhaul.gui.session import format_log_link
 from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.sweep_hover import (
     SweepHoverCard,
     SweepHoverDialog,
-    SweepPlotHover,
-    plotted_points,
 )
-from longhaul.gui.theme import current_theme
+from longhaul.gui.sweep_pg import (
+    SweepEnlargeDialog,
+    SweepLegendWidget,
+    SweepPanelPlot,
+    point_key,
+)
+from longhaul.gui.sweep_results import SweepResultsTable
 from longhaul.gui.widgets import (
     DENSITY_UNSUPPORTED_HELP,
     FOX_DENSITY_HELP,
@@ -87,7 +87,6 @@ from longhaul.gui.widgets import (
     SectionHeading,
     bottom_bar,
     read_input_length,
-    read_length,
     set_running_indicator,
 )
 from longhaul.logging_setup import log_tail, logger, study_log_context
@@ -112,15 +111,12 @@ from longhaul.sweep import (
 from longhaul.sweep_io import PointsCsv, copy_run_files, new_sweep_dir, write_sweep_toml
 from longhaul.sweep_plot import (
     MIN_PLOT_WIDTH,
-    draw,
-    legend_handles,
     plot_columns,
     write_html,
     write_pngs,
 )
 from longhaul.sweep_spec import (
     DEFAULT_COUNT,
-    DEFAULT_MAX_POINTS,
     MAX_GROUP_BY,
     NUMERIC,
     PARAMS,
@@ -180,6 +176,7 @@ class SweepWorker(QThread):
     updated = pyqtSignal()
     point = pyqtSignal(object)
     estimated = pyqtSignal(object)
+    phase = pyqtSignal(str)
 
     def __init__(self, solve_fn, tech, plan: SweepPlan, directory: Path,
                  job: Job, sigma: float | None = None) -> None:
@@ -255,6 +252,7 @@ class SweepWorker(QThread):
                 tech = self.job.technology(self._tech)
                 plan = self._plan
                 if tech is not self._tech:
+                    self.phase.emit("Checking sweep plan…")
                     try:
                         verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th,
                                               wire_rc_backend=tech.wire_rc_backend,
@@ -264,9 +262,12 @@ class SweepWorker(QThread):
                     if verified != plan:
                         raise PlanError("technology changed the sweep plan. Reopen Longhaul "
                                         "to plan with the current technology.")
+                self.phase.emit("Checking cache…")
                 self.estimated.emit(_estimate(tech, plan, self.token))
                 raise_if_cancelled(self.token)
+                self.phase.emit("Saving sweep plan…")
                 write_sweep_toml(self.directory, plan, tech, sweep_id, sigma=self.sigma)
+                self.phase.emit("")
                 with PointsCsv(self.directory / "points.csv") as csv_out:
                     self.has_output = True
                     for result in run_sweep(
@@ -279,7 +280,7 @@ class SweepWorker(QThread):
             except Cancelled:
                 self.token.cancel()
                 log_it.info("sweep cancelled id=%s", sweep_id)
-            except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
+            except Exception as e:
                 log_it.info("sweep failed id=%s: %s", sweep_id, e, exc_info=True)
                 known = isinstance(e, (ConfigError, RouteError, SimulationFailed, PlanError))
                 self.error = str(e) if known else f"{type(e).__name__}: {e}"
@@ -995,8 +996,8 @@ class SweepTab(QWidget):
         column.addWidget(scroll, 1)
         column.addLayout(bottom)
 
-        self.plot_canvases: dict[str, FigureCanvasQTAgg] = {}
-        self._plot_hovers: dict[str, SweepPlotHover] = {}
+        self.plot_panels: dict[str, SweepPanelPlot] = {}
+        self._selected_point_key: tuple | None = None
         self._hover_spec: HoverSpec = HoverSpec()
         self._hover_card = SweepHoverCard(self)
         self._plots_dirty = False
@@ -1013,24 +1014,27 @@ class SweepTab(QWidget):
         self._total = 0
         self._simulations = 0
         self._capacity = 0
+        self._phase = ""
+        self._last_status_at = 0.0
         self._last_redraw_ms = 0.0  # wall time of the last plot redraw
-        self._dialogs: list[tuple[QDialog, Figure, str]] = []
-        self._dialog_hovers: dict[QDialog, SweepPlotHover] = {}
+        self._dialogs: list[SweepEnlargeDialog] = []
         self._redraw_timer = QTimer(self)
         self._redraw_timer.setSingleShot(True)
         self._redraw_timer.setInterval(REDRAW_MS)
         self._redraw_timer.timeout.connect(self._redraw)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._on_status_flush)
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
         self.main.jobs.changed.connect(self._on_jobs_changed)
         self._count_timer = QTimer(self)
         self._count_timer.setSingleShot(True)
         self._count_timer.setInterval(COUNT_MS)
         self._count_timer.timeout.connect(self._preview_count)
 
-        self.legend_figure = Figure(figsize=(6, 0.8), facecolor=current_theme().plot.figure)
-        self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
-        self.legend_canvas.installEventFilter(self)
-        self.legend_canvas.setFixedHeight(70)
-        self.legend_canvas.setVisible(False)
+        self.legend_widget = SweepLegendWidget(self)
         self._grid = QGridLayout()
         self._grid_host = QWidget()
         self._grid_host.setLayout(self._grid)
@@ -1047,11 +1051,28 @@ class SweepTab(QWidget):
         self.plot_hint.setWordWrap(True)
         self.plot_hint.setProperty("role", "muted")
         plots.addWidget(self.plot_hint, 1)
-        plots.addWidget(self.legend_canvas)
+        plots.addWidget(self.legend_widget)
         plots.addWidget(self._plot_scroll, 1)
+
+        self.results_table = SweepResultsTable(self)
+        self.results_table.pointSelected.connect(self._on_table_point_selected)
+        self.results_table.solveRequested.connect(self.send_to_solve)
+        self.results_table.columnsRequested.connect(self.open_columns_dialog)
+        self.results_table.columnLayoutChanged.connect(self._store_column_layout)
+        self.apply_column_layout()
+
+        self.results_split = QSplitter(Qt.Orientation.Vertical)
+        self.results_split.addWidget(self.results_table)
+        self.results_split.addWidget(self.plot_area)
+        self.results_split.setChildrenCollapsible(False)
+        self.results_split.setHandleWidth(6)
+        self.results_split.setStretchFactor(0, 0)
+        self.results_split.setStretchFactor(1, 1)
+        self.results_split.setSizes([220, 420])
+
         content = QHBoxLayout()
         content.addWidget(left_column)
-        content.addWidget(self.plot_area, 1)
+        content.addWidget(self.results_split, 1)
         self.bottom_bar = bottom_bar(
             self.save_now_button, self.save_button, self.load_button,
             (self.export_button, self.enlarge_combo, self.enlarge_button,
@@ -1523,7 +1544,65 @@ class SweepTab(QWidget):
             row._axis.refresh_units()
         self.side_routes.refresh_units()
         self._refresh_params_table()
+        self.results_table.refresh_units()
         self._redraw()
+
+    def column_labels(self) -> dict[str, str]:
+        """Human-readable labels for the Sweep Table column picker."""
+        return self.results_table.column_labels()
+
+    def apply_column_layout(self) -> None:
+        """Apply ``[gui] sweep_column_order / sweep_hidden_columns`` to the table."""
+        cfg = self.tech.cfg
+        configured = bool(cfg.sweep_column_order or cfg.sweep_hidden_columns)
+        self.results_table.set_column_layout(
+            cfg.sweep_column_order, cfg.sweep_hidden_columns, configured=configured)
+
+    def _store_column_layout(self, order, hidden) -> None:
+        """Adopt a Sweep table layout through the same path Config dialog Apply uses."""
+        cfg = self.tech.cfg
+        settings = {
+            "algorithm": cfg.reduce_algorithm,
+            "tau": cfg.reduce_tau,
+            "max_fill": cfg.reduce_max_fill,
+            "r_threshold": cfg.reduce_r_threshold,
+            "short_body_to_rail": cfg.reduce_short_body_to_rail,
+            "merge_options": cfg.reduce_merge_options(),
+            "probe_window": cfg.probe_window,
+            "stimulus_ramp_ns": cfg.stimulus_ramp_ns,
+            "max_tran_range_ns": cfg.max_tran_range_ns,
+            "local_max_jobs": cfg.local_max_jobs,
+            "execution_lsf": cfg.execution_lsf,
+            "sweep_column_order": list(order),
+            "sweep_hidden_columns": list(hidden),
+        }
+        apply = getattr(self.main, "apply_config_settings", None)
+        if callable(apply):
+            apply(settings, from_columns=True)
+            return
+        self.tech.cfg = replace(
+            self.tech.cfg,
+            sweep_column_order=tuple(order),
+            sweep_hidden_columns=tuple(hidden),
+        )
+        self.apply_column_layout()
+
+    def open_columns_dialog(self):
+        opener = getattr(self.main, "open_config_dialog", None)
+        if not callable(opener):
+            return None
+        dialog = opener()
+        dialog.tabs.setCurrentWidget(dialog.sweep_table_page)
+        return dialog
+
+    def refresh_theme(self) -> None:
+        """Re-tint every Sweep plot panel, legend, enlarged dialog, and table."""
+        self.legend_widget.refresh_theme()
+        for panel in self.plot_panels.values():
+            panel.refresh_theme()
+        for dialog in self._dialogs:
+            dialog.refresh_theme()
+        self.results_table.refresh_theme()
 
     # -- metrics ------------------------------------------------------------------
 
@@ -1853,6 +1932,8 @@ class SweepTab(QWidget):
         return {
             "current_path": str(self.current_path) if self.current_path is not None else None,
             "setup_spec_toml": setup_toml,
+            "results_table": self.results_table.capture_state(),
+            "splitter_sizes": self.results_split.sizes(),
             "run": run_data,
         }
 
@@ -1938,7 +2019,7 @@ class SweepTab(QWidget):
             self.export_button.setEnabled(True)
             if isinstance(run_data.get("status_text"), str):
                 status_text = run_data["status_text"]
-                if not snapshot.finished and status_text.startswith("running:"):
+                if not snapshot.finished and gui_format.is_unfinished_status(status_text):
                     status_text = (
                         f"interrupted run recovered: {len(snapshot.points)} of "
                         f"{gui_format.count_noun(plan.point_count, 'point')} kept"
@@ -1952,6 +2033,17 @@ class SweepTab(QWidget):
             self._refresh_summary()
             self._refresh_draft()
             self._redraw()
+        table_state = data.get("results_table")
+        if isinstance(table_state, dict):
+            self.results_table.restore_state(table_state)
+            selected = self.results_table.selected_point()
+            self._selected_point_key = point_key(selected) if selected is not None else None
+            self._sync_selected_point()
+        sizes = data.get("splitter_sizes")
+        if isinstance(sizes, (list, tuple)) and len(sizes) == 2 and all(
+            isinstance(v, int) and v > 0 for v in sizes
+        ):
+            self.results_split.setSizes(list(sizes))
 
     def save_now(self) -> None:
         if self.current_path is None:
@@ -2044,12 +2136,14 @@ class SweepTab(QWidget):
         else:
             pending = run.preview is None and not run.finished
             estimate = f"cache estimate {'pending' if pending else 'unavailable'} · "
-        self.summary_label.setText(
+        summary = (
             f"{gui_format.count_noun(len(plan.routes), 'route')} · "
             f"{plotted} of {gui_format.count_noun(plan.point_count, 'point')} plotted · "
             f"{estimate}"
             f"{gui_format.count_noun(cached, 'cached point')} · "
-            f"{len(plan.skipped)} skipped · elapsed {run.elapsed:.1f} s")
+            f"{len(plan.skipped)} skipped · elapsed {gui_format.format_clock(run.elapsed)}")
+        if self.summary_label.text() != summary:
+            self.summary_label.setText(summary)
 
     def run(self) -> None:
         if self.running:
@@ -2077,13 +2171,17 @@ class SweepTab(QWidget):
         self._total = plan.point_count
         self._simulations = 0
         self._capacity = simulation_slots(self.tech)
+        self._phase = "Starting sweep…"
+        self._last_status_at = 0.0
         self._last_redraw_ms = 0.0
+        self._status_timer.stop()
         self._build_plots(plan.spec.outputs)
         self._redraw()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job,
                              sigma=self.sigma_override())
         worker.log_path = directory / "sweep.log"
         job.worker = worker
+        worker.phase.connect(self._on_worker_phase)
         worker.estimated.connect(self._on_run_preview)
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
@@ -2095,7 +2193,8 @@ class SweepTab(QWidget):
         self.run_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.enlarge_button.setEnabled(False)
-        self._set_running_status()
+        self._elapsed_timer.start()
+        self._set_running_status(force=True)
         self._refresh_draft()
         worker.start()
         save_state = getattr(self.main, "save_session_state", None)
@@ -2113,10 +2212,11 @@ class SweepTab(QWidget):
         thread on intermediate redraws, and let no later "running" tick
         overwrite the cancelling state."""
         self._redraw_timer.stop()
+        self._status_timer.stop()
+        self._elapsed_timer.stop()
         set_running_indicator(self.status_label, True)
         self.status_label.setText(
-            f"stopping: {self._finished_count()} of "
-            f"{gui_format.count_noun(self._total, 'point')} so far")
+            f"Stopping… {self._finished_count()} of {self._total} finished")
 
     def _on_jobs_changed(self) -> None:
         # Cancelling from the shared footer button reaches this tab through
@@ -2125,28 +2225,70 @@ class SweepTab(QWidget):
         if worker is not None and worker.token.cancelled:
             self._show_cancelling()
 
+    def _on_worker_phase(self, phase: str) -> None:
+        worker = self.sender()
+        if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
+            return
+        self._phase = phase
+        self._set_running_status()
+
+    def _on_status_flush(self) -> None:
+        if self._worker is None or self._worker.token.cancelled:
+            return
+        self._set_running_status()
+
+    def _on_elapsed_tick(self) -> None:
+        if self._worker is None or self._worker.token.cancelled:
+            self._elapsed_timer.stop()
+            return
+        self._set_running_status()
+
     def _finished_count(self) -> int:
         return sum(p.status != "cancelled" for p in self.points)
 
-    def _set_running_status(self) -> None:
+    def _set_running_status(self, *, force: bool = False) -> None:
         worker = self._worker
         if worker is not None and worker.token.cancelled:
             return  # draining after Cancel: the cancelling text stands
-        set_running_indicator(self.status_label, True)
-        self.status_label.setText(
-            f"running: {self._finished_count()} of "
-            f"{gui_format.count_noun(self._total, 'point')} · "
-            f"{self._simulations}/{self._capacity} simulations")
+        wall = time.monotonic()
+        if not force and self._last_status_at > 0.0:
+            since = wall - self._last_status_at
+            if since < 1.0:
+                if not self._status_timer.isActive():
+                    self._status_timer.start(max(1, math.ceil((1.0 - since) * 1000)))
+                return
+        self._status_timer.stop()
+        self._last_status_at = wall
         run = self._run
+        elapsed_s = 0.0
         if run is not None:
-            run.elapsed = time.monotonic() - run.started
+            run.elapsed = wall - run.started
+            elapsed_s = run.elapsed
+        clock = gui_format.format_clock(elapsed_s)
+        done = self._finished_count()
+        unsolvable = sum(p.status == "cannot_meet" for p in self.points)
+        failed = sum(p.status == "failed" for p in self.points)
+        if done == 0 and self._simulations == 0:
+            lead = self._phase or f"Starting sweep (0 of {self._total} finished)"
+            status_text = f"{lead} · {clock}"
+            footer_text = self._phase or f"0 of {self._total} finished"
+        else:
+            parts = [f"{done} of {self._total} finished"]
+            if unsolvable:
+                parts.append(f"{unsolvable} unsolvable")
+            if failed:
+                parts.append(f"{failed} failed")
+            if self._simulations > 0 or done == 0:
+                parts.append(
+                    f"{self._simulations} of {self._capacity} ngspice jobs running")
+            footer_text = " · ".join(parts)
+            status_text = f"{footer_text} · {clock}"
+        set_running_indicator(self.status_label, True)
+        if self.status_label.text() != status_text:
+            self.status_label.setText(status_text)
         self._refresh_summary()
         if worker is not None:
-            self.main.jobs.report(
-                worker.job.id,
-                f"{self._finished_count()} of "
-                f"{gui_format.count_noun(self._total, 'point')} · "
-                f"{self._simulations}/{self._capacity} simulations")
+            self.main.jobs.report(worker.job.id, footer_text)
 
     def _is_front_tab(self) -> bool:
         tabs = getattr(self.main, "main_tabs", None)
@@ -2234,28 +2376,47 @@ class SweepTab(QWidget):
         else:
             worker.drain()  # shutdown: points still queued must not land
         self._worker = None
+        self._phase = ""
         self._redraw_timer.stop()
+        self._status_timer.stop()
+        self._elapsed_timer.stop()
         run = self._run
+        elapsed_s = 0.0
+        if run is not None:
+            elapsed_s = run.elapsed
+        clock = gui_format.format_clock(elapsed_s)
         done = self._finished_count()
         aborted = next((p for p in self.points if p.aborted), None)
         if worker.error is not None:
             text = f"error: {worker.error}"
         elif aborted is not None:
             reason = point_error(aborted) or "the solve failed"
-            text = (f"aborted at the first failure after {done} of "
-                    f"{gui_format.count_noun(self._total, 'point')}: {reason}")
+            text = (f"Stopped on first failure after {done} of "
+                    f"{self._total} finished: {reason}")
         elif worker.token.cancelled and done < self._total:
-            text = (f"stopped after {done} of "
-                    f"{gui_format.count_noun(self._total, 'point')}")
+            text = f"Stopped after {done} of {self._total} finished · {clock}"
         else:
             results = [p.result for p in self.points if p.result is not None]
             # Count points, not probes: a point whose solve hit the cache entirely
             # is a cache hit, and the two counts add up to the points on screen.
             simulated = sum(1 for r in results if r.simulated)
             cached = len(results) - simulated
-            text = (f"done: {gui_format.count_noun(self._total, 'point')} "
-                    f"({simulated} simulated, "
-                    f"{gui_format.count_noun(cached, 'cache hit')})")
+            met = sum(p.status == "met" for p in self.points)
+            unsolvable = sum(p.status == "cannot_meet" for p in self.points)
+            failed = sum(p.status == "failed" for p in self.points)
+            detail_parts = []
+            if unsolvable or failed:
+                outcomes = [f"{met} met"]
+                if unsolvable:
+                    outcomes.append(f"{unsolvable} unsolvable")
+                if failed:
+                    outcomes.append(f"{failed} failed")
+                detail_parts.append(", ".join(outcomes))
+            detail_parts.append(
+                f"{simulated} simulated, {gui_format.count_noun(cached, 'cache hit')}")
+            detail = " · ".join(detail_parts)
+            text = (f"Done: {gui_format.count_noun(self._total, 'point')} finished "
+                    f"({detail}) · {clock}")
         set_running_indicator(self.status_label, False)
         self.status_label.setText(text)
         log_path = getattr(worker, "log_path", None)
@@ -2289,8 +2450,8 @@ class SweepTab(QWidget):
         self.run_button.setEnabled(True)
         self.export_button.setEnabled(self._export_run is not None)
         self._refresh_enlarge_button()
-        self.enlarge_combo.setEnabled(bool(self.plot_canvases))
-        if not self.plot_canvases:
+        self.enlarge_combo.setEnabled(bool(self.plot_panels))
+        if not self.plot_panels:
             self.enlarge_combo.setCurrentIndex(-1)
         self._refresh_summary()
         self._refresh_draft()
@@ -2330,7 +2491,7 @@ class SweepTab(QWidget):
     def refresh_plots(self) -> None:
         """Show the ticked metrics for the displayed run, or the draft before the first run."""
         names = self.chosen_metrics()
-        if tuple(self.plot_canvases) != tuple(names):
+        if tuple(self.plot_panels) != tuple(names):
             self._build_plots(names)
         self._sync_hover_configs()
         self._redraw_incremental()
@@ -2346,10 +2507,34 @@ class SweepTab(QWidget):
 
     def _sync_hover_configs(self) -> None:
         chosen = self.chosen_metrics()
-        for hover in self._plot_hovers.values():
-            hover.set_hover_config(self._hover_spec, chosen)
-        for hover in self._dialog_hovers.values():
-            hover.set_hover_config(self._hover_spec, chosen)
+        for panel in self.plot_panels.values():
+            panel.set_hover_config(self._hover_spec, chosen)
+        for dialog in self._dialogs:
+            dialog.panel.set_hover_config(self._hover_spec, chosen)
+
+    def _sync_selected_point(self) -> None:
+        for panel in self.plot_panels.values():
+            panel.set_selected_key(self._selected_point_key)
+        for dialog in self._dialogs:
+            dialog.set_selected_key(self._selected_point_key)
+
+    def _on_plot_point_clicked(self, pr: PointResult | None) -> None:
+        self._selected_point_key = point_key(pr) if pr is not None else None
+        self._sync_selected_point()
+        self.results_table.select_point(self._selected_point_key)
+
+    def _on_table_point_selected(self, pr: PointResult | None) -> None:
+        self._selected_point_key = point_key(pr) if pr is not None else None
+        self._sync_selected_point()
+
+    def send_to_solve(self, pr: PointResult) -> None:
+        """Load any Sweep point (including unsolvable/failed) into the Solve tab."""
+        try:
+            self.main.show_route(pr.route, pr.point.max_tran_ns, result=pr.result)
+        except RouteError as exc:
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
+            return
+        self.main.main_tabs.setCurrentIndex(0)
 
     def _current_auto_hover_params(self) -> tuple[str, ...]:
         if self._shown is not None:
@@ -2389,63 +2574,55 @@ class SweepTab(QWidget):
 
     def _refresh_enlarge_button(self) -> None:
         self.enlarge_button.setEnabled(
-            not self.running and self._shown is not None and bool(self.plot_canvases))
+            not self.running and self._shown is not None and bool(self.plot_panels))
 
     def _build_plots(self, names) -> None:
         wanted = list(dict.fromkeys(names))
         wanted_set = set(wanted)
-        previous = self.plot_canvases
+        previous = self.plot_panels
         while self._grid.count():
             self._grid.takeAt(0)
-        for name, canvas in previous.items():
+        for name, panel in previous.items():
             if name not in wanted_set:
                 self._painted_names.discard(name)
-                hover = self._plot_hovers.pop(name, None)
-                if hover is not None:
-                    hover.detach()
-                canvas.removeEventFilter(self)
-                canvas.setParent(None)
-                canvas.deleteLater()
-        self.plot_canvases = {}
+                panel.hide_card()
+                panel.setParent(None)
+                panel.deleteLater()
+        self.plot_panels = {}
         for name in wanted:
-            canvas = previous.get(name)
-            if canvas is None:
-                canvas = FigureCanvasQTAgg(
-                    Figure(figsize=(4, 3), facecolor=current_theme().plot.figure))
-                canvas.installEventFilter(self)
-                canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
-                canvas.mpl_connect("button_press_event",
-                                   lambda event, n=name: self._on_click(event, n))
-                self._plot_hovers[name] = SweepPlotHover(canvas, self._hover_card, self)
-            self.plot_canvases[name] = canvas
-        self.plot_hint.setVisible(not self.plot_canvases)
-        self._plot_scroll.setVisible(bool(self.plot_canvases))
+            panel = previous.get(name)
+            if panel is None:
+                panel = SweepPanelPlot(name, self._hover_card, self)
+                panel.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
+                panel.pointClicked.connect(self._on_plot_point_clicked)
+                panel.set_hover_config(self._hover_spec, wanted)
+                panel.set_selected_key(self._selected_point_key)
+            self.plot_panels[name] = panel
+        self.plot_hint.setVisible(not self.plot_panels)
+        self._plot_scroll.setVisible(bool(self.plot_panels))
         self._relayout_plots()
         self._fill_enlarge_combo()
         self._refresh_enlarge_button()
 
     def _relayout_plots(self) -> None:
-        names = list(self.plot_canvases)
+        names = list(self.plot_panels)
         columns = plot_columns(self.plot_viewport_width(), len(names))
-        # Matplotlib's size hint follows the canvas's current figure size. Give
-        # each occupied column equal stretch so an existing plot cannot keep
-        # most of the width when another metric is added.
         for column in range(max(self._columns, columns)):
             self._grid.setColumnStretch(column, int(column < columns))
         self._columns = columns
-        for canvas in self.plot_canvases.values():
-            self._grid.removeWidget(canvas)
+        for panel in self.plot_panels.values():
+            self._grid.removeWidget(panel)
         for k, name in enumerate(names):
-            self._grid.addWidget(self.plot_canvases[name],
+            self._grid.addWidget(self.plot_panels[name],
                                  k // self._columns, k % self._columns)
 
     def _fill_enlarge_combo(self) -> None:
         previous = self.enlarge_combo.currentData()
         self.enlarge_combo.clear()
-        for name in self.plot_canvases:
+        for name in self.plot_panels:
             self.enlarge_combo.addItem(
                 gui_format.output_label(outputs.by_name(name)), name)
-        if self.plot_canvases:
+        if self.plot_panels:
             index = self.enlarge_combo.findData(previous)
             self.enlarge_combo.setCurrentIndex(max(index, 0))
             self.enlarge_combo.setEnabled(True)
@@ -2453,41 +2630,20 @@ class SweepTab(QWidget):
             self.enlarge_combo.setCurrentIndex(-1)
             self.enlarge_combo.setEnabled(False)
 
-    @staticmethod
-    def _canvas_ready(canvas) -> bool:
-        return (canvas is not None and canvas.isVisible()
-                and canvas.width() > 0 and canvas.height() > 0)
-
-    def _any_canvas_ready(self) -> bool:
-        canvases = list(self.plot_canvases.values())
-        if self.legend_canvas.isVisible():
-            canvases.append(self.legend_canvas)
-        return any(self._canvas_ready(c) for c in canvases)
-
-    def eventFilter(self, watched, event) -> bool:
-        if self._plots_dirty and event.type() in (
-                QEvent.Type.Show, QEvent.Type.Resize):
-            canvases = [*self.plot_canvases.values(), self.legend_canvas]
-            if watched in canvases and self._canvas_ready(watched):
-                self._schedule_flush()
-        return super().eventFilter(watched, event)
-
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if plot_columns(self.plot_viewport_width(), len(self.plot_canvases)) != self._columns:
+        if plot_columns(self.plot_viewport_width(), len(self.plot_panels)) != self._columns:
             self._relayout_plots()
-        if self._plots_dirty and self._any_canvas_ready():
-            self._schedule_flush()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._plots_dirty and self._any_canvas_ready():
+        if self._plots_dirty:
             self._schedule_flush()
 
     def hideEvent(self, event) -> None:
         self._hover_card.hide()
-        for hover in self._plot_hovers.values():
-            hover.hide_card()
+        for panel in self.plot_panels.values():
+            panel.hide_card()
         super().hideEvent(event)
 
     def _schedule_flush(self) -> None:
@@ -2502,47 +2658,6 @@ class SweepTab(QWidget):
             return
         self._redraw_incremental()
 
-    def _on_click(self, event, name: str) -> None:
-        if event.button == 1:
-            self.enlarge(name)
-
-    def _paint(
-        self,
-        fig: Figure,
-        name: str,
-        legend: bool,
-        hover: SweepPlotHover | None = None,
-    ) -> None:
-        run = self._shown
-        if run is None:
-            if hover is not None:
-                hover.clear()
-            return
-        style = current_theme().plot
-        fig.clear()
-        ax = fig.add_subplot()
-        draw(ax, run.plan, run.points, name, style=style)
-        if legend:
-            handles, labels = legend_handles(run.plan, run.points, style=style)
-            if handles:
-                fig.legend(handles, labels, loc="outside right upper", frameon=False,
-                           labelcolor=style.ink)
-        if hover is not None:
-            hover.set_data(
-                ax, run.plan, name,
-                plotted_points(run.plan, run.points, name, style=style),
-                hover_spec=self._hover_spec,
-                plotted_metrics=self.chosen_metrics(),
-            )
-        canvas = fig.canvas
-        if (canvas is not None and canvas.isVisible()
-                and canvas.width() > 0 and canvas.height() > 0):
-            fig.set_layout_engine("constrained")
-        elif canvas is not None and canvas in self.plot_canvases.values():
-            # Hidden or not yet sized: the paint above made the figure but
-            # could not lay it out; it must be repainted once shown/sized.
-            self._plots_dirty = True
-
     def _redraw(self) -> None:
         started = time.monotonic()
         if self._worker is not None and not self._is_front_tab():
@@ -2555,14 +2670,15 @@ class SweepTab(QWidget):
         if run is None:
             self._painted_run = None
             self._painted_names.clear()
-            for hover in self._plot_hovers.values():
-                hover.clear()
-            self.legend_canvas.setVisible(False)
+            for panel in self.plot_panels.values():
+                panel.set_data(None, ())
+            self.legend_widget.set_entries(None, ())
+            self.results_table.clear()
             self._last_redraw_ms = (time.monotonic() - started) * 1000.0
             return
+        same_run = self._incremental_redraw and run is self._painted_run
         same_state = (
-            self._incremental_redraw
-            and run is self._painted_run
+            same_run
             and len(run.points) == self._painted_count
             and run.finished == self._painted_finished
         )
@@ -2571,103 +2687,54 @@ class SweepTab(QWidget):
         self._painted_run = run
         self._painted_count = len(run.points)
         self._painted_finished = run.finished
-        # Cleared up front and re-set by every skip below (and by _paint for
-        # a hidden/zero-size canvas): dirty means "not actually painted yet",
-        # so the show/resize flush owes this redraw another attempt.
         self._plots_dirty = False
-        for name, canvas in self.plot_canvases.items():
-            if same_state and name in self._painted_names and self._canvas_ready(canvas):
+        chosen = self.chosen_metrics()
+        for name, panel in self.plot_panels.items():
+            if same_state and name in self._painted_names:
                 continue
-            self._paint(canvas.figure, name, legend=False,
-                        hover=self._plot_hovers.get(name))
-            if (canvas.isVisible() and canvas.width() > 0
-                    and canvas.height() > 0):
-                canvas.draw_idle()
-                self._painted_names.add(name)
-            else:
-                self._painted_names.discard(name)
-                self._plots_dirty = True
-        style = current_theme().plot
-        fig = self.legend_figure
-        fig.clear()
-        fig.set_facecolor(style.figure)
-        handles, labels = legend_handles(run.plan, run.points, style=style)
-        # Nothing to say yet, or only one series to name: the strip takes no space.
-        legend_shown = (bool(self.plot_canvases) and bool(labels)
-                        and bool(run.points) and len(run.plan.curves) > 1)
-        self.legend_canvas.setVisible(legend_shown)
-        if handles:
-            fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
-                       frameon=False, labelcolor=style.ink)
-        if (self.legend_canvas.isVisible() and self.legend_canvas.width() > 0
-                and self.legend_canvas.height() > 0):
-            fig.set_layout_engine("constrained")
-            self.legend_canvas.draw_idle()
-        elif legend_shown:
-            self._plots_dirty = True
-        for dialog, dfig, name in self._dialogs:
-            self._paint(dfig, name, legend=True,
-                        hover=self._dialog_hovers.get(dialog))
-            dfig.canvas.draw_idle()
+            panel.set_hover_config(self._hover_spec, chosen)
+            panel.set_data(run.plan, run.points, preserve_view=same_run)
+            panel.set_selected_key(self._selected_point_key)
+            self._painted_names.add(name)
+        legend_shown = (bool(self.plot_panels) and bool(run.points)
+                        and len(run.plan.curves) > 1)
+        if legend_shown:
+            self.legend_widget.set_entries(run.plan, run.points)
+        else:
+            self.legend_widget.set_entries(None, ())
+        for dialog in self._dialogs:
+            dialog.panel.set_hover_config(self._hover_spec, chosen)
+            dialog.set_data(run.plan, run.points)
+            dialog.set_selected_key(self._selected_point_key)
+        self.results_table.set_points(run.plan, run.points, chosen)
         self._last_redraw_ms = (time.monotonic() - started) * 1000.0
-        # No flush is scheduled from here: a still-collapsed canvas would
-        # re-trigger this on every 0 ms tick. The canvas Show/Resize event
-        # filter (and this tab's own show/resize) schedules the flush once
-        # a canvas is actually laid out at a real size.
-        # Points that landed while this redraw ran earn an adaptively paced
-        # next one, so a slow paint cannot saturate the main thread.
         worker = self._worker
         if worker is not None and not worker.token.cancelled \
                 and worker.has_pending() and not self._redraw_timer.isActive():
             self._redraw_timer.start(self._next_redraw_delay())
 
-    def enlarge(self, name: str) -> QDialog:
-        """A non-modal window with one output and its legend."""
-        dialog = QDialog(self)
-        dialog.setWindowTitle(outputs.by_name(name).label)
+    def enlarge(self, name: str) -> SweepEnlargeDialog:
+        """A non-modal window with one output, legend, hover, and synced selection."""
+        dialog = SweepEnlargeDialog(name, self._hover_card, self)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        fig = Figure(figsize=(9, 6), facecolor=current_theme().plot.figure)
-        canvas = FigureCanvasQTAgg(fig)
-        dcard = SweepHoverCard(dialog)
-        dhover = SweepPlotHover(canvas, dcard, dialog)
-        dialog._sweep_hover = dhover  # type: ignore[attr-defined]
-        column = QVBoxLayout(dialog)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.addWidget(canvas)
+        dialog.panel.pointClicked.connect(self._on_plot_point_clicked)
+        dialog.panel.set_hover_config(self._hover_spec, self.chosen_metrics())
         dialog.resize(*DIALOG_SIZE)
-        entry = (dialog, fig, name)
-        self._dialogs.append(entry)
-        self._dialog_hovers[dialog] = dhover
+        self._dialogs.append(dialog)
 
         def _cleanup_dialog(*_args) -> None:
-            if entry in self._dialogs:
-                self._dialogs.remove(entry)
-            self._dialog_hovers.pop(dialog, None)
+            if dialog in self._dialogs:
+                self._dialogs.remove(dialog)
 
         dialog.destroyed.connect(_cleanup_dialog)
-        # Show first: painting before the dialog is visible would skip the
-        # constrained layout the outside legend needs (zero-size canvas).
-        # The deferred paint runs one tick later, once sized and visible.
+        run = self._shown
+        if run is not None:
+            dialog.set_data(run.plan, run.points)
+            dialog.set_selected_key(self._selected_point_key)
         dialog.show()
-
-        def paint_enlarged() -> None:
-            try:
-                if entry not in self._dialogs or not dialog.isVisible():
-                    return
-                self._paint(fig, name, legend=True, hover=dhover)
-                canvas.draw_idle()
-            except RuntimeError:
-                return  # the dialog was deleted before the tick fired
-
-        # Parented to the dialog: deleting it (close before the tick)
-        # destroys the timer with it instead of firing into a dead wrapper.
-        timer = QTimer(dialog)
-        timer.setSingleShot(True)
-        timer.timeout.connect(paint_enlarged)
-        timer.start(0)
         return dialog
 
-    def enlarge_selected(self) -> QDialog | None:
+    def enlarge_selected(self) -> SweepEnlargeDialog | None:
         """The explicit Enlarge action: the output named in the picker, kept by name."""
         name = self.enlarge_combo.currentData()
         return None if name is None else self.enlarge(name)
@@ -2683,7 +2750,7 @@ class SweepTab(QWidget):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         copy_run_files(run.directory, directory)
-        names = tuple(self.plot_canvases) or self.chosen_metrics() or run.plan.spec.outputs
+        names = tuple(self.plot_panels) or self.chosen_metrics() or run.plan.spec.outputs
         write_pngs(directory, run.plan, run.points, names, dark=False)
         write_html(directory / "index.html", run.plan, run.points, names)
 

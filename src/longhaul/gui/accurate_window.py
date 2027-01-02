@@ -194,6 +194,7 @@ class AccurateWindow(QDialog):
         self._worker, self._job = worker, job
         self._message = "Solving with the current and the accurate settings…"
         self._started_at = time.monotonic()
+        self._last_status_at = 0.0
         self._refresh_running_status()
         self._elapsed_timer.start()
         self.cancel_button.setEnabled(True)
@@ -205,15 +206,24 @@ class AccurateWindow(QDialog):
         if job is None or job.token.cancelled:
             return
         self._message = message
+        now = time.monotonic()
+        if self._last_status_at > 0.0 and (now - self._last_status_at) < 1.0:
+            return
         self._jobs.report(job.id, message)
         self._refresh_running_status()
 
     def _refresh_running_status(self) -> None:
         if self._started_at is None:
             return
-        mins, secs = divmod(max(0, int(time.monotonic() - self._started_at)), 60)
+        now = time.monotonic()
+        self._last_status_at = now
+        mins, secs = divmod(max(0, int(now - self._started_at)), 60)
         set_running_indicator(self.status_label, True)
-        self.status_label.setText(f"{self._message} ({mins}:{secs:02d} elapsed)")
+        text = f"{self._message} ({mins}:{secs:02d} elapsed)"
+        if self.status_label.text() != text:
+            self.status_label.setText(text)
+        if self._job is not None and not self._job.token.cancelled:
+            self._jobs.report(self._job.id, self._message)
 
     def _cancel(self) -> None:
         if self._job is not None:

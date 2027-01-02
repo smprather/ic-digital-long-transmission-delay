@@ -343,7 +343,7 @@ def test_columns_button_opens_dialog_on_the_optimize_table_page(qtbot, pdk, tmp_
     assert dialog.tabs.currentWidget() is page
     assert dialog.tabs.tabText(dialog.tabs.indexOf(page)) == "Optimize Table"
     assert page.hint_label.text() == (
-        "Drag to reorder; uncheck to hide. Rank is always first.")
+        "Drag the handle on the right to reorder; uncheck to hide. Rank is always first.")
     assert page.list.dragDropMode() == QListWidget.DragDropMode.InternalMove
     expected_order, expected_hidden = arrange(
         OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS, order, hidden)
@@ -499,3 +499,92 @@ def test_density_and_shielded_columns_and_picker_ids(qtbot, pdk, tmp_path):
     keys = _page_keys(dialog)
     for key in ("um_per_bit", "tracks_per_bit", "spacing_factor", "shielded"):
         assert key in keys
+
+
+def test_sweep_column_ids_match_params_and_listed_outputs():
+    from longhaul import outputs
+    from longhaul.column_layout import SWEEP_COLUMN_IDS
+    from longhaul.sweep_spec import PARAMS
+
+    expected = {"status", "reason", *PARAMS, *(o.name for o in outputs.REGISTRY if o.listed)}
+    assert set(SWEEP_COLUMN_IDS) == expected
+    assert len(SWEEP_COLUMN_IDS) == len(expected)
+
+
+def test_sweep_columns_button_opens_config_dialog_and_persists(qtbot, pdk, tmp_path):
+    from helpers import _demo_text
+
+    from longhaul.config import load_config
+    from longhaul.config_update import _drop_unknown_gui_columns
+
+    text = _demo_text() + (
+        '\n[gui]\n'
+        'sweep_column_order = ["status", "delay_late_s", "bogus_col"]\n'
+        'sweep_hidden_columns = ["reason", "also_bad"]\n'
+    )
+    cleaned, dropped = _drop_unknown_gui_columns(text)
+    assert set(dropped) == {"bogus_col", "also_bad"}
+    assert "bogus_col" not in cleaned and "also_bad" not in cleaned
+
+    w, _tab = _window(qtbot, pdk, tmp_path, config_text=text)
+    loaded = load_config(w.tech.cfg.path)
+    assert loaded.sweep_column_order == ("status", "delay_late_s")
+    assert loaded.sweep_hidden_columns == ("reason",)
+
+    w.main_tabs.setCurrentIndex(1)
+    dialog = w.sweep_tab.open_columns_dialog()
+    qtbot.addWidget(dialog)
+    assert dialog.tabs.currentWidget() is dialog.sweep_table_page
+    assert dialog.sweep_table_page.list.count() > 20
+    # Clicking Columns… button routes to the same page.
+    dialog.tabs.setCurrentIndex(0)
+    w.sweep_tab.results_table.columns_button.click()
+    assert dialog.tabs.currentWidget() is dialog.sweep_table_page
+
+    # Toggle a column and Save to config.toml persists sweep_hidden_columns.
+    page = dialog.sweep_table_page
+    target = next(
+        page.list.item(i)
+        for i in range(page.list.count())
+        if page.list.item(i).data(Qt.ItemDataRole.UserRole) == "n_stages"
+    )
+    target.setCheckState(Qt.CheckState.Unchecked)
+    dialog.save_button.click()
+    reloaded = load_config(w.tech.cfg.path)
+    assert "n_stages" in reloaded.sweep_hidden_columns
+    assert "n_stages" in w.tech.cfg.sweep_hidden_columns
+
+
+def test_column_list_uses_hand_cursor_only_on_drag_handle(qtbot, pdk, tmp_path):
+    from PyQt6.QtCore import QPoint
+
+    w, _tab = _window(qtbot, pdk, tmp_path)
+    dialog = w.open_config_dialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    lst = dialog.optimize_table_page.list
+    viewport = lst.viewport()
+    assert viewport is not None
+
+    handle = lst.handle_rect(0)
+    assert handle.isValid()
+    handle_pos = handle.center()
+    lst._set_cursor_for(handle_pos)
+    assert viewport.cursor().shape() == Qt.CursorShape.OpenHandCursor
+
+    # Over the checkbox / label on the left, cursor stays a normal arrow.
+    checkbox_pos = QPoint(8, handle_pos.y())
+    lst._set_cursor_for(checkbox_pos)
+    assert viewport.cursor().shape() == Qt.CursorShape.ArrowCursor
+
+    # Pressing on the checkbox does not arm row drag; pressing on handle does.
+    qtbot.mousePress(viewport, Qt.MouseButton.LeftButton, pos=checkbox_pos)
+    assert not lst._dragging_handle
+    qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=checkbox_pos)
+
+    qtbot.mousePress(viewport, Qt.MouseButton.LeftButton, pos=handle_pos)
+    assert lst._dragging_handle
+    assert viewport.cursor().shape() == Qt.CursorShape.ClosedHandCursor
+    qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=handle_pos)
+    assert not lst._dragging_handle

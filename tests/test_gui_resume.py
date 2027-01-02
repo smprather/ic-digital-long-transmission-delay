@@ -245,7 +245,7 @@ def test_clean_shutdown_saves_and_resume_restores_all_tabs_and_cache(qtbot, pdk,
         sweep2 = w2.sweep_tab
         assert len(sweep2.points) == sweep_point_count
         assert sweep2.export_button.isEnabled()
-        assert bool(sweep2.plot_canvases)
+        assert bool(sweep2.plot_panels)
 
         # Applying best from the resumed Optimize tab works right away.
         opt2.apply_button.click()

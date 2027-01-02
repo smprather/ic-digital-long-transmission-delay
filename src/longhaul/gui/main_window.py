@@ -1434,6 +1434,7 @@ class MainWindow(QMainWindow):
             self.netlist_view.refresh_theme()
             for win in self.netlist_windows:
                 win.view.refresh_theme()
+            self.sweep_tab.refresh_theme()
             self._sync_theme_actions()
             return
         if not self._confirm_busy_for_reload():
@@ -1490,6 +1491,7 @@ class MainWindow(QMainWindow):
                 on_apply=self.apply_config_settings,
                 on_validate=self.validate_config_settings,
                 column_labels=self.optimize_tab.column_labels,
+                sweep_column_labels=self.sweep_tab.column_labels,
             )
         self._config_dialog.refresh_from(self.tech.cfg)
         self._config_dialog.show()
@@ -1542,6 +1544,10 @@ class MainWindow(QMainWindow):
                 "optimize_column_order", cfg.optimize_column_order)),
             optimize_hidden_columns=tuple(settings.get(
                 "optimize_hidden_columns", cfg.optimize_hidden_columns)),
+            sweep_column_order=tuple(settings.get(
+                "sweep_column_order", cfg.sweep_column_order)),
+            sweep_hidden_columns=tuple(settings.get(
+                "sweep_hidden_columns", cfg.sweep_hidden_columns)),
         )
 
     def validate_config_settings(self, settings: dict) -> None:
@@ -1565,6 +1571,8 @@ class MainWindow(QMainWindow):
             execution_lsf=previous.execution_lsf,
             optimize_column_order=previous.optimize_column_order,
             optimize_hidden_columns=previous.optimize_hidden_columns,
+            sweep_column_order=previous.sweep_column_order,
+            sweep_hidden_columns=previous.sweep_hidden_columns,
         ) != previous
         if not reducer_changed:
             self.tech.cfg = adopted
@@ -1587,6 +1595,7 @@ class MainWindow(QMainWindow):
             self.optimize_tab.note_config_column_default(adopted)
         self.optimize_tab.refresh_job_limit()
         self.optimize_tab.apply_column_layout()
+        self.sweep_tab.apply_column_layout()
         if self._config_dialog is not None:
             if from_columns:
                 self._config_dialog.refresh_columns_from(self.tech.cfg)

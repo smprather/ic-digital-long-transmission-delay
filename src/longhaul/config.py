@@ -17,7 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, SWEEP_COLUMN_IDS, known_ids
 from longhaul.errors import ConfigError
 from longhaul.logging_setup import logger
 from longhaul.run_dir import current_run_paths
@@ -292,6 +292,8 @@ class Config:
     length_unit: str = DEFAULT_GUI_LENGTH_UNIT
     optimize_column_order: tuple[str, ...] = ()
     optimize_hidden_columns: tuple[str, ...] = ()
+    sweep_column_order: tuple[str, ...] = ()
+    sweep_hidden_columns: tuple[str, ...] = ()
     # Internal mesh overrides (never TOML keys): accurate solve's >=10 pieces
     # per stage, and the exact pieces per stage coarse/calibration decks use.
     accurate_mesh: bool = False
@@ -1145,11 +1147,11 @@ def _gui_column_list(table: dict, key: str, dotted: str) -> tuple[str, ...]:
     return tuple(_typed(item, "str", dotted) for item in value)
 
 
-def _gui_columns(root: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """`[gui]` Optimize column order and hidden ids; unknown ids are dropped."""
+def _gui_columns(root: dict) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """`[gui]` Optimize and Sweep column order/hidden ids; unknown ids are dropped."""
     table = _optional_table(root, "gui")
     if table is None:
-        return (), ()
+        return (), (), (), ()
     order = _gui_column_list(table, "optimize_column_order",
                              "gui.optimize_column_order")
     hidden = _gui_column_list(table, "optimize_hidden_columns",
@@ -1161,7 +1163,18 @@ def _gui_columns(root: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
         logger("config").warning(
             "config [gui] ignores unknown Optimize column id(s): %s",
             ", ".join(unknown))
-    return known_order, known_hidden
+    s_order = _gui_column_list(table, "sweep_column_order",
+                               "gui.sweep_column_order")
+    s_hidden = _gui_column_list(table, "sweep_hidden_columns",
+                                "gui.sweep_hidden_columns")
+    s_known_order, s_unknown_order = known_ids(s_order, SWEEP_COLUMN_IDS)
+    s_known_hidden, s_unknown_hidden = known_ids(s_hidden, SWEEP_COLUMN_IDS)
+    s_unknown = tuple(dict.fromkeys((*s_unknown_order, *s_unknown_hidden)))
+    if s_unknown:
+        logger("config").warning(
+            "config [gui] ignores unknown Sweep column id(s): %s",
+            ", ".join(s_unknown))
+    return known_order, known_hidden, s_known_order, s_known_hidden
 
 
 def _gui_theme(root: dict) -> str:
@@ -1622,7 +1635,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
     theme = _gui_theme(root)
     time_unit = _gui_unit(root, "time_unit", GUI_TIME_UNITS, DEFAULT_GUI_TIME_UNIT)
     length_unit = _gui_unit(root, "length_unit", GUI_LENGTH_UNITS, DEFAULT_GUI_LENGTH_UNIT)
-    optimize_column_order, optimize_hidden_columns = _gui_columns(root)
+    (optimize_column_order, optimize_hidden_columns,
+     sweep_column_order, sweep_hidden_columns) = _gui_columns(root)
     cfg = Config(
         path=path,
         liberty_search_paths=_paths(root, "liberty.search_paths", base),
@@ -1735,6 +1749,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
         length_unit=length_unit,
         optimize_column_order=optimize_column_order,
         optimize_hidden_columns=optimize_hidden_columns,
+        sweep_column_order=sweep_column_order,
+        sweep_hidden_columns=sweep_hidden_columns,
     )
     _check_values(cfg)
     return cfg

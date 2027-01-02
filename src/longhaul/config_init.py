@@ -301,6 +301,8 @@ time_unit = "auto"
 length_unit = "um"
 optimize_column_order = []
 optimize_hidden_columns = []
+sweep_column_order = []
+sweep_hidden_columns = []
 """
 
 

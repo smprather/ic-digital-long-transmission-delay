@@ -34,7 +34,7 @@ def test_optimize_remote_pacing_and_progress_throttling(
     try:
         assert tab._next_refresh_delay() >= REMOTE_REFRESH_MS
         before = tab.status_label.text()
-        assert before.startswith("running:")
+        assert "points done" in before
 
         # Forwarded wave/progress strings stay in the log only now: neither a
         # first message nor a rapid burst overwrites the points/rate/flight

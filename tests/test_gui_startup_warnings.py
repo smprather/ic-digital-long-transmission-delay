@@ -137,7 +137,6 @@ def test_blank_waveform_at_zero_size_applies_no_constrained_layout(
 def test_sweep_paint_at_zero_size_applies_no_constrained_layout(
         qtbot, gui_tech, pdk, tmp_path):
     from helpers import line_plan
-    from matplotlib.layout_engine import ConstrainedLayoutEngine
 
     from longhaul.gui.sweep_tab import RunSnapshot
     from longhaul.sweep_spec import parse_sweep
@@ -152,14 +151,11 @@ def test_sweep_paint_at_zero_size_applies_no_constrained_layout(
     tab._shown = RunSnapshot(plan=plan, spec=spec, directory=tmp_path,
                              points=points, finished=True)
     tab.refresh_plots()
-    assert tab.plot_canvases
-    canvas = next(iter(tab.plot_canvases.values()))
-    canvas.figure.set_layout_engine("none")
-    canvas.resize(0, 0)
+    assert tab.plot_panels
+    panel = next(iter(tab.plot_panels.values()))
+    panel.resize(0, 0)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         tab._redraw()
         _pump(qtbot, 50)
     assert _constrained(caught) == []
-    assert not isinstance(canvas.figure.get_layout_engine(),
-                          ConstrainedLayoutEngine)
