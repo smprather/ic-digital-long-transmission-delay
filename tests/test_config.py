@@ -315,10 +315,10 @@ def test_netlist_source_key_was_removed(tmp_path):
         load_config(bad)
 
 
-def test_version_is_2027_1_3():
-    # 2027.1.3 (CalVer YYYY.M.N): the version is part of every probe key, so
-    # records from 2027.1.2 miss and are simulated again.
-    assert longhaul.__version__ == "2027.1.3"
+def test_version_is_2027_1_4():
+    # 2027.1.4 (CalVer YYYY.M.N): the version is part of every probe key, so
+    # records from 2027.1.3 miss and are simulated again.
+    assert longhaul.__version__ == "2027.1.4"
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert pyproject["project"]["version"] == longhaul.__version__
 

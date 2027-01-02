@@ -352,7 +352,7 @@ wheels = [
 
 [[package]]
 name = "longhaul"
-version = "2027.1.3"
+version = "2027.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
