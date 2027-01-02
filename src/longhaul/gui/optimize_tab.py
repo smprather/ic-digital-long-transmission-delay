@@ -1320,6 +1320,7 @@ class OptimizeTab(QWidget):
         self.views: list[ScoredCandidate] = []  # the one scored view every widget reads
         self.shown_best: ScoredCandidate | None = None
         self._column_filters: dict[str, ColumnFilter] = {}
+        self._config_column_default = self._arranged_columns(tech.cfg)
         self.filter_popup: QFrame | None = None
         self.result: OptimizeResult | None = None
         self._problem: Problem | None = None
@@ -2744,12 +2745,26 @@ class OptimizeTab(QWidget):
         if label is not None:
             label.setText(self._resolved_end_load_name())
 
-    def _view_spec(self) -> ViewSpec:
-        """Capture the table and graph view settings for saving into `optimize.toml`."""
-        cfg = self.tech.cfg
+    @staticmethod
+    def _arranged_columns(cfg) -> tuple[tuple[str, ...], tuple[str, ...]]:
         order, hidden = arrange(
             OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
             cfg.optimize_column_order, cfg.optimize_hidden_columns)
+        return tuple(order), tuple(hidden)
+
+    def note_config_column_default(self, cfg) -> None:
+        """Record the tool config's column layout as the baseline for study overrides."""
+        self._config_column_default = self._arranged_columns(cfg)
+
+    def _view_spec(self) -> ViewSpec:
+        """Capture the table and graph view settings for saving into `optimize.toml`.
+
+        Column layout is written only when it diverges from the tool config
+        default, so studies inherit each user's `config.toml` layout unless
+        overridden.
+        """
+        order, hidden = self._arranged_columns(self.tech.cfg)
+        default_order, default_hidden = self._config_column_default
         sort_column: str | None = None
         sort_order: str | None = None
         if self._user_sorted:
@@ -2775,8 +2790,8 @@ class OptimizeTab(QWidget):
 
         table_spec = TableViewSpec(
             show=self.filter_combo.currentText() or None,
-            column_order=tuple(order),
-            hidden_columns=tuple(hidden),
+            column_order=order if order != default_order else None,
+            hidden_columns=hidden if hidden != default_hidden else None,
             sort_column=sort_column,
             sort_order=sort_order,
             filters=filters,
@@ -2862,21 +2877,17 @@ class OptimizeTab(QWidget):
         self._sync_plot_choices()
         valid_headers = {column.header for column in _column_specs(problem, self.all_views)}
         view = problem.view
+        table = view.table if view is not None else TableViewSpec()
+        default_order, default_hidden = self._config_column_default
+        new_order = (table.column_order
+                     if table.column_order is not None else default_order)
+        new_hidden = (table.hidden_columns
+                      if table.hidden_columns is not None else default_hidden)
+        if (new_order, new_hidden) != self._arranged_columns(self.tech.cfg):
+            self._store_column_layout(new_order, new_hidden)
         if view is None:
             self._prune_filters(valid_headers)
             return
-
-        table = view.table
-        if table.column_order is not None or table.hidden_columns is not None:
-            cfg = self.tech.cfg
-            cur_order, cur_hidden = arrange(
-                OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
-                cfg.optimize_column_order, cfg.optimize_hidden_columns)
-            new_order = (list(table.column_order)
-                         if table.column_order is not None else cur_order)
-            new_hidden = (list(table.hidden_columns)
-                          if table.hidden_columns is not None else cur_hidden)
-            self._store_column_layout(new_order, new_hidden)
 
         if table.show is not None and self.filter_combo.findText(table.show) >= 0:
             self.filter_combo.blockSignals(True)

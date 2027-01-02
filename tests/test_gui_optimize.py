@@ -4715,3 +4715,57 @@ def test_criteria_picker_adds_removes_guards_last_and_updates_pareto_caption(win
     tab.set_criterion_active("tracks_per_bit", True)
     tab.apply_weights()
     assert "tracks/bit" in tab.filter_status.text()
+
+
+def test_optimize_toml_saves_column_layout_only_as_override(qtbot, pdk, tmp_path):
+    from longhaul.config import OPTIMIZE_COLUMN_IDS
+    from longhaul.optimize_spec import load_problem
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(
+        tech.cfg,
+        optimize_column_order=tuple(OPTIMIZE_COLUMN_IDS),
+        optimize_hidden_columns=("sigma_early_s",),
+    )
+    w = MainWindow(tech, solve_fn=make_fake(), debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.optimize_tab
+    base = load_problem(SHIPPED_PROBLEM)
+    tab.set_problem(base)
+
+    # Matching config.toml defaults: neither column_order nor hidden_columns is written.
+    default_path = tmp_path / "default.optimize.toml"
+    tab.save_to(default_path)
+    default_parsed = load_problem(default_path)
+    assert default_parsed.view is not None
+    assert default_parsed.view.table.column_order is None
+    assert default_parsed.view.table.hidden_columns is None
+
+    # Diverging hidden columns only writes hidden_columns (not column_order).
+    tab._store_column_layout(OPTIMIZE_COLUMN_IDS, ["sigma_early_s", "sigma_late_s"])
+    hidden_path = tmp_path / "hidden-override.optimize.toml"
+    tab.save_to(hidden_path)
+    hidden_parsed = load_problem(hidden_path)
+    assert hidden_parsed.view is not None
+    assert hidden_parsed.view.table.column_order is None
+    assert set(hidden_parsed.view.table.hidden_columns or ()) == {
+        "sigma_early_s", "sigma_late_s"}
+
+    # Loading a study without overrides restores the config.toml default layout.
+    tab.load_from(default_path)
+    assert tab.tech.cfg.optimize_hidden_columns == ("sigma_early_s",)
+
+    # Loading the override study restores its override.
+    tab.load_from(hidden_path)
+    assert set(tab.tech.cfg.optimize_hidden_columns) == {
+        "sigma_early_s", "sigma_late_s"}
+
+    # Updating columns via the Config dialog (from_columns=False) updates the default.
+    settings = tab._layout_settings(OPTIMIZE_COLUMN_IDS, ["sigma_early_s", "sigma_late_s"])
+    w.apply_config_settings(settings, from_columns=False)
+    updated_path = tmp_path / "after-config.optimize.toml"
+    tab.save_to(updated_path)
+    updated_parsed = load_problem(updated_path)
+    assert updated_parsed.view is not None
+    assert updated_parsed.view.table.column_order is None
+    assert updated_parsed.view.table.hidden_columns is None

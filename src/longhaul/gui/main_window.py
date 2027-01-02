@@ -1583,6 +1583,8 @@ class MainWindow(QMainWindow):
                 tab.tech.cfg = adopted
                 if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
                     tab.tech.revision = self.tech.revision
+        if not from_columns:
+            self.optimize_tab.note_config_column_default(adopted)
         self.optimize_tab.refresh_job_limit()
         self.optimize_tab.apply_column_layout()
         if self._config_dialog is not None:
