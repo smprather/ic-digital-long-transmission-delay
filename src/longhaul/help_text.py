@@ -215,7 +215,7 @@ read-only (glob, quote it; repeatable; a plain run directory or its
 cache/ works, and several unquoted values after one flag work too). New
 probes still go to this run; attached cache/probes/<key>/, cache/drive/
 and cache/seed-probes/ results are read through. Skips this run, non-run
-dirs, runs with no probes, and runs whose probes are all from another
+dirs, runs with an empty cache, and runs whose cached results are all from another
 longhaul version (lossless: version is in the probe key). Lookup is own
 cache then attached caches, newest probes.jsonl first. One summary line
 is printed to stderr and logged; the status bar shows `cache-from: N runs`
@@ -376,7 +376,7 @@ cache/solves.jsonl without writing them, prints one summary line to stderr
 and logs it, and shows
 `cache-from: N runs` in the status bar (warning colour when a pattern
 matched nothing or nothing attached). Runs from another longhaul version
-or with no probes are skipped losslessly. See 'longhaul help logs'.""",
+or with an empty cache are skipped losslessly. See 'longhaul help logs'.""",
     "config": """\
 Writing config.toml / onboarding a PDK (essentials)
 ===================================================

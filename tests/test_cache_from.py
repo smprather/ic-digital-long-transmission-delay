@@ -81,15 +81,15 @@ def test_classify_skip_reasons(tmp_path):
     no_cache.mkdir()
     assert classify(no_cache, OURS) == "not a run"
     no_probes = _run(tmp_path, "no-probes")
-    assert classify(no_probes, OURS) == "no probes"
+    assert classify(no_probes, OURS) == "empty cache"
     empty = _run(tmp_path, "empty", raw="")
-    assert classify(empty, OURS) == "no probes"
+    assert classify(empty, OURS) == "empty cache"
     garbage = _run(tmp_path, "garbage", raw="not json\n{\n")
-    assert classify(garbage, OURS) == "no probes"
+    assert classify(garbage, OURS) == "empty cache"
     old = _run(tmp_path, "old", [_record({**OURS, "version": "2025.01.01"})])
     assert classify(old, OURS) == "other version"
     assert set(SKIP_REASONS) == {
-        "this run", "not a run", "no probes", "other version"}
+        "this run", "not a run", "empty cache", "other version"}
 
 
 def test_classify_counts_matching_and_other_settings(tmp_path):
@@ -186,15 +186,15 @@ def test_summary_exact_form():
         for i in range(9))
     skipped = tuple(
         [(Path(f"/runs/o{i}"), "other version") for i in range(25)]
-        + [(Path(f"/runs/n{i}"), "no probes") for i in range(6)]
+        + [(Path(f"/runs/n{i}"), "empty cache") for i in range(6)]
         + [(Path("/runs/self"), "this run")])
     report = CacheFromReport(
         patterns=("longhaul/runs/*",), matched=41, attached=attached,
         skipped=skipped, empty_patterns=())
     assert report.summary() == (
         "cache-from 'longhaul/runs/*': 41 runs, 9 attached "
-        "(3120 probes for this config); skipped 25 other version, "
-        "6 no probes, 1 this run")
+        "(3120 cached results for this config); skipped 25 other version, "
+        "6 empty cache, 1 this run")
     assert report.warning() is None
 
 
@@ -204,17 +204,17 @@ def test_summary_multiple_patterns_and_omits_empty_skipped():
         attached=(AttachedRun(Path("/runs/a"), Path("/runs/a/cache"), 2, 3),),
         skipped=(), empty_patterns=())
     assert report.summary() == (
-        "cache-from 'a', 'b': 1 runs, 1 attached (2 probes for this config)")
+        "cache-from 'a', 'b': 1 runs, 1 attached (2 cached results for this config)")
 
 
 def test_summary_counts_zero_skipped_reasons_omitted():
-    skipped = ((Path("/runs/n"), "no probes"), (Path("/runs/old"), "other version"))
+    skipped = ((Path("/runs/n"), "empty cache"), (Path("/runs/old"), "other version"))
     report = CacheFromReport(
         patterns=("p",), matched=3, attached=(),
         skipped=skipped, empty_patterns=())
     assert report.summary() == (
-        "cache-from 'p': 3 runs, 0 attached (0 probes for this config); "
-        "skipped 1 other version, 1 no probes")
+        "cache-from 'p': 3 runs, 0 attached (0 cached results for this config); "
+        "skipped 1 other version, 1 empty cache")
 
 
 def test_warning_messages():
@@ -222,10 +222,10 @@ def test_warning_messages():
     empty = CacheFromReport((pattern,), 0, (), (), (pattern,))
     assert empty.warning() == (
         f"cache-from: no run matched '{pattern}'; "
-        "cache-from: no usable run; probes will all be simulated")
+        "cache-from: no usable run; everything will be simulated")
     nothing = CacheFromReport(("a",), 0, (), (), ())
     assert nothing.warning() == (
-        "cache-from: no usable run; probes will all be simulated")
+        "cache-from: no usable run; everything will be simulated")
     attached = AttachedRun(Path("/runs/a"), Path("/runs/a/cache"), 1, 0)
     partial = CacheFromReport(("a", "b"), 1, (attached,), (), ("b",))
     assert partial.warning() == "cache-from: no run matched 'b'"
@@ -234,17 +234,17 @@ def test_warning_messages():
     two_empty = CacheFromReport(("x", "y"), 0, (), (), ("x", "y"))
     assert two_empty.warning() == (
         "cache-from: no run matched 'x'; cache-from: no run matched 'y'; "
-        "cache-from: no usable run; probes will all be simulated")
+        "cache-from: no usable run; everything will be simulated")
 
 
 def test_details_has_one_line_per_run():
     attached = AttachedRun(Path("/runs/a"), Path("/runs/a/cache"), 4, 2)
     report = CacheFromReport(
-        ("p",), 2, (attached,), ((Path("/runs/s"), "no probes"),), ())
+        ("p",), 2, (attached,), ((Path("/runs/s"), "empty cache"),), ())
     lines = report.details().splitlines()
     assert len(lines) == 2
     assert "/runs/a" in lines[0] and "4" in lines[0]
-    assert "/runs/s" in lines[1] and "no probes" in lines[1]
+    assert "/runs/s" in lines[1] and "empty cache" in lines[1]
 
 
 def test_attach_and_cache_dirs(tmp_path):

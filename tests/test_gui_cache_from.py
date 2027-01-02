@@ -209,7 +209,7 @@ def _label_report(*, warning: bool = False):
             AttachedRun(Path("/runs/a"), Path("/runs/a/cache"), 10, 2),
             AttachedRun(Path("/runs/b"), Path("/runs/b/cache"), 5, 0),
         ),
-        skipped=((Path("/runs/s"), "no probes"),),
+        skipped=((Path("/runs/s"), "empty cache"),),
         empty_patterns=())
 
 

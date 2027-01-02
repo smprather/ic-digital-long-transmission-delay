@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-SKIP_REASONS = ("this run", "not a run", "no probes", "other version")
+SKIP_REASONS = ("this run", "not a run", "empty cache", "other version")
 
 
 @dataclass(frozen=True)
@@ -32,7 +32,7 @@ class CacheFromReport:
         probes = sum(run.probes for run in self.attached)
         text = (f"cache-from {shown}: {self.matched} runs, "
                 f"{len(self.attached)} attached "
-                f"({probes} probes for this config)")
+                f"({probes} cached results for this config)")
         counts = Counter(reason for _run_dir, reason in self.skipped)
         order = tuple(reversed(SKIP_REASONS))
         parts = [f"{counts[reason]} {reason}"
@@ -45,7 +45,7 @@ class CacheFromReport:
         parts = [f"cache-from: no run matched '{pattern}'"
                  for pattern in self.empty_patterns]
         if not self.attached:
-            parts.append("cache-from: no usable run; probes will all be simulated")
+            parts.append("cache-from: no usable run; everything will be simulated")
         return "; ".join(parts) if parts else None
 
     def details(self) -> str:
@@ -53,7 +53,7 @@ class CacheFromReport:
         for run in self.attached:
             extra = f", {run.other} other settings" if run.other else ""
             lines.append(
-                f"{run.run_dir}: {run.probes} probes for this config{extra}")
+                f"{run.run_dir}: {run.probes} cached results for this config{extra}")
         for run_dir, reason in self.skipped:
             lines.append(f"{run_dir}: skipped ({reason})")
         return "\n".join(lines)
@@ -69,9 +69,9 @@ def classify(run_dir: Path, ours: dict) -> AttachedRun | str:
     try:
         text = journal.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return "no probes"
+        return "empty cache"
     if not text.strip():
-        return "no probes"
+        return "empty cache"
     ours_settings = {key: value for key, value in ours.items() if key != "config"}
     saw_record = False
     saw_same_version = False
@@ -99,7 +99,7 @@ def classify(run_dir: Path, ours: dict) -> AttachedRun | str:
         else:
             other += 1
     if not saw_record:
-        return "no probes"
+        return "empty cache"
     if not saw_same_version:
         return "other version"
     return AttachedRun(run_dir=run_dir, cache_dir=cache_dir,

@@ -193,7 +193,7 @@ and exit statuses (a pending-limit kill quotes the `bjobs -l` reason,
   — new probes still go to this run's cache; attached
   `cache/seed-probes/` and `cache/drive/` results also feed coarse
   searches and cell drive measurements. Runs from another
-  longhaul version, runs with no probes, and non-run dirs are skipped
+  longhaul version, runs with an empty cache, and non-run dirs are skipped
   losslessly (one summary line at launch, plus a `cache-from: N runs` status-bar
   label). `--resume` re-expands stored patterns; an explicit flag
   replaces them.
