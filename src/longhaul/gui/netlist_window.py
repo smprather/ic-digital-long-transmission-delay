@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.gui import format as gui_format
+from longhaul.gui.editor import editor_tooltip, open_temp_in_editor
 from longhaul.gui.netlist_highlight import (
     SpiceSyntaxHighlighter,
     TokenizeFn,
@@ -72,6 +73,11 @@ class NetlistView(QWidget):
         self.copy_button = QPushButton("Copy")
         self.copy_button.setEnabled(False)
         self.copy_button.clicked.connect(self._copy)
+        self.open_editor_button = QPushButton("Open in editor")
+        self.open_editor_button.setEnabled(False)
+        self.open_editor_button.setToolTip(
+            editor_tooltip("a temporary copy of this netlist"))
+        self.open_editor_button.clicked.connect(self._open_in_editor)
         self.save_button = QPushButton("Save as…")
         self.save_button.setEnabled(False)
         self.save_button.clicked.connect(self._save_as)
@@ -87,6 +93,7 @@ class NetlistView(QWidget):
         if self.pop_out_button is not None:
             self.button_row.addWidget(self.pop_out_button)
         self.button_row.addWidget(self.copy_button)
+        self.button_row.addWidget(self.open_editor_button)
         self.button_row.addWidget(self.save_button)
 
         layout = QVBoxLayout(self)
@@ -112,6 +119,7 @@ class NetlistView(QWidget):
         self._base_note = ""
         self.note_label.setText("")
         self.copy_button.setEnabled(False)
+        self.open_editor_button.setEnabled(False)
         self.save_button.setEnabled(False)
         if self.pop_out_button is not None:
             self.pop_out_button.setEnabled(False)
@@ -164,6 +172,7 @@ class NetlistView(QWidget):
                 f"{probe.key[:12]}).")
         self._set_note()
         self.copy_button.setEnabled(bool(self._edges))
+        self.open_editor_button.setEnabled(bool(self._edges))
         self.save_button.setEnabled(bool(self._edges))
         if self.pop_out_button is not None:
             self.pop_out_button.setEnabled(bool(self._edges))
@@ -212,16 +221,29 @@ class NetlistView(QWidget):
             return
         self._set_note()
 
-    def _save_as(self, dialog_parent: QWidget | None = None) -> None:
-        if not self._edges or self._built is None or self._result is None or self._route is None:
-            return
+    def _default_filename(self) -> str:
         edge = self._visible_edge()
+        assert self._result is not None and self._route is not None
         probe = self._result.probe
         assert probe is not None
         route = self._route
-        default = (f"{route.layer}_{route.family}{route.drive}_"
-                   f"L{route.length_um:g}_N{probe.n_stages}_{edge}.sp")
-        path = _ask_path(dialog_parent or self, default)
+        return (f"{route.layer}_{route.family}{route.drive}_"
+                f"L{route.length_um:g}_N{probe.n_stages}_{edge}.sp")
+
+    def _open_in_editor(self) -> None:
+        if not self._edges or self._built is None or self._result is None or self._route is None:
+            return
+        ok, error, _path = open_temp_in_editor(
+            self.text(self._visible_edge()), self._default_filename())
+        if not ok:
+            self._set_note(error)
+        else:
+            self._set_note()
+
+    def _save_as(self, dialog_parent: QWidget | None = None) -> None:
+        if not self._edges or self._built is None or self._result is None or self._route is None:
+            return
+        path = _ask_path(dialog_parent or self, self._default_filename())
         if not path:
             return
         self.save_to(Path(path))
@@ -247,6 +269,7 @@ class NetlistWindow(QWidget):
         self.info_label = self.view.info_label
         self.note_label = self.view.note_label
         self.copy_button = self.view.copy_button
+        self.open_editor_button = self.view.open_editor_button
         self.save_button = self.view.save_button
         # Re-route Save As dialog parent to this window so callers mocking
         # `_ask_path` see the NetlistWindow as parent.

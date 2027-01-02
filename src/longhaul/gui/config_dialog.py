@@ -35,6 +35,7 @@ from longhaul.config import (
 )
 from longhaul.config_update import update_reduce_settings
 from longhaul.errors import ConfigError
+from longhaul.gui.editor import editor_tooltip, open_in_editor
 
 _ALGO_LABELS = {
     "none": "none (full unreduced RC netlist)",
@@ -491,9 +492,15 @@ class ConfigDialog(QDialog):
         self._column_labels = column_labels
 
         layout = QVBoxLayout(self)
+        path_row = QHBoxLayout()
         self.path_label = QLabel(f"Config file: {cfg.path}")
         self.path_label.setWordWrap(True)
-        layout.addWidget(self.path_label)
+        path_row.addWidget(self.path_label, 1)
+        self.open_editor_button = QPushButton("Open in editor", self)
+        self.open_editor_button.setToolTip(editor_tooltip("config.toml"))
+        self.open_editor_button.clicked.connect(self._open_in_editor)
+        path_row.addWidget(self.open_editor_button)
+        layout.addLayout(path_row)
 
         self.tabs = QTabWidget(self)
         self.reduce_page = ReduceSettingsPage(cfg, self)
@@ -615,8 +622,12 @@ class ConfigDialog(QDialog):
 
     def _refresh_save_enabled(self) -> None:
         p = self._cfg.path
-        writable = p.is_file() and os.access(p, os.W_OK)
+        exists = p.is_file()
+        writable = exists and os.access(p, os.W_OK)
         self.save_button.setEnabled(writable)
+        self.open_editor_button.setEnabled(exists)
+        self.open_editor_button.setToolTip(
+            editor_tooltip("config.toml") if exists else f"{p} does not exist")
         if not writable:
             self.save_button.setToolTip(f"{p} does not exist or is not writable")
         else:
@@ -624,6 +635,13 @@ class ConfigDialog(QDialog):
                 "Write changes to config.toml (keeping comments and a new numbered "
                 ".bak backup) and apply to this session"
             )
+
+    def _open_in_editor(self) -> None:
+        ok, error = open_in_editor(self._cfg.path)
+        if not ok:
+            self.status_label.setText(f"error: {error}")
+        else:
+            self.status_label.setText(f"Opened {self._cfg.path} in editor.")
 
     def _clear_status(self) -> None:
         self.status_label.setText("")
