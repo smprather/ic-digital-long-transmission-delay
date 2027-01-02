@@ -101,9 +101,9 @@ from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.solve_report import default_report_filename, export_solve_report
 from longhaul.gui.solve_waveform import draw_solve_waveform, fit_legend
-from longhaul.gui.wave_hover import WaveHover
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import THEMES, current_theme, install_theme
+from longhaul.gui.wave_hover import WaveHover
 from longhaul.gui.widgets import (
     ABOVE_DENSITY_HELP,
     ABOVE_SCALE_HELP,
@@ -124,7 +124,6 @@ from longhaul.gui.widgets import (
     SectionHeading,
     bottom_bar,
     format_input_length,
-    format_length,
     read_input_length,
     read_length,
     set_running_indicator,
@@ -1213,7 +1212,7 @@ class MainWindow(QMainWindow):
             vdd_boost_pct=self.vdd_boost_slider.value(),
             decap_cell=(self.decap_combo.currentText()
                         if self.decap_combo.isEnabled() else ""),
-            decap_count=(int(round(self.decap_count_slider.value()))
+            decap_count=(round(self.decap_count_slider.value())
                          if self.decap_count_slider.isEnabled() else 0),
             decap_pin_ohms=(self.decap_pin_slider.value()
                             if self.decap_pin_slider.isEnabled() else 0.0),
@@ -1492,6 +1491,7 @@ class MainWindow(QMainWindow):
                 on_validate=self.validate_config_settings,
                 column_labels=self.optimize_tab.column_labels,
                 sweep_column_labels=self.sweep_tab.column_labels,
+                sweep_default_hidden=self.sweep_tab.default_hidden_columns,
             )
         self._config_dialog.refresh_from(self.tech.cfg)
         self._config_dialog.show()

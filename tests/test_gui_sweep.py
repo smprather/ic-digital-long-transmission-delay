@@ -759,7 +759,7 @@ def test_sweep_finished_on_a_hidden_tab_redraws_when_shown(win, qtbot):
         lambda: bool(tab.plot_panels) and all(p.has_data() for p in tab.plot_panels.values()),
         timeout=5000,
     )
-    assert not tab._plots_dirty
+    assert not tab._redraw_pending
 
 
 def test_clicking_a_plot_point_selects_row_and_highlights_all_panels(win, qtbot):
@@ -779,6 +779,11 @@ def test_clicking_a_plot_point_selects_row_and_highlights_all_panels(win, qtbot)
         assert selected.point == target.point
         for panel in (*tab.plot_panels.values(), dialog.panel):
             assert len(panel._selection_ring.getData()[0]) == 1
+        tab.plot_panels["n_stages"].pointClicked.emit(None)
+        assert tab.results_table.selected_point() is None
+        assert not tab.results_table.solve_button.isEnabled()
+        for panel in (*tab.plot_panels.values(), dialog.panel):
+            assert len(panel._selection_ring.getData()[0]) == 0
     finally:
         dialog.close()
 
@@ -864,7 +869,10 @@ def test_shutdown_drops_queued_points_and_resumes_the_main_tab(qtbot, pdk, tmp_p
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: len(w.sweep_tab.points) == 1, timeout=5000)
     threading.Timer(0.1, release.set).start()
+    worker = w.sweep_tab._worker
+    assert worker.receivers(worker.phase) > 0
     w.sweep_tab.shutdown()
+    assert worker.receivers(worker.phase) == 0
     text, count = w.sweep_tab.status_label.text(), len(w.sweep_tab.points)
     qtbot.wait(100)
     assert not w.jobs.busy
@@ -1300,7 +1308,6 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
     assert tab.point_count_label.text() == count_before
     assert tab.preview_scroll.height() == preview_height_before
     assert tab.controls_scroll.height() == controls_height_before
-    qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
     qtbot.wait(220)  # longer than COUNT_MS so any delayed re-plan bounce would show up
 
     assert len(calls) == 6
@@ -1342,7 +1349,6 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
     assert tab.draft_label.text() == ""
 
     tab.add_metric("delay_late_s")
-    qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
     assert tuple(tab.plot_panels) == ("delay_late_s",)
     assert tab.enlarge_button.isEnabled()
     assert not tab.legend_widget.isHidden()
@@ -2132,3 +2138,25 @@ def test_a_finished_preview_worker_is_joined_before_it_is_released(win, qtbot, m
     tab.plan_button.click()
     qtbot.waitUntil(lambda: not tab.preview_busy and not tab._preview_workers, timeout=5000)
     assert () in joined
+
+
+def test_final_clock_and_one_units_refresh(win, qtbot, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    tab._run.started -= 65
+    tab._elapsed_timer.stop()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab._run.elapsed >= 65
+    assert tab.status_label.text().endswith(sweep_tab_module.gui_format.format_clock(tab._run.elapsed))
+    calls = []
+    original = tab.results_table._refresh
+
+    def count(*args, **kwargs):
+        calls.append(True)
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(tab.results_table, "_refresh", count)
+    tab.refresh_units()
+    assert len(calls) == 1

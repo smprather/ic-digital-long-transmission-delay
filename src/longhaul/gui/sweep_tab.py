@@ -1000,8 +1000,6 @@ class SweepTab(QWidget):
         self._selected_point_key: tuple | None = None
         self._hover_spec: HoverSpec = HoverSpec()
         self._hover_card = SweepHoverCard(self)
-        self._plots_dirty = False
-        self._flush_scheduled = False
         self._columns = 1
         self._painted_run: RunSnapshot | None = None
         self._painted_count = -1
@@ -1544,12 +1542,17 @@ class SweepTab(QWidget):
             row._axis.refresh_units()
         self.side_routes.refresh_units()
         self._refresh_params_table()
-        self.results_table.refresh_units()
-        self._redraw()
+        if self._shown is None:
+            self.results_table.refresh_units()
+        else:
+            self._redraw()
 
     def column_labels(self) -> dict[str, str]:
         """Human-readable labels for the Sweep Table column picker."""
         return self.results_table.column_labels()
+
+    def default_hidden_columns(self) -> tuple[str, ...]:
+        return self.results_table.default_hidden_columns()
 
     def apply_column_layout(self) -> None:
         """Apply ``[gui] sweep_column_order / sweep_hidden_columns`` to the table."""
@@ -2383,6 +2386,7 @@ class SweepTab(QWidget):
         run = self._run
         elapsed_s = 0.0
         if run is not None:
+            run.elapsed = time.monotonic() - run.started
             elapsed_s = run.elapsed
         clock = gui_format.format_clock(elapsed_s)
         done = self._finished_count()
@@ -2434,7 +2438,6 @@ class SweepTab(QWidget):
             run.error = worker.error
             run.cancelled = worker.token.cancelled
             run.finished = True
-            run.elapsed = time.monotonic() - run.started
             if run.plan is self._displayed_plan and run.preview is None:
                 self._show_preview(
                     run.plan,
@@ -2470,6 +2473,7 @@ class SweepTab(QWidget):
             return
         worker.finished.disconnect(self._on_finished)
         worker.updated.disconnect(self._on_updated)  # points still queued must not land
+        worker.phase.disconnect(self._on_worker_phase)
         worker.estimated.disconnect(self._on_run_preview)
         self.main.jobs.cancel(worker.job.id)
         worker.wait()
@@ -2635,28 +2639,11 @@ class SweepTab(QWidget):
         if plot_columns(self.plot_viewport_width(), len(self.plot_panels)) != self._columns:
             self._relayout_plots()
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        if self._plots_dirty:
-            self._schedule_flush()
-
     def hideEvent(self, event) -> None:
         self._hover_card.hide()
         for panel in self.plot_panels.values():
             panel.hide_card()
         super().hideEvent(event)
-
-    def _schedule_flush(self) -> None:
-        if self._flush_scheduled:
-            return
-        self._flush_scheduled = True
-        QTimer.singleShot(0, self._flush_dirty_plots)
-
-    def _flush_dirty_plots(self) -> None:
-        self._flush_scheduled = False
-        if not self._plots_dirty or not self.isVisible():
-            return
-        self._redraw_incremental()
 
     def _redraw(self) -> None:
         started = time.monotonic()
@@ -2676,9 +2663,9 @@ class SweepTab(QWidget):
             self.results_table.clear()
             self._last_redraw_ms = (time.monotonic() - started) * 1000.0
             return
-        same_run = self._incremental_redraw and run is self._painted_run
+        same_run = run is self._painted_run
         same_state = (
-            same_run
+            self._incremental_redraw and same_run
             and len(run.points) == self._painted_count
             and run.finished == self._painted_finished
         )
@@ -2687,7 +2674,6 @@ class SweepTab(QWidget):
         self._painted_run = run
         self._painted_count = len(run.points)
         self._painted_finished = run.finished
-        self._plots_dirty = False
         chosen = self.chosen_metrics()
         for name, panel in self.plot_panels.items():
             if same_state and name in self._painted_names:
@@ -2696,15 +2682,10 @@ class SweepTab(QWidget):
             panel.set_data(run.plan, run.points, preserve_view=same_run)
             panel.set_selected_key(self._selected_point_key)
             self._painted_names.add(name)
-        legend_shown = (bool(self.plot_panels) and bool(run.points)
-                        and len(run.plan.curves) > 1)
-        if legend_shown:
-            self.legend_widget.set_entries(run.plan, run.points)
-        else:
-            self.legend_widget.set_entries(None, ())
+        self.legend_widget.set_entries(run.plan if self.plot_panels else None, run.points)
         for dialog in self._dialogs:
             dialog.panel.set_hover_config(self._hover_spec, chosen)
-            dialog.set_data(run.plan, run.points)
+            dialog.set_data(run.plan, run.points, preserve_view=same_run)
             dialog.set_selected_key(self._selected_point_key)
         self.results_table.set_points(run.plan, run.points, chosen)
         self._last_redraw_ms = (time.monotonic() - started) * 1000.0

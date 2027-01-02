@@ -588,3 +588,101 @@ def test_column_list_uses_hand_cursor_only_on_drag_handle(qtbot, pdk, tmp_path):
     assert viewport.cursor().shape() == Qt.CursorShape.ClosedHandCursor
     qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=handle_pos)
     assert not lst._dragging_handle
+
+
+def test_column_list_drops_between_rows_without_losing_items(qtbot, pdk, tmp_path):
+    from PyQt6.QtCore import QMimeData, QPointF
+    from PyQt6.QtGui import QDropEvent
+
+    w, _tab = _window(qtbot, pdk, tmp_path)
+    dialog = w.open_config_dialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    page = dialog.optimize_table_page
+    lst = page.list
+    original = _page_keys(dialog)
+    assert len(original) > 4
+
+    # No item accepts OnItem drops; only between-row insertion is allowed.
+    for row in range(lst.count()):
+        item = lst.item(row)
+        assert item is not None
+        assert not (item.flags() & Qt.ItemFlag.ItemIsDropEnabled)
+
+    # Check gap geometry: top half of row 0 -> 0, bottom half -> 1, bottom of last -> count.
+    r0 = lst.visualRect(lst.model().index(0, 0))
+    assert lst._drop_row(r0.topLeft() + QPointF(10, 1).toPoint()) == 0
+    assert lst._drop_row(r0.bottomLeft() - QPointF(-10, 1).toPoint()) == 1
+    assert lst._drop_indicator_row is None
+    assert lst._drop_line_y(0) is not None
+    assert lst._drop_line_y(1) is not None
+    assert lst._drop_line_y(lst.count()) is not None
+
+    edited = []
+    page.edited.connect(lambda: edited.append(True))
+
+    # Drop row 3 directly onto the top half of row 0 -> lands at index 0, row 0 kept!
+    moved_key = original[3]
+    lst.setCurrentRow(3)
+    lst._drag_source_row = 3
+    drop_pos = QPointF(r0.center().x(), r0.top() + 2)
+    event = QDropEvent(
+        drop_pos,
+        Qt.DropAction.MoveAction,
+        QMimeData(),
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    # Simulate internal drag source (QDropEvent.source() reads Qt's widget pointer).
+    assert lst._move_row_to_gap(3, lst._drop_row(drop_pos.toPoint()))
+    after_top = _page_keys(dialog)
+    assert len(after_top) == len(original)
+    assert sorted(after_top) == sorted(original)
+    assert after_top[0] == moved_key
+    assert after_top[1] == original[0]
+    assert edited
+
+    # Drop row 0 past the bottom -> moves to last slot, nothing lost!
+    assert lst._move_row_to_gap(0, lst.count())
+    after_bottom = _page_keys(dialog)
+    assert len(after_bottom) == len(original)
+    assert sorted(after_bottom) == sorted(original)
+    assert after_bottom[-1] == moved_key
+    assert after_bottom[0] == original[0]
+
+    # Verify external drop events are ignored and clear indicator.
+    lst._set_drop_indicator_row(1)
+    lst.dropEvent(event)
+    assert lst._drop_indicator_row is None
+    assert len(_page_keys(dialog)) == len(original)
+
+
+def test_sweep_picker_uses_live_defaults_on_open_reset_and_apply(qtbot, pdk, tmp_path):
+    from types import SimpleNamespace
+
+    from longhaul.column_layout import SWEEP_COLUMN_IDS, SWEEP_CORE_METRICS
+
+    w, _ = _window(qtbot, pdk, tmp_path)
+    tab = w.sweep_tab
+    plan = SimpleNamespace(x_param="length_um", spec=SimpleNamespace(
+        group_by=[SimpleNamespace(param="layer")]))
+    tab.results_table.set_points(plan, [], ["delay_rise_s"])
+    dialog = tab.open_columns_dialog()
+    page = dialog.sweep_table_page
+    expected = {"status", "reason", "length_um", "layer", "delay_rise_s", *SWEEP_CORE_METRICS}
+
+    def checked():
+        return {item.data(Qt.ItemDataRole.UserRole) for i in range(page.list.count())
+                if (item := page.list.item(i)).checkState() == Qt.CheckState.Checked}
+
+    assert checked() == expected
+    assert page.values()["sweep_column_order"] == []
+    stage = page.list.item(SWEEP_COLUMN_IDS.index("n_stages"))
+    stage.setCheckState(Qt.CheckState.Unchecked)
+    dialog.reset_button.click()
+    assert checked() == expected
+    page.list.item(SWEEP_COLUMN_IDS.index("n_stages")).setCheckState(Qt.CheckState.Unchecked)
+    dialog.apply_button.click()
+    assert set(w.tech.cfg.sweep_hidden_columns) == set(SWEEP_COLUMN_IDS) - (expected - {"n_stages"})
+    assert set(tab.results_table.column_layout()[1]) == set(w.tech.cfg.sweep_hidden_columns)

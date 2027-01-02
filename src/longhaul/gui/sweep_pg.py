@@ -16,7 +16,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QDialog,
@@ -195,6 +195,12 @@ class SweepPanelPlot(QWidget):
         self._plotted_metrics: tuple[str, ...] = ()
         self._selected_key: tuple | None = None
         self._hovered: tuple[int, ...] = ()
+        self._remote = is_remote_display()
+        self._hover_pos = QPointF()
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(50)
+        self._hover_timer.timeout.connect(lambda: self._update_hover(self._hover_pos))
         self._press_pos: QPointF | None = None
         self._pin_updating = False
         self._data_bounds: tuple[float, float, float, float] | None = None
@@ -204,6 +210,8 @@ class SweepPanelPlot(QWidget):
         self._bottom_axis = _CategoryAxis("bottom")
         self._left_axis = _IntegerAxis("left")
         self._viewbox = _SweepViewBox()
+        self._manual_view = False
+        self._viewbox.sigRangeChangedManually.connect(self._mark_manual_view)
         self._viewbox.fitRequested.connect(self.fit)
         self._viewbox.sigYRangeChanged.connect(self._reposition_pinned_markers)
 
@@ -236,7 +244,6 @@ class SweepPanelPlot(QWidget):
 
         self._curve_items: list = []
         self._pinned_items: list[tuple[pg.ScatterPlotItem, list[float]]] = []
-        self._pinned_plotted: list[PlottedPoint] = []
 
         self.setMinimumSize(MIN_PLOT_WIDTH, 220)
         layout = QVBoxLayout(self)
@@ -270,20 +277,22 @@ class SweepPanelPlot(QWidget):
         plan: SweepPlan | None,
         points: Sequence[PointResult],
         *,
-        preserve_view: bool = False,
+        preserve_view: bool | None = None,
     ) -> None:
         """Redraw this metric panel from ``plan`` and ``points``."""
-        old_range = self._viewbox.viewRange() if preserve_view and self._data_bounds else None
+        if preserve_view is None:
+            preserve_view = plan is self._plan
+        if not preserve_view or plan is None:
+            self._manual_view = False
+        old_range = self._viewbox.viewRange() if self._manual_view else None
         self._plan = plan
         self._points = tuple(points)
-        self._hovered = ()
-        self.hover_card.hide_if_owner(self)
+        self.hide_card()
 
         for item in self._curve_items:
             self.plot.removeItem(item)
         self._curve_items.clear()
         self._pinned_items.clear()
-        self._pinned_plotted.clear()
 
         style = current_theme().plot
         self._apply_style(style)
@@ -384,7 +393,6 @@ class SweepPanelPlot(QWidget):
                 self._curve_items.append(item)
                 self._pinned_items.append((item, sx))
 
-        self._pinned_plotted = [p for p in self._plotted if p.y_data is None]
         self._has_data = has_met
 
         ylabel = gui_format.unit_text(output.label)
@@ -418,7 +426,11 @@ class SweepPanelPlot(QWidget):
         self._reposition_pinned_markers()
         self._update_selection_ring()
 
+    def _mark_manual_view(self, *_args) -> None:
+        self._manual_view = True
+
     def fit(self) -> None:
+        self._manual_view = False
         if self._data_bounds is None:
             self._viewbox.setRange(xRange=(0.0, 1.0), yRange=(0.0, 1.0), padding=0.0)
             return
@@ -485,6 +497,7 @@ class SweepPanelPlot(QWidget):
             self._apply_style(current_theme().plot)
 
     def hide_card(self) -> None:
+        self._hover_timer.stop()
         self._hovered = ()
         self.hover_card.hide_if_owner(self)
 
@@ -496,11 +509,17 @@ class SweepPanelPlot(QWidget):
         """Return indices of nearest ``PlottedPoint``(s) within ``radius`` px."""
         if not self._plotted:
             return ()
+        cursor = self._viewbox.mapSceneToView(scene_pos)
+        dx, dy = self._viewbox.viewPixelSize()
+        if not (math.isfinite(dx) and math.isfinite(dy) and dx > 0 and dy > 0):
+            return ()
+        x, y = cursor.x(), cursor.y()
+        pinned = self._pinned_y()
         best_dist = math.inf
         dists: list[tuple[int, float]] = []
         for idx, pp in enumerate(self._plotted):
-            pt = self._marker_scene_pos(pp)
-            dist = math.hypot(pt.x() - scene_pos.x(), pt.y() - scene_pos.y())
+            marker_y = pinned if pp.y_data is None else pp.y_data
+            dist = math.hypot((pp.x_data - x) / dx, (marker_y - y) / dy)
             dists.append((idx, dist))
             best_dist = min(best_dist, dist)
         if best_dist > radius:
@@ -543,8 +562,12 @@ class SweepPanelPlot(QWidget):
             if etype == QEvent.Type.Leave:
                 self.hide_card()
             elif etype == QEvent.Type.MouseMove:
-                if not is_remote_display() or not (event.buttons() & Qt.MouseButton.LeftButton):
+                if not self._remote:
                     self._update_hover(event.position())
+                elif not event.buttons():
+                    self._hover_pos = event.position()
+                    if not self._hover_timer.isActive():
+                        self._hover_timer.start()
             elif etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 self._press_pos = event.position()
                 self.hide_card()
@@ -651,7 +674,7 @@ class SweepLegendWidget(QWidget):
     def _rebuild(self) -> None:
         self._clear()
         plan = self._plan
-        if plan is None or not plan.curves:
+        if plan is None:
             self.setVisible(False)
             return
         style = current_theme().plot
@@ -669,7 +692,8 @@ class SweepLegendWidget(QWidget):
             entries.append((_Swatch(color=style.ink, marker="s"), "even fix"))
         if "restorer" in fixes:
             entries.append((_Swatch(color=style.ink, marker="^"), "restorer fix"))
-        if not entries:
+        # A lone curve needs a legend only when it has extra marker entries.
+        if len(plan.curves) <= 1 and len(entries) == len(plan.curves):
             self.setVisible(False)
             return
         cols = max(1, min(4, len(entries)))
@@ -708,9 +732,10 @@ class SweepEnlargeDialog(QDialog):
         layout.addWidget(self.legend)
         layout.addWidget(self.panel, 1)
 
-    def set_data(self, plan: SweepPlan, points: Sequence[PointResult]) -> None:
+    def set_data(self, plan: SweepPlan, points: Sequence[PointResult], *,
+                 preserve_view: bool | None = None) -> None:
         self.legend.set_entries(plan, points)
-        self.panel.set_data(plan, points)
+        self.panel.set_data(plan, points, preserve_view=preserve_view)
 
     def set_selected_key(self, key: tuple | None) -> None:
         self.panel.set_selected_key(key)

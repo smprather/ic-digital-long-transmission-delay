@@ -168,6 +168,11 @@ def test_clean_shutdown_saves_and_resume_restores_all_tabs_and_cache(qtbot, pdk,
         sweep.run_button.click()
         qtbot.waitUntil(lambda: not sweep.running and len(sweep.points) > 0, timeout=5000)
         sweep_point_count = len(sweep.points)
+        sweep.results_table.set_column_filter("status", Excluded(frozenset({"failed"})))
+        sweep.results_table.set_column_filter("length_um", FilterRange(lo=0))
+        assert sweep.results_table.select_point(sweep.points[0])
+        selected_point = sweep.points[0].point
+        sweep_filters = sweep.results_table.column_filters()
 
         # 3. Optimize tab: run optimization, apply a filter, change plot choices,
         #    and select a row.
@@ -246,6 +251,10 @@ def test_clean_shutdown_saves_and_resume_restores_all_tabs_and_cache(qtbot, pdk,
         assert len(sweep2.points) == sweep_point_count
         assert sweep2.export_button.isEnabled()
         assert bool(sweep2.plot_panels)
+        assert sweep2.results_table.selected_point().point == selected_point
+        assert sweep2.results_table.column_filters() == sweep_filters
+        for panel in sweep2.plot_panels.values():
+            assert len(panel._selection_ring.getData()[0]) == 1
 
         # Applying best from the resumed Optimize tab works right away.
         opt2.apply_button.click()

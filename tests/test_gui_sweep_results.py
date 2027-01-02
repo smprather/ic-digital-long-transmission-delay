@@ -1,5 +1,7 @@
 """Coverage for sweep table filtering, selection, and live updates."""
 
+import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +10,7 @@ from PyQt6.QtCore import Qt
 
 from longhaul import outputs
 from longhaul.column_layout import SWEEP_COLUMN_IDS, SWEEP_CORE_METRICS
+from longhaul.gui import format as gui_format
 from longhaul.gui.sweep_results import SweepResultsTable, point_key
 from longhaul.gui.table_filter import Excluded, Range
 from longhaul.model import RouteInputs
@@ -237,3 +240,94 @@ def test_context_menu_position_excludes_index(sample, monkeypatch):
         pos.setX(w.header.sectionViewportPosition(logical) + 2)
         w.header.contextMenuRequested.emit(viewport.mapToGlobal(pos))
         assert len(opened) == logical
+
+
+def test_json_state_nested_key_and_filters(sample, qtbot):
+    w, plan, points = sample
+    w.set_column_filter("layer", Excluded(frozenset({"M2", "M3"})))
+    w.set_column_filter("length_um", Range(15, 30, True))
+    w.select_point(points[0])
+    state = json.loads(json.dumps(w.capture_state()))
+    assert state["selected_key"] == [[["layer", "M1"]], 20]
+    copy = SweepResultsTable()
+    qtbot.addWidget(copy)
+    copy.set_points(plan, points, [])
+    copy.restore_state(state)
+    assert copy.selected_point() is points[0]
+    assert copy.column_filters() == w.column_filters()
+    assert copy.table.rowCount() == 1
+    with qtbot.assertNotEmitted(copy.pointSelected):
+        assert not copy.select_point(None)
+    assert copy.selected_point() is None
+    assert not copy.solve_button.isEnabled()
+
+
+def test_bad_and_old_table_state(sample):
+    w, _, _ = sample
+    w.restore_state({"column_filters": {
+        "Routing layer": Excluded(frozenset({"M1"})),
+        "status": {"kind": "excluded", "values": [[]]},
+        "length_um": {"kind": "range", "lo": "oops"},
+        "reason": None,
+    }, "sort": [999, 55], "selected_key": [["bad"]]})
+    assert w.column_filters() == {"layer": Excluded(frozenset({"M1"}))}
+    assert w.table.rowCount() == 1
+    assert w.selected_point() is None
+    w.restore_state({"column_filters": ["old"]})
+    assert w.column_filters() == {}
+
+
+def test_filter_follows_auto_scale_and_explicit_time_units(sample):
+    w, plan, points = sample
+    before = gui_format.current_units()
+    try:
+        gui_format.set_units(time="auto")
+        key = "delay_rise_s"
+        w.set_points(plan, points, [key])
+        header = w.column_labels()[key]
+        assert header.endswith("(ps)")
+        w.set_column_filter(header, Range(150, 250))
+        large = replace(points[0].result.probe, delay_rise_s=2e-9)
+        extra = replace(points[0], result=replace(points[0].result, probe=large),
+                        point=replace(points[0].point, x=40))
+        w.set_points(plan, [*points, extra], [key])
+        assert w.column_filters() == {key: Range(0.15, 0.25)}
+        assert w.table.rowCount() == 1
+        assert "(ns)" in w.filter_status.text()
+        assert section(key) in w.header.active_sections()
+        saved = json.loads(json.dumps(w.capture_state()))
+        gui_format.set_units(time="ps")
+        w.refresh_units()
+        assert w.column_filters() == {key: Range(150, 250)}
+        assert w.table.rowCount() == 1
+        w.set_column_filter(key, None)
+        assert w.table.rowCount() == 4
+        w.restore_state(saved)
+        assert w.column_filters() == {key: Range(150, 250)}
+        assert w.table.rowCount() == 1
+    finally:
+        gui_format.set_units(time=before.time)
+
+
+def test_live_updates_reuse_cells_and_keep_scroll(sample, qtbot):
+    w, plan, points = sample
+    rows = [replace(points[0], point=replace(points[0].point, x=x)) for x in range(80)]
+    w.resize(620, 240)
+    w.show()
+    w.table.sortItems(0, Qt.SortOrder.AscendingOrder)
+    w.set_points(plan, rows, [])
+    qtbot.waitUntil(lambda: w.table.verticalScrollBar().maximum() > 10)
+    w.select_point(rows[0])
+    vertical, horizontal = w.table.verticalScrollBar(), w.table.horizontalScrollBar()
+    vertical.setValue(10)
+    horizontal.setValue(2)
+    assert horizontal.value() == 2
+    cell = w.table.item(1, 0)
+    header = w.table.horizontalHeaderItem(1)
+    updated = replace(rows[0], point=replace(rows[0].point, x=80))
+    w.set_points(plan, [*rows, updated], [])
+    assert w.table.item(1, 0) is cell
+    assert w.table.horizontalHeaderItem(1) is header
+    assert w.table.updatesEnabled()
+    assert (vertical.value(), horizontal.value()) == (10, 2)
+    assert w.selected_point() == rows[0]

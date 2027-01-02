@@ -105,6 +105,8 @@ class FilterHeader(QHeaderView):
         """
         left = self.sectionViewportPosition(section)
         width = self.sectionSize(section)
+        if self.isSectionHidden(section) or width <= 0:
+            return QRect()
         right = left + width - FUNNEL_MARGIN
         arrow = self.arrow_rect(section)
         if arrow.isValid() and arrow.left() > left + width // 2:
@@ -138,7 +140,7 @@ class FilterHeader(QHeaderView):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
             for section in sorted(self._filterable):
-                if not 0 <= section < self.count():
+                if not 0 <= section < self.count() or self.isSectionHidden(section):
                     continue
                 rect = self.funnel_rect(section)
                 if rect.width() <= 0:

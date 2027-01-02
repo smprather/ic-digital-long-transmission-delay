@@ -2,10 +2,10 @@
 
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 from PyQt6.QtCore import QPoint, QRect, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -86,12 +86,17 @@ class _ColumnGripDelegate(QStyledItemDelegate):
 class _ColumnListWidget(QListWidget):
     """Checklist whose rows reorder strictly by dragging the right-side grip handle."""
 
+    reordered = pyqtSignal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._hover_handle_row = -1
         self._dragging_handle = False
+        self._drag_source_row = -1
+        self._drop_indicator_row: int | None = None
         self.setDragDropMode(QListWidget.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setDropIndicatorShown(False)
         self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -100,6 +105,79 @@ class _ColumnListWidget(QListWidget):
         viewport.setMouseTracking(True)
         viewport.setCursor(Qt.CursorShape.ArrowCursor)
         self.setItemDelegate(_ColumnGripDelegate(self))
+
+    def _drop_row(self, pos: QPoint) -> int:
+        """Gap index in ``0..count()`` where a drop at ``pos`` will insert."""
+        count = self.count()
+        if count == 0:
+            return 0
+        index = self.indexAt(pos)
+        if index.isValid():
+            rect = self.visualRect(index)
+            return index.row() if pos.y() < rect.center().y() else index.row() + 1
+        return 0 if pos.y() <= 0 else count
+
+    def _drop_line_y(self, row: int) -> int | None:
+        count = self.count()
+        model = self.model()
+        viewport = self.viewport()
+        if count == 0 or model is None or viewport is None:
+            return None
+        if row <= 0:
+            rect = self.visualRect(model.index(0, 0))
+            return max(3, rect.top() + 1) if rect.isValid() else None
+        if row >= count:
+            rect = self.visualRect(model.index(count - 1, 0))
+            return min(viewport.height() - 4, rect.bottom()) if rect.isValid() else None
+        rect = self.visualRect(model.index(row, 0))
+        return rect.top() if rect.isValid() else None
+
+    def _set_drop_indicator_row(self, row: int | None) -> None:
+        if row != self._drop_indicator_row:
+            self._drop_indicator_row = row
+            viewport = self.viewport()
+            if viewport is not None:
+                viewport.update()
+
+    def _move_row_to_gap(self, src: int, gap: int) -> bool:
+        """Move ``src`` to insertion gap ``gap`` in ``0..count()``. Returns True if moved."""
+        count = self.count()
+        if src < 0 or src >= count:
+            return False
+        gap = max(0, min(count, gap))
+        if gap in (src, src + 1):
+            return False
+        dst = gap - 1 if gap > src else gap
+        item = self.takeItem(src)
+        if item is None:
+            return False
+        self.insertItem(dst, item)
+        self.setCurrentRow(dst)
+        self.reordered.emit()
+        return True
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        row = self._drop_indicator_row
+        if row is None:
+            return
+        y = self._drop_line_y(row)
+        viewport = self.viewport()
+        if y is None or viewport is None:
+            return
+        color = QColor(current_theme().accent)
+        painter = QPainter(viewport)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(color, 2)
+        painter.setPen(pen)
+        left = 6
+        right = viewport.width() - 6
+        painter.drawLine(left, y, right, y)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(left - 3, y - 3, 6, 6)
+        painter.drawEllipse(right - 3, y - 3, 6, 6)
+        painter.end()
 
     def handle_rect(self, row: int) -> QRect:
         """Rect of the right-side drag handle for ``row``, in viewport coordinates."""
@@ -158,11 +236,10 @@ class _ColumnListWidget(QListWidget):
 
     def mousePressEvent(self, event) -> None:
         pos = event.position().toPoint()
-        on_handle = (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._row_at_handle(pos) >= 0
-        )
+        handle_row = self._row_at_handle(pos)
+        on_handle = event.button() == Qt.MouseButton.LeftButton and handle_row >= 0
         self._dragging_handle = on_handle
+        self._drag_source_row = handle_row if on_handle else -1
         self._set_cursor_for(pos)
         super().mousePressEvent(event)
 
@@ -173,20 +250,56 @@ class _ColumnListWidget(QListWidget):
             super().startDrag(supportedActions)
         finally:
             self._dragging_handle = False
+            self._drag_source_row = -1
+            self._set_drop_indicator_row(None)
             viewport = self.viewport()
             if viewport is not None:
                 pos = viewport.mapFromGlobal(viewport.cursor().pos())
                 self._set_cursor_for(pos)
 
+    def dragEnterEvent(self, event) -> None:
+        if event.source() is not self:
+            event.ignore()
+            return
+        self._set_drop_indicator_row(self._drop_row(event.position().toPoint()))
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+
+    def dragMoveEvent(self, event) -> None:
+        if event.source() is not self:
+            event.ignore()
+            return
+        self._set_drop_indicator_row(self._drop_row(event.position().toPoint()))
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._set_drop_indicator_row(None)
+        super().dragLeaveEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:
         self._dragging_handle = False
+        self._drag_source_row = -1
+        self._set_drop_indicator_row(None)
         super().mouseReleaseEvent(event)
         self._set_cursor_for(event.position().toPoint())
 
     def dropEvent(self, event) -> None:
+        self._set_drop_indicator_row(None)
+        if event.source() is not self:
+            event.ignore()
+            return
+        pos = event.position().toPoint()
+        src = self._drag_source_row if self._drag_source_row >= 0 else self.currentRow()
+        gap = self._drop_row(pos)
         self._dragging_handle = False
-        super().dropEvent(event)
-        self._set_cursor_for(event.position().toPoint())
+        self._drag_source_row = -1
+        self._move_row_to_gap(src, gap)
+        # Prevent QAbstractItemView::startDrag from calling clearOrRemove() on MoveAction
+        # since we already moved the row atomically above.
+        event.setDropAction(Qt.DropAction.IgnoreAction)
+        event.accept()
+        self._set_cursor_for(pos)
 
 _ALGO_LABELS = {
     "none": "none (full unreduced RC netlist)",
@@ -537,6 +650,7 @@ class OptimizeTablePage(QWidget):
         column_ids: tuple[str, ...] = OPTIMIZE_COLUMN_IDS,
         order_key: str = "optimize_column_order",
         hidden_key: str = "optimize_hidden_columns",
+        default_hidden: Callable[[], Sequence[str]] | None = None,
         table_name: str = "Optimize",
         hint: str | None = None,
     ) -> None:
@@ -546,6 +660,8 @@ class OptimizeTablePage(QWidget):
         self._column_ids = column_ids
         self._order_key = order_key
         self._hidden_key = hidden_key
+        self._default_hidden = default_hidden
+        self._automatic: tuple[list[str], list[str]] | None = None
         layout = QVBoxLayout(self)
         intro = QLabel(
             f"Choose which columns the <b>{table_name}</b> results table "
@@ -560,6 +676,7 @@ class OptimizeTablePage(QWidget):
         layout.addWidget(self.hint_label)
         self.load_from(cfg, labels)
         self.list.itemChanged.connect(self._on_item_changed)
+        self.list.reordered.connect(self._on_rows_moved)
         model = self.list.model()
         assert model is not None
         model.rowsMoved.connect(self._on_rows_moved)
@@ -595,9 +712,14 @@ class OptimizeTablePage(QWidget):
         try:
             self.list.blockSignals(True)
             self.list.clear()
+            saved_order = getattr(cfg, self._order_key)
+            saved_hidden = getattr(cfg, self._hidden_key)
+            self._automatic = None
+            if self._default_hidden and not (saved_order or saved_hidden):
+                saved_hidden = self._default_hidden()
+                self._automatic = (list(self._column_ids), list(saved_hidden))
             order, hidden = arrange(
-                self._column_ids, self._column_ids,
-                getattr(cfg, self._order_key), getattr(cfg, self._hidden_key))
+                self._column_ids, self._column_ids, saved_order, saved_hidden)
             hidden = set(hidden)
             if order and not (set(order) - hidden):
                 hidden.discard(order[0])
@@ -605,12 +727,13 @@ class OptimizeTablePage(QWidget):
                 item = QListWidgetItem(self._labels.get(key, key))
                 item.setData(Qt.ItemDataRole.UserRole, key)
                 item.setFlags(
-                    item.flags() | Qt.ItemFlag.ItemIsUserCheckable
-                    | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled)
+                    (item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                     | Qt.ItemFlag.ItemIsDragEnabled)
+                    & ~Qt.ItemFlag.ItemIsDropEnabled)
                 item.setCheckState(
                     Qt.CheckState.Unchecked if key in hidden
                     else Qt.CheckState.Checked)
-                item.setToolTip("Drag to reorder; uncheck to hide")
+                item.setToolTip("Drag the handle on the right to reorder; uncheck to hide")
                 self.list.addItem(item)
         finally:
             self.list.blockSignals(False)
@@ -626,6 +749,9 @@ class OptimizeTablePage(QWidget):
             order.append(key)
             if item.checkState() != Qt.CheckState.Checked:
                 hidden.append(key)
+        # Applying unrelated settings should keep automatic Sweep visibility.
+        if self._automatic == (order, hidden):
+            return {self._order_key: [], self._hidden_key: []}
         return {
             self._order_key: order,
             self._hidden_key: hidden,
@@ -640,7 +766,8 @@ class ConfigDialog(QDialog):
     def __init__(self, parent, *, cfg: Config,
                  on_apply=None, on_validate=None,
                  column_labels=None,
-                 sweep_column_labels=None) -> None:
+                 sweep_column_labels=None,
+                 sweep_default_hidden: Callable[[], Sequence[str]] | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("configDialog")
         self.setModal(False)
@@ -734,6 +861,7 @@ class ConfigDialog(QDialog):
             cfg, self,
             labels=self._sweep_column_label_map(),
             column_ids=SWEEP_COLUMN_IDS,
+            default_hidden=sweep_default_hidden,
             order_key="sweep_column_order",
             hidden_key="sweep_hidden_columns",
             table_name="Sweep",
