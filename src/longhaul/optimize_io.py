@@ -181,11 +181,16 @@ def best_document(candidate, problem: Problem, stopped: str | None = None) -> di
     }
     if stopped is not None:
         doc["stopped"] = stopped
+    if problem.expression is not None:
+        doc["expression"] = problem.expression
     if problem.weight_changes:
         doc["weights"] = dict(problem.final_weights)
+        if problem.final_expression is not None:
+            doc["expression"] = problem.final_expression
         doc["weight_changes"] = [
-            {"after_points": change.after_points,
-             "weights": dict(change.weights)}
+            ({"after_points": change.after_points, "expression": change.expression}
+             if change.expression is not None
+             else {"after_points": change.after_points, "weights": dict(change.weights)})
             for change in problem.weight_changes
         ]
     return doc

@@ -54,8 +54,13 @@ METRIC_UNITS = {"delay": ("ps", 1e12), "window": ("ps", 1e12),
                 "ir_drop": ("%", 1.0), "tracks_per_bit": ("tracks/bit", 1.0)}
 
 
-def active_metrics(weights: dict[str, float]) -> tuple[str, ...]:
-    """The metrics carrying positive objective weight, in canonical order."""
+def active_metrics(weights: dict[str, float],
+                   expression: str | None = None) -> tuple[str, ...]:
+    """The metrics in force for scoring and Pareto: expression vars or positive weights."""
+    if expression is not None:
+        from longhaul.cost_expr import compile_expression
+
+        return compile_expression(expression).metrics
     return tuple(metric for metric in METRICS if weights.get(metric, 0.0) > 0)
 
 
@@ -170,6 +175,7 @@ class OptimizeResult:
     capacity_seconds: float = 0.0  # integral of simulation slots over the run
     weights: dict[str, float] | None = None  # weights in force at the end
     weight_changes: tuple[WeightChange, ...] = ()
+    expression: str | None = None  # cost expression in force at the end, if any
 
     @property
     def slot_use_pct(self) -> float | None:
@@ -477,9 +483,18 @@ def references(problem: Problem, row: CandidateRow | None, *,
     out = {}
     if row is None:
         return out
+    needed: set[str] | None = None
+    if not all_metrics and problem.expression is not None:
+        from longhaul.cost_expr import compile_expression
+
+        needed = set(compile_expression(problem.expression).ref_metrics)
     for metric in METRICS:
-        if not all_metrics and problem.weights.get(metric, 0.0) <= 0:
-            continue
+        if not all_metrics:
+            if needed is not None:
+                if metric not in needed:
+                    continue
+            elif problem.weights.get(metric, 0.0) <= 0:
+                continue
         value = row.metric(metric)
         if value is not None and value > 0:
             out[metric] = value
@@ -487,21 +502,31 @@ def references(problem: Problem, row: CandidateRow | None, *,
 
 
 class LiveWeights:
-    """Thread-safe live objective weights with debounced change recording.
+    """Thread-safe live objective (weights or cost expression) with debounced recording.
 
-    `apply` switches the weights immediately (the GUI table reflows at once) but
-    a change is recorded only when the next solve point is actually launched:
-    `note_launch` stamps the pending weights at the number of points already
-    launched.  Applying twice before that launch records only the latest change;
-    applying the already-recorded weights back before a launch records nothing.
+    `apply` / `apply_expression` switches immediately (the GUI table reflows at
+    once) but a change is recorded only when the next solve point is actually
+    launched: `note_launch` stamps the pending objective at the number of points
+    already launched.  Applying twice before that launch records only the
+    latest change; applying the already-recorded objective back before a launch
+    records nothing.
     """
 
     def __init__(self, weights: dict[str, float], *,
-                 scheduled: Sequence[WeightChange] = ()) -> None:
+                 scheduled: Sequence[WeightChange] = (),
+                 expression: str | None = None) -> None:
         self._lock = threading.Lock()
-        self._weights = self._normalize(weights)
-        self._pending: dict[str, float] | None = None
-        self._last_recorded = dict(self._weights)
+        if expression is not None:
+            from longhaul.cost_expr import compile_expression
+
+            self._expression: str | None = compile_expression(expression).source
+            self._weights = {metric: 0.0 for metric in METRICS}
+        else:
+            self._expression = None
+            self._weights = self._normalize(weights)
+        self._pending: tuple[dict[str, float], str | None] | None = None
+        self._last_recorded: tuple[dict[str, float], str | None] = (
+            dict(self._weights), self._expression)
         self._recorded: list[WeightChange] = []
         self._scheduled = list(scheduled)
         self._launched = 0
@@ -539,11 +564,21 @@ class LiveWeights:
         with self._lock:
             return dict(self._weights)
 
+    def expression(self) -> str | None:
+        with self._lock:
+            return self._expression
+
     @property
     def recorded_weights(self) -> dict[str, float]:
         """The weights in force for the last recorded change (final for replay)."""
         with self._lock:
-            return dict(self._last_recorded)
+            return dict(self._last_recorded[0])
+
+    @property
+    def recorded_expression(self) -> str | None:
+        """The expression in force for the last recorded change, if any."""
+        with self._lock:
+            return self._last_recorded[1]
 
     @property
     def changes(self) -> tuple[WeightChange, ...]:
@@ -564,10 +599,25 @@ class LiveWeights:
         """Apply new weights now; the record waits for the next launch."""
         new = self._normalize(weights)
         with self._lock:
-            if new == self._weights:
+            if self._expression is None and new == self._weights:
                 return False
+            self._expression = None
             self._weights = new
-            self._pending = dict(new)
+            self._pending = (dict(new), None)
+            self._version += 1
+            return True
+
+    def apply_expression(self, expression: str) -> bool:
+        """Apply a new cost expression now; the record waits for the next launch."""
+        from longhaul.cost_expr import compile_expression
+
+        source = compile_expression(expression).source
+        with self._lock:
+            if self._expression == source:
+                return False
+            self._expression = source
+            self._weights = {metric: 0.0 for metric in METRICS}
+            self._pending = (dict(self._weights), source)
             self._version += 1
             return True
 
@@ -579,11 +629,19 @@ class LiveWeights:
             while (self._scheduled
                    and self._launched >= self._scheduled[0].after_points):
                 planned = self._scheduled.pop(0)
-                weights = self._normalize(planned.weights)
-                change = WeightChange(planned.after_points, weights)
+                if planned.expression is not None:
+                    from longhaul.cost_expr import compile_expression
+
+                    expr = compile_expression(planned.expression).source
+                    weights = {metric: 0.0 for metric in METRICS}
+                else:
+                    expr = None
+                    weights = self._normalize(planned.weights)
+                change = WeightChange(planned.after_points, weights, expression=expr)
                 self._weights = weights
+                self._expression = expr
                 self._version += 1
-                self._last_recorded = dict(weights)
+                self._last_recorded = (dict(weights), expr)
                 self._pending = None
                 self._recorded.append(change)
                 recorded.append(change)
@@ -591,17 +649,23 @@ class LiveWeights:
                 pending = self._pending
                 self._pending = None
                 if pending != self._last_recorded:
-                    change = WeightChange(self._launched, pending)
+                    change = WeightChange(
+                        self._launched, pending[0], expression=pending[1])
                     self._recorded.append(change)
-                    self._last_recorded = dict(pending)
+                    self._last_recorded = (dict(pending[0]), pending[1])
                     recorded.append(change)
             self._launched += 1
             listeners = list(self._listeners)
         for change in recorded:
-            logger("optimize").info(
-                "weights changed at point %d: %s", change.after_points,
-                ", ".join(f"{metric}={change.weights[metric]:g}"
-                          for metric in METRICS))
+            if change.expression is not None:
+                logger("optimize").info(
+                    "weights changed at point %d: expression=%s",
+                    change.after_points, change.expression)
+            else:
+                logger("optimize").info(
+                    "weights changed at point %d: %s", change.after_points,
+                    ", ".join(f"{metric}={change.weights[metric]:g}"
+                              for metric in METRICS))
             for callback in listeners:
                 callback(change)
         return recorded[-1] if recorded else None
@@ -609,10 +673,28 @@ class LiveWeights:
 
 def objective(problem: Problem, row: CandidateRow,
               refs: dict[str, float]) -> float | None:
-    """The weighted, reference-normalised score; None when the row is infeasible or
-    a weighted metric is missing."""
+    """The objective score (weighted sum or custom expression); None when the row
+    is infeasible, missing a required metric/ref, or non-finite."""
     if not row.feasible:
         return None
+    if problem.expression is not None:
+        from longhaul.cost_expr import compile_expression
+
+        compiled = compile_expression(problem.expression)
+        env: dict[str, float] = {}
+        for metric in compiled.metrics:
+            value = row.metric(metric)
+            if value is None:
+                return None
+            _unit, scale = METRIC_UNITS[metric]
+            env[metric] = float(value) * scale
+        for metric in compiled.ref_metrics:
+            ref = refs.get(metric)
+            if ref is None or ref <= 0:
+                return None
+            _unit, scale = METRIC_UNITS[metric]
+            env[f"{metric}_ref"] = float(ref) * scale
+        return compiled.eval_scalar(env)
     total = 0.0
     used = False
     for metric, weight in problem.weights.items():
@@ -930,7 +1012,7 @@ def scored_view(problem: Problem, rows: Iterable[CandidateRow],
     outcomes, its optional score, its exact metrics and its place on the front."""
     domains = _domains(problem)
     views = [_score_one(problem, row, refs, domains=domains) for row in rows]
-    front_metrics = active_metrics(problem.weights)
+    front_metrics = active_metrics(problem.weights, problem.expression)
     flags = _front([_triple(v, front_metrics) if v.eligible else None for v in views])
     return [replace(view, pareto=flag) for view, flag in zip(views, flags, strict=True)]
 
@@ -1307,8 +1389,9 @@ class _Run:
             return False
         self.weights_version = version
         weights = self.weights_ctl.weights()
-        if weights != self.problem.weights:
-            self.problem = replace(self.problem, weights=weights)
+        expression = self.weights_ctl.expression()
+        if weights != self.problem.weights or expression != self.problem.expression:
+            self.problem = replace(self.problem, weights=weights, expression=expression)
         return True
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
@@ -1608,7 +1691,8 @@ def _search(schedule: Schedule, problem: Problem, *,
     rules = problem.rules(tech.cfg)
     if live_weights is None:
         weights_ctl = LiveWeights(problem.weights,
-                                  scheduled=problem.weight_changes)
+                                  scheduled=problem.weight_changes,
+                                  expression=problem.expression)
     else:
         weights_ctl = live_weights
     live_enabled = live_weights is not None or bool(problem.weight_changes)
@@ -1695,10 +1779,12 @@ def _search(schedule: Schedule, problem: Problem, *,
     run.sync_weights()
     weight_changes = weights_ctl.changes
     final_weights = weights_ctl.recorded_weights
+    final_expression = weights_ctl.recorded_expression
     # The winner is the best eligible row that was actually evaluated, scored
-    # with the weights in force at the end (a pending unlaunched Apply did not
-    # enter the record or any solve point).
-    final_problem = replace(run.problem, weights=final_weights)
+    # with the objective in force at the end (a pending unlaunched Apply did
+    # not enter the record or any solve point).
+    final_problem = replace(
+        run.problem, weights=final_weights, expression=final_expression)
     best = best_row(final_problem, run.rows, run.refs)
     if cancel is not None and cancel.cancelled:
         stopped = "cancelled"  # the user's own cancel beats an abort
@@ -1725,4 +1811,5 @@ def _search(schedule: Schedule, problem: Problem, *,
                           slot_seconds=run.slot_seconds,
                           capacity_seconds=run.capacity_seconds,
                           weights=final_weights,
-                          weight_changes=tuple(weight_changes))
+                          weight_changes=tuple(weight_changes),
+                          expression=final_expression)

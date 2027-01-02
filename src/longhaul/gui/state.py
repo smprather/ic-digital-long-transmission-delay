@@ -381,6 +381,9 @@ def column_filter_from_json(data: Mapping[str, Any]) -> ColumnFilter | None:
 
 
 def weight_change_to_json(change: WeightChange) -> dict[str, Any]:
+    if change.expression is not None:
+        return {"after_points": int(change.after_points),
+                "expression": change.expression}
     return {"after_points": int(change.after_points),
             "weights": {metric: float(change.weights.get(metric, 0.0))
                         for metric in METRICS}}
@@ -424,6 +427,15 @@ def weight_change_from_json(data: Mapping[str, Any]) -> WeightChange:
     after = data.get("after_points")
     if isinstance(after, bool) or not isinstance(after, int) or after < 0:
         raise TypeError("weight_change.after_points must be a non-negative int")
+    if "expression" in data and data["expression"] is not None:
+        from longhaul.cost_expr import compile_expression
+
+        expr = compile_expression(str(data["expression"])).source
+        return WeightChange(
+            after_points=after,
+            weights={metric: 0.0 for metric in METRICS},
+            expression=expr,
+        )
     raw = _as_mapping(data.get("weights"), "weight_change.weights")
     weights = weight_values_from_json(raw, "weight_change.weights", fill=True)
     return WeightChange(after_points=after, weights=weights)
@@ -452,6 +464,7 @@ def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) ->
         "weights": (None if result.weights is None
                     else {metric: float(result.weights.get(metric, 0.0))
                           for metric in METRICS}),
+        "expression": result.expression,
         "weight_changes": [weight_change_to_json(change)
                            for change in result.weight_changes],
     }
@@ -473,10 +486,18 @@ def optimize_result_from_json(
             return candidate_row_from_json(ref_map["row"])
         return None
 
+    raw_expr = data.get("expression")
+    expression: str | None = None
+    if raw_expr is not None:
+        from longhaul.cost_expr import compile_expression
+
+        expression = compile_expression(str(raw_expr)).source
     refs_raw = _as_mapping(data.get("refs") or {}, "optimize_result.refs")
     raw_weights = data.get("weights")
     weights = None
-    if raw_weights is not None:
+    if expression is not None:
+        weights = {metric: 0.0 for metric in METRICS}
+    elif raw_weights is not None:
         mapping = _as_mapping(raw_weights, "optimize_result.weights")
         weights = weight_values_from_json(
             mapping, "optimize_result.weights", fill=True)
@@ -498,4 +519,5 @@ def optimize_result_from_json(
         capacity_seconds=float(data.get("capacity_seconds", 0.0) or 0.0),
         weights=weights,
         weight_changes=changes,
+        expression=expression,
     )

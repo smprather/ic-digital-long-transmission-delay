@@ -225,10 +225,12 @@ status bar also shows `LSF pilots <running>/<max_jobs> running · <pending>
 pending` (and `· <n> via files` when pilots fell back to the file queue).
 --resume re-expands stored patterns
 (an explicit --cache-from replaces them).
-The Optimize tab's Objectives section lets you pick criteria via Criteria…
-(active criteria show 0-1 weight sliders, step 0.01, with entry boxes, live %
-shares, and remove × buttons) and drive both the weighted objective and the
-table/export Pareto front; while a run is active the pinned Apply criteria
+The Optimize tab's Objectives section switches between Weighted mode (pick
+criteria via Criteria…; active criteria show 0-1 weight sliders, step 0.01,
+with entry boxes, live % shares, and remove × buttons) and Equation mode
+(safe custom cost expression over display-unit metrics and *_ref variables,
+with From sliders prefill and clickable chips). Both drive the objective and
+the table/export Pareto front; while a run is active the pinned Apply criteria
 button commits edits (debounced until the next solve launch records
 [[optimize.weight_changes]]; pattern rescales from the new best, async batch
 resets its trust region without refitting the per-metric surrogates). Resume
@@ -577,7 +579,8 @@ Solve, sweep and optimize study files
 --opt FILE     [optimize] name/search/explore_fraction/jobs/sigma/max_minutes,
                [objective]
                weights (delay, window, energy, area, um_per_bit, worst_tran,
-               ir_drop, tracks_per_bit),
+               ir_drop, tracks_per_bit) or mutually exclusive
+               expression = "..." over display-unit metrics and *_ref,
                [lock] anchored fields, [free] searched knobs — only
                vth, family, drive, layer, width_factor, spacing_factor,
                shielded and max_tran_ns may be free, and max_tran_ns

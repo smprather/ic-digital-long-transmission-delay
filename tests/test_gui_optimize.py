@@ -4769,3 +4769,75 @@ def test_optimize_toml_saves_column_layout_only_as_override(qtbot, pdk, tmp_path
     assert updated_parsed.view is not None
     assert updated_parsed.view.table.column_order is None
     assert updated_parsed.view.table.hidden_columns is None
+
+
+def test_equation_mode_prefill_validate_apply_and_round_trip(win, tmp_path):
+    from longhaul.optimize import CandidateRow
+    from longhaul.optimize_spec import load_problem
+
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    tab.set_criterion_active("ir_drop", True)
+    tab.weight_delay.setValue(1.0)
+    tab.weight_ir_drop.setValue(0.5)
+
+    # Switching to Equation prefills from active sliders and disables Criteria…
+    tab.set_objective_mode("equation")
+    assert tab.objective_mode() == "equation"
+    assert not tab.criteria_button.isEnabled()
+    assert tab.equation_edit.toPlainText().strip() == (
+        "delay / delay_ref + 0.5 * (ir_drop / ir_drop_ref)"
+    )
+    assert "valid" in tab.equation_status.text()
+
+    # Preserves both states when toggling back and forth.
+    tab.equation_edit.setPlainText("delay / delay_ref + 2 * max(0, ir_drop - 3.0)**2")
+    tab.set_objective_mode("weighted")
+    assert tab.criteria_button.isEnabled()
+    assert tab.weight_ir_drop.value() == pytest.approx(0.5)
+    tab.set_objective_mode("equation")
+    assert tab.equation_edit.toPlainText().strip() == (
+        "delay / delay_ref + 2 * max(0, ir_drop - 3.0)**2"
+    )
+
+    # Invalid expression reports inline error and blocks saving problem().
+    tab.equation_edit.setPlainText("42")
+    assert "at least one candidate metric" in tab.equation_status.text()
+    assert not tab.run_button.isEnabled()
+
+    # Apply criteria re-ranks with the equation and updates Pareto caption.
+    tab.equation_edit.setPlainText("delay / delay_ref + 2 * max(0, ir_drop - 3.0)**2")
+    assert tab.run_button.isEnabled()
+    route = tab.problem().base_route(tab.tech.cfg, tab.tech.catalog, tab.tech.stack)
+    tab._problem = tab.problem()
+    tab._run_weights = {"delay": 1.0}
+    tab._run_expression = None
+    tab._refs = {"delay": 1e-9}
+    tab.rows = [
+        CandidateRow(
+            route=route, status="met", max_tran_ns=tab._problem.max_tran_ns,
+            delay_late_s=0.8e-9, energy_cycle_j=1e-12, area_um2=10.0,
+            ir_drop_pct=5.0,
+        ),
+        CandidateRow(
+            route=replace(route, drive=1), status="met",
+            max_tran_ns=tab._problem.max_tran_ns,
+            delay_late_s=1.2e-9, energy_cycle_j=1e-12, area_um2=10.0,
+            ir_drop_pct=2.0,
+        ),
+    ]
+    tab._update_weight_apply_button()
+    assert tab.weight_apply_button.isEnabled()
+    tab.apply_weights()
+    assert tab._run_expression == "delay / delay_ref + 2 * max(0, ir_drop - 3.0)**2"
+    assert "late variation delay and IR drop (%)" in tab.filter_status.text()
+
+    # Save & reload preserves Equation mode.
+    saved = tmp_path / "eq.optimize.toml"
+    tab.save_to(saved)
+    loaded = load_problem(saved)
+    assert loaded.expression == "delay / delay_ref + 2 * max(0, ir_drop - 3.0)**2"
+    tab.set_objective_mode("weighted")
+    tab.load_from(saved)
+    assert tab.objective_mode() == "equation"
+    assert tab.equation_edit.toPlainText().strip() == loaded.expression

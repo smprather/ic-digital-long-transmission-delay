@@ -849,7 +849,13 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
     weight_changes = tuple(result.weight_changes) if result is not None else ()
     final_weights = (dict(result.weights) if result is not None
                      and result.weights is not None else problem.final_weights)
+    final_expression = (result.expression if result is not None
+                        and result.expression is not None
+                        else (None if result is not None and result.weights is not None
+                              and any(result.weights.values())
+                              else problem.final_expression))
     final_problem = replace(problem, weights=final_weights,
+                            expression=final_expression,
                             weight_changes=weight_changes)
     recorded_problem = replace(problem, weight_changes=weight_changes)
     views = scored_view(final_problem, result_rows, result_refs)
@@ -902,10 +908,14 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
     else:
         say("no feasible design")
     for change in weight_changes:
-        weights_text = ", ".join(
-            f"{metric}={change.weights.get(metric, 0.0):g}"
-            for metric in METRICS)
-        say(f"weights changed at point {change.after_points}: {weights_text}")
+        if change.expression is not None:
+            say(f"weights changed at point {change.after_points}: "
+                f"expression={change.expression}")
+        else:
+            weights_text = ", ".join(
+                f"{metric}={change.weights.get(metric, 0.0):g}"
+                for metric in METRICS)
+            say(f"weights changed at point {change.after_points}: {weights_text}")
     points, cached_points, fresh_points = point_counts(result.rows)
     cached_part = f" ({cached_points:,} cached)" if cached_points else ""
     summary = [f"{points:,} point{'s' if points != 1 else ''} solved{cached_part}"]

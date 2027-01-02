@@ -788,13 +788,21 @@ class MetricSurrogates:
     def sample_metric_values(self, problem: Problem, candidates: Sequence,
                              refs: dict[str, float], rng: np.random.Generator,
                              slots: int, *,
-                             weights: dict[str, float] | None = None
+                             weights: dict[str, float] | None = None,
+                             expression: str | None = None
                              ) -> dict[str, np.ndarray]:
         if not candidates or slots <= 0:
             return {}
-        weights = problem.weights if weights is None else weights
-        active = [metric for metric in METRICS
-                  if weights.get(metric, 0.0) > 0]
+        if expression is None and weights is None:
+            expression = problem.expression
+        if expression is not None:
+            from longhaul.cost_expr import compile_expression
+
+            active = list(compile_expression(expression).metrics)
+        else:
+            effective = problem.weights if weights is None else weights
+            active = [metric for metric in METRICS
+                      if effective.get(metric, 0.0) > 0]
         X = np.array([self.encoding.encode(candidate)
                       for candidate in candidates], dtype=float)
         count = len(candidates)
@@ -829,11 +837,31 @@ class MetricSurrogates:
     def score_samples(self, problem: Problem,
                       metric_samples: dict[str, np.ndarray],
                       refs: dict[str, float], *,
-                      weights: dict[str, float] | None = None) -> np.ndarray:
-        weights = problem.weights if weights is None else weights
+                      weights: dict[str, float] | None = None,
+                      expression: str | None = None) -> np.ndarray:
+        if expression is None and weights is None:
+            expression = problem.expression
         if not metric_samples:
             return np.zeros((0, 0), dtype=float)
         shape = next(iter(metric_samples.values())).shape
+        if expression is not None:
+            from longhaul.cost_expr import compile_expression
+
+            compiled = compile_expression(expression)
+            env: dict[str, Any] = {}
+            for metric in compiled.metrics:
+                if metric not in metric_samples:
+                    return np.full(shape, np.inf, dtype=float)
+                _unit, scale = optimize.METRIC_UNITS[metric]
+                env[metric] = metric_samples[metric] * scale
+            for metric in compiled.ref_metrics:
+                ref = refs.get(metric)
+                if ref is None or ref <= 0:
+                    return np.full(shape, np.inf, dtype=float)
+                _unit, scale = optimize.METRIC_UNITS[metric]
+                env[f"{metric}_ref"] = float(ref) * scale
+            return compiled.eval_array(env, shape)
+        weights = problem.weights if weights is None else weights
         scores = np.zeros(shape, dtype=float)
         for metric in METRICS:
             weight = weights.get(metric, 0.0)
@@ -848,9 +876,12 @@ class MetricSurrogates:
     def thompson_candidates(self, problem: Problem, candidates: Sequence,
                             refs: dict[str, float], needed: int,
                             rng: np.random.Generator, *,
-                            weights: dict[str, float] | None = None) -> list:
+                            weights: dict[str, float] | None = None,
+                            expression: str | None = None) -> list:
         if needed <= 0 or not candidates:
             return []
+        if expression is None and weights is None:
+            expression = problem.expression
         weights = problem.weights if weights is None else weights
         X = np.array([self.encoding.encode(candidate)
                       for candidate in candidates], dtype=float)
@@ -865,19 +896,33 @@ class MetricSurrogates:
         if not eligible_indices:
             return []
         eligible = [candidates[index] for index in eligible_indices]
-        for metric in METRICS:
-            if weights.get(metric, 0.0) <= 0:
-                continue
-            if self.metric_gps.get(metric) is None:
-                continue
-            ref = refs.get(metric)
-            if ref is None or ref <= 0:
-                return []
+        if expression is not None:
+            from longhaul.cost_expr import compile_expression
+
+            compiled = compile_expression(expression)
+            for metric in compiled.metrics:
+                if self.metric_gps.get(metric) is None:
+                    return []
+            for metric in compiled.ref_metrics:
+                ref = refs.get(metric)
+                if ref is None or ref <= 0:
+                    return []
+        else:
+            for metric in METRICS:
+                if weights.get(metric, 0.0) <= 0:
+                    continue
+                if self.metric_gps.get(metric) is None:
+                    continue
+                ref = refs.get(metric)
+                if ref is None or ref <= 0:
+                    return []
         values = self.sample_metric_values(
-            problem, eligible, refs, rng, needed, weights=weights)
+            problem, eligible, refs, rng, needed,
+            weights=weights, expression=expression)
         if not values:
             return []
-        scores = self.score_samples(problem, values, refs, weights=weights)
+        scores = self.score_samples(
+            problem, values, refs, weights=weights, expression=expression)
         chosen = []
         used = np.zeros(len(eligible), dtype=bool)
         for slot in range(needed):

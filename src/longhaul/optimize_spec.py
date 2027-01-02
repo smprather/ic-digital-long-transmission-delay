@@ -118,9 +118,11 @@ class Provenance:
 
 @dataclass(frozen=True)
 class WeightChange:
-    """One live objective-weight change, recorded after `after_points` launches."""
+    """One live objective change (weights or cost expression), recorded after
+    `after_points` launches."""
     after_points: int
-    weights: dict[str, float]
+    weights: dict[str, float] = field(default_factory=dict)
+    expression: str | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +202,7 @@ class Problem:
     explore_fraction: float = 0.1
     weight_changes: tuple[WeightChange, ...] = ()
     view: ViewSpec | None = None
+    expression: str | None = None
 
     @property
     def final_weights(self) -> dict[str, float]:
@@ -207,6 +210,13 @@ class Problem:
         if self.weight_changes:
             return dict(self.weight_changes[-1].weights)
         return dict(self.weights)
+
+    @property
+    def final_expression(self) -> str | None:
+        """The cost expression in force at the end, or None if using weights."""
+        if self.weight_changes:
+            return self.weight_changes[-1].expression
+        return self.expression
 
     @property
     def free_knobs(self) -> tuple[str, ...]:
@@ -902,9 +912,21 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
     weight_changes = _parse_weight_changes(opt.get("weight_changes", []))
 
     obj = _table(doc, "objective")
-    _only(obj, METRICS, "objective")
-    weights = {m: _number(obj.get(m, 0.0), f"objective.{m}") for m in METRICS}
-    _check_weights(weights)
+    expression: str | None = None
+    if "expression" in obj:
+        from longhaul.cost_expr import compile_expression
+
+        extra = sorted(set(obj) - {"expression"})
+        if extra:
+            raise PlanError(
+                "objective: specify either weights or expression, not both "
+                f"(unexpected: {', '.join(extra)})")
+        expression = compile_expression(obj["expression"]).source
+        weights = {m: 0.0 for m in METRICS}
+    else:
+        _only(obj, METRICS, "objective")
+        weights = {m: _number(obj.get(m, 0.0), f"objective.{m}") for m in METRICS}
+        _check_weights(weights)
 
     lock = _table(doc, "lock")
     if "cap_multiplier" in lock:
@@ -1008,7 +1030,8 @@ def parse_problem(doc: dict, path: Path | None = None) -> Problem:
                    seed_max=seed_max, sigma=sigma, max_minutes=max_minutes,
                    provenance=provenance, sides=parsed_sides.sides,
                    search=search_mode, explore_fraction=explore_fraction,
-                   weight_changes=weight_changes, view=view)
+                   weight_changes=weight_changes, view=view,
+                   expression=expression)
 
 
 def _parse_str_list(raw, where: str) -> tuple[str, ...]:
@@ -1128,9 +1151,14 @@ def _parse_weight_changes(raw) -> tuple[WeightChange, ...]:
         where = f"optimize.weight_changes[{index}]"
         if not isinstance(item, dict):
             raise PlanError(f"{where} must be a table")
-        _only(item, ("after_points", "weights"), where)
-        if "after_points" not in item or "weights" not in item:
-            raise PlanError(f"{where} requires after_points and weights")
+        _only(item, ("after_points", "weights", "expression"), where)
+        if "after_points" not in item:
+            raise PlanError(f"{where} requires after_points")
+        has_weights = "weights" in item
+        has_expr = "expression" in item
+        if has_weights == has_expr:
+            raise PlanError(
+                f"{where} requires exactly one of weights or expression")
         after_points = item["after_points"]
         if (isinstance(after_points, bool)
                 or not isinstance(after_points, int) or after_points < 0):
@@ -1138,6 +1166,16 @@ def _parse_weight_changes(raw) -> tuple[WeightChange, ...]:
         if after_points < previous:
             raise PlanError(f"{where}.after_points must be in launch order")
         previous = after_points
+        if has_expr:
+            from longhaul.cost_expr import compile_expression
+
+            compiled = compile_expression(item["expression"])
+            out.append(WeightChange(
+                after_points=after_points,
+                weights={m: 0.0 for m in METRICS},
+                expression=compiled.source,
+            ))
+            continue
         raw_weights = item["weights"]
         if not isinstance(raw_weights, dict):
             raise PlanError(f"{where}.weights must be a table")
@@ -1162,7 +1200,12 @@ def check_problem(problem: Problem, tech) -> None:
 
     A combination of individually valid values that only some free values can
     serve is not a bad study: the search skips those candidates."""
-    _check_weights(problem.weights)
+    if problem.expression is not None:
+        from longhaul.cost_expr import compile_expression
+
+        compile_expression(problem.expression)
+    else:
+        _check_weights(problem.weights)
     if problem.search not in SEARCH_MODES:
         raise PlanError('optimize.search must be "pattern" or "batch"')
     if (isinstance(problem.explore_fraction, bool)
@@ -1183,11 +1226,16 @@ def check_problem(problem: Problem, tech) -> None:
         if change.after_points < previous_points:
             raise PlanError(f"{where}.after_points must be in launch order")
         previous_points = change.after_points
-        if set(change.weights) - set(METRICS):
-            raise PlanError(f"{where}.weights has an unknown metric")
-        normalized = {m: _number(change.weights.get(m, 0.0),
-                                 f"{where}.weights.{m}") for m in METRICS}
-        _check_weights(normalized)
+        if change.expression is not None:
+            from longhaul.cost_expr import compile_expression
+
+            compile_expression(change.expression)
+        else:
+            if set(change.weights) - set(METRICS):
+                raise PlanError(f"{where}.weights has an unknown metric")
+            normalized = {m: _number(change.weights.get(m, 0.0),
+                                     f"{where}.weights.{m}") for m in METRICS}
+            _check_weights(normalized)
     if problem.max_minutes is not None and not (
             math.isfinite(problem.max_minutes) and problem.max_minutes > 0):
         raise PlanError("optimize.max_minutes must be above 0")
@@ -1258,7 +1306,10 @@ def dump_problem(problem: Problem) -> str:
     if problem.max_minutes is not None:
         lines.append(f"max_minutes = {_toml_value(problem.max_minutes)}")
     lines += ["", "[objective]"]
-    lines += [f"{m} = {_toml_value(problem.weights.get(m, 0.0))}" for m in METRICS]
+    if problem.expression is not None:
+        lines.append(f"expression = {_toml_value(problem.expression)}")
+    else:
+        lines += [f"{m} = {_toml_value(problem.weights.get(m, 0.0))}" for m in METRICS]
     lines += ["", "[lock]"]
     lines += [f"{k} = {_toml_value(v)}" for k, v in problem.locked.items()]
     lines += ["", "[free]"]
@@ -1267,11 +1318,14 @@ def dump_problem(problem: Problem) -> str:
     lines += ["", "[search]",
               f"seed_max = {problem.seed_max}"]
     for change in problem.weight_changes:
-        weight_text = ", ".join(
-            f"{m} = {_toml_value(change.weights.get(m, 0.0))}" for m in METRICS)
         lines += ["", "[[optimize.weight_changes]]",
-                  f"after_points = {change.after_points}",
-                  f"weights = {{ {weight_text} }}"]
+                  f"after_points = {change.after_points}"]
+        if change.expression is not None:
+            lines.append(f"expression = {_toml_value(change.expression)}")
+        else:
+            weight_text = ", ".join(
+                f"{m} = {_toml_value(change.weights.get(m, 0.0))}" for m in METRICS)
+            lines.append(f"weights = {{ {weight_text} }}")
     lines += ["", *dump_sides_table(problem.sides).splitlines()]
     if problem.view is not None and not problem.view.is_empty():
         table = problem.view.table

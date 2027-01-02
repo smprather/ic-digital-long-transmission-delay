@@ -2240,6 +2240,10 @@ jobs = 12             # candidates in flight
 # the measured worst transition across all stages; ir_drop is the peak IR drop
 # in percent; tracks_per_bit is the bus tracks per bit. Active (> 0) criteria
 # also define the table and export Pareto front.
+# Alternatively, replace the weights with a single continuous cost equation:
+#   expression = "delay / delay_ref + 0.5 * max(0, ir_drop - 3.0)**2"
+# Variables use display units (ps, pJ, um2, um/bit, %, tracks/bit); *_ref is
+# the locked base reference design in the same units.
 delay = 1.0
 window = 0.0
 energy = 0.0
